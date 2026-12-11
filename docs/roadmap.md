@@ -1,6 +1,6 @@
 # qsync 路线图与决策记录
 
-> 状态：M1～M5 已完成；M6 发布闭环已就绪，待首次 tag 验证。
+> 状态：M1～M5 已完成；M6 发布闭环完成，v0.1.0 已发布。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -160,9 +160,10 @@ TLS/QUIC、自动重连、NAT 穿透、目录/多文件、压缩/去重/增量�
 5. 按用户文档从零执行一遍，确认命令可用。
 6. 记录 release notes、已知限制和验证结果。
 
-已完成静态产物的真实跨机 1 GiB 传输和 kill -9 续传（CentOS 7 环境）：目标
-SHA-256 一致，无 sidecar 残留，续传跳过已提交 chunk。Debian 13 环境验证了
-静态二进制可执行；首次 tag 后的 CI release 仍需实际跑一次。
+`v0.1.0` tag 已触发 CI release：test 和 release job 均通过，GitHub Release
+生成 tarball 和 `SHA256SUMS`。下载产物校验 SHA-256 后，在真实跨机环境完成
+1 GiB 传输：目标 SHA-256 一致、无 sidecar 残留；kill -9 续传跳过已提交
+chunk。Debian 13 环境验证了静态二进制可执行。
 
 ### M6-5 可选小修，不阻塞发布
 

@@ -3,8 +3,8 @@
 单文件、高吞吐、可断点续传的点对点文件传输工具。目标文件 10 GB 以上，Linux，
 可信局域网明文 TCP。
 
-当前状态：v0.1.0 发布产物已就绪；首次 `v*` tag 后由 CI 构建并上传 GitHub
-Release。物理 10GE 的 tmpfs 目标约
+当前状态：v0.1.0 已发布；静态 musl 产物和 SHA-256 见 GitHub Release。
+物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。
 

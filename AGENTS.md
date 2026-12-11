@@ -68,8 +68,8 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 - M5 故障注入自动化：ACK 丢失用“sender 持有过期 bitmap”验证已提交 chunk
   的幂等重传；真实二进制 e2e 覆盖 rename 前和 rename 后删 meta 前两种残局。
 
-M6 发布闭环已完成构建脚本、release workflow、CHANGELOG/release notes 和
-产物级验证；首次 `v*` tag 后由 CI 构建并上传 GitHub Release。
+M6 发布闭环已完成：`v0.1.0` tag 触发 CI 构建并上传 GitHub Release，产物已
+通过 SHA-256 校验和真实跨机传输验证。
 物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
 Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
