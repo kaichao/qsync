@@ -6,6 +6,8 @@
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::checkpoint::bitmap::Bitmap;
 use crate::checksum::HASH_LEN;
 use crate::chunk::ChunkPlan;
@@ -16,7 +18,7 @@ pub const META_VERSION: u32 = 1;
 pub const META_HEADER_LEN: usize = 88;
 pub const META_CHECKSUM_LEN: usize = HASH_LEN;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
     pub size: u64,
     pub mtime_ns: i64,

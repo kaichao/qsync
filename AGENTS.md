@@ -12,12 +12,13 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 2. `docs/README.md`：文档索引和阶段状态。
 3. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
 4. `docs/project-layout.md`：目录边界和多阶段原型规则。
-5. `experiments/reports/m3-resume.md`：最近一次实验结论和已知限制。
+5. `experiments/reports/m4-ssh-integration.md`：当前真实二进制链路、验证和限制。
+6. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
 
 ## 2. 项目目标与边界
 
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具，目标文件为 10 GB 以上。
-当前包含 v0.1 架构骨架、M1/M2/M3 原型；M4 尚未实现。
+当前 M4 真实二进制链路已打通（loopback）；M5 尚未开始。
 
 必须保持的边界：
 
@@ -36,16 +37,19 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具，目�
 - M1：多 TCP 连接吞吐基线，`prototypes/src/bin/m1_tcp.rs`。
 - M2：56 B 帧、BLAKE3、chunk 哈希、调度、ACK，`m2_chunk.rs`。
 - M3：`.part`/`.meta`、bitmap、checkpoint、kill -9 恢复，`m3_resume.rs`。
+- M4：SSH JSON 控制协议 + 真实 `qsync` 二进制 + TCP 数据面；
+  `crates/qsync-core/src/transfer/` 和 `crates/qsync/src/`。
 
-下一步是 M4：把 M3 的 checkpoint/bitmap 接入 SSH JSON 控制协议和真实
-`crates/qsync` 二进制。M3 的 `READY` 行传递 bitmap 只是原型控制面，不是最终协议。
+下一步是 M5：真实 SSH/网卡上的 10 GiB 基线、瓶颈定位和协议参数优化。
 
-M3 已知限制：
+M4/M3 已知限制：
 
-- 未接入 SSH 控制协议。
-- 最终替换使用检查后 `std::fs::rename`，未使用 `renameat2(RENAME_NOREPLACE)`。
-- “rename 后、删 meta 前崩溃”分支已实现但未做故障注入。
-- ACK 丢失幂等路径是手工验证，未自动化。
+- 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
+  使用 Tokio 任务。不要在没有 profiling 的情况下重写。
+- `--memory-limit` 只做最小检查；v0.1 每连接固定 1 MiB 帧缓冲，不做运行时
+  自适应缩容。
+- ACK 丢失幂等、rename 后删 meta 前崩溃的故障注入尚未迁移到 M4 自动化测试。
+- 真实 SSH、NAT/防火墙和 10 GiB 尚未验证。
 - 每 chunk 阻塞 ACK 的提交模型较简单，M5 再评估批量 ACK。
 
 ## 4. 构建与测试
@@ -136,10 +140,11 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - 不删除或改写用户的测试数据、实验原始结果或未提交文件，除非用户明确要求。
 - 仓库使用 SSH 方式推送到 GitHub：`git@github.com:kaichao/qsync.git`。
 
-## 9. M4 开始前的检查
+## 9. M5 开始前的检查
 
-1. M3 的 checkpoint 顺序和恢复测试仍通过。
-2. 控制协议以 spec 第 5 节为准：JSON Lines、`ready/file_info/config/error/finish/result`。
-3. resume bitmap 从 `config` 消息进入 client，不再依赖 `READY` 行。
-4. 认证 token、数据连接 AUTH、错误码和进程退出码按 spec 映射。
-5. 先在 loopback 做真实二进制端到端测试，再扩展到多连接和 1 GiB 文件。
+1. `cargo fmt --all -- --check`、clippy、workspace 测试保持通过。
+2. 真实二进制 loopback 测试（`crates/qsync/tests/e2e.rs`）保持通过。
+3. 先用真实 SSH 和 1 GiB 验证功能，再跑 10 GiB；不要用 debug 数据当性能结论。
+4. 记录 host/kernel/CPU/NIC/disk、构建类型和命令，区分协议开销与磁盘/网络开销。
+5. 任何 Tokio 化、批量 ACK 或缓冲区改动都必须有 profiling 依据，并同步更新
+   `docs/v0.1-implementation-spec.md` 和 M4/M5 报告。

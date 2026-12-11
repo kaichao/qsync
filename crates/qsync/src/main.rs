@@ -1,23 +1,36 @@
 mod cli;
+mod client;
+mod server;
+mod session;
+mod ssh;
 
-use anyhow::Result;
 use clap::Parser;
+use tracing_subscriber::EnvFilter;
 
-fn main() -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+fn main() {
+    let cli = cli::Cli::parse();
+    let verbose = match &cli.command {
+        cli::Command::Send(args) => args.verbose,
+        cli::Command::Server(args) => args.verbose,
+    };
+    init_tracing(verbose);
+
+    let result = match cli.command {
+        cli::Command::Send(args) => client::run(args),
+        cli::Command::Server(args) => server::run(args),
+    };
+
+    if let Err(err) = result {
+        eprintln!("qsync: {err}");
+        std::process::exit(err.exit_code() as i32);
+    }
+}
+
+fn init_tracing(verbose: bool) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(if verbose { "debug" } else { "info" }));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-
-    let cli = cli::Cli::parse();
-    match cli.command {
-        cli::Command::Send { .. } => {
-            anyhow::bail!("qsync send is not implemented yet (M4)")
-        }
-        cli::Command::Server { .. } => {
-            anyhow::bail!("qsync server is not implemented yet (M4)")
-        }
-    }
 }

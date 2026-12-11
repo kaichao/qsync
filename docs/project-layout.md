@@ -9,7 +9,7 @@
 qsync/
 ├── Cargo.toml                     # workspace
 ├── Cargo.lock
-├── Dockerfile                     # builder -> runtime / proto-runtime / m1-runtime
+├── Dockerfile                     # builder -> runtime / proto-runtime / m1-runtime / m3-runtime
 ├── .dockerignore
 ├── README.md
 ├── AGENTS.md
@@ -39,9 +39,10 @@ qsync/
 │   │   │   ├── checksum.rs
 │   │   │   ├── protocol/{mod,frame,control}.rs
 │   │   │   ├── checkpoint/{mod,bitmap,meta}.rs
+│   │   │   ├── transfer/{mod,receiver,sender}.rs
 │   │   │   └── transport/{mod,tcp}.rs
 │   │   ├── benches/
-│   │   └── tests/
+│   │   └── tests/                 # 含 transfer_loopback.rs
 │   └── qsync/                     # 生产二进制 qsync
 │       ├── src/
 │       │   ├── main.rs
@@ -50,8 +51,10 @@ qsync/
 │       │   ├── ssh.rs
 │       │   ├── client.rs
 │       │   ├── server.rs
+│       │   ├── session.rs
+│       │   ├── ssh.rs
 │       │   └── progress.rs
-│       └── tests/
+│       └── tests/                 # 含真实二进制 loopback e2e
 │
 ├── prototypes/
 │   ├── Cargo.toml
@@ -91,11 +94,12 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 | M1 TCP 原型 | `prototypes/src/bin/m1_tcp.rs` | 连接数/缓冲区扫描，吞吐报告 |
 | M2 Chunk 传输 | `qsync-core` + `m2_chunk.rs` | 帧协议、调度、BLAKE3 正确性 |
 | M3 断点续传 | `qsync-core` + `m3_resume.rs` | kill -9 恢复、重复传输量 |
-| M4 SSH 集成 | `crates/qsync` | 一条命令端到端；loopback 集成测试 |
-| M5 性能优化 | `crates/qsync` + `experiments/` | 参数扫描、瓶颈定位、对比报告 |
+| M4 SSH 集成 | `crates/qsync-core/src/transfer` + `crates/qsync` | 一条命令端到端；loopback 集成测试 |
+| M5 性能优化 | `crates/qsync` + `experiments/` | 真实 SSH/网卡、参数扫描、瓶颈定位 |
 | M6 发布 | docs、CI、release checklist | 可安装、可复现 |
 
-原型代码允许粗糙；验证过的逻辑再抽进 `qsync-core`。M4/M5 不再另写原型，直接使用真实二进制。
+原型代码允许粗糙；验证过的逻辑再抽进 `qsync-core`。M4/M5 不再另写原型，直接使用
+真实二进制。`transport/` 是早期预留的传输模块名，当前数据面在 `transfer/`。
 
 ## 4. 实验规范
 

@@ -6,6 +6,14 @@ pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_MEMORY_CAP: usize = 1024 * 1024 * 1024;
 pub const MAX_INFLIGHT_CHUNKS_PER_WORKER: usize = 2;
 
+pub const MIN_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+pub const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+pub const CHUNK_SIZE_ALIGNMENT: u32 = 1024 * 1024;
+pub const MIN_PARALLEL: usize = 1;
+pub const MAX_PARALLEL: usize = 32;
+pub const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 2_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferConfig {
     pub file_size: u64,

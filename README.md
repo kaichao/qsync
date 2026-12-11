@@ -2,7 +2,9 @@
 
 单文件、高吞吐、可断点续传的点对点文件传输工具。
 
-当前状态：v0.1 骨架 + M1 TCP 原型 + M2 帧/校验原型 + M3 断点续传原型。生产代码尚未实现。
+当前状态：M4 核心链路完成（loopback）。真实 `qsync` 二进制已接入 SSH JSON 控制
+协议和 TCP 数据面，支持 `.qsync.part` / `.qsync.meta` 续传；真实 SSH、10 GiB 和
+性能优化属于 M5。M1/M2/M3 原型保留用于实验。
 
 ## 文档
 
@@ -15,8 +17,8 @@
 ## 目录
 
 ```text
-crates/qsync-core   数据平面库：chunk、调度、帧协议、checkpoint、文件 I/O、TCP
-crates/qsync        生产二进制：CLI、SSH、控制协议、server
+crates/qsync-core   数据平面库：chunk、调度、帧协议、checkpoint、传输引擎
+crates/qsync        生产二进制：CLI、SSH、JSON 控制协议、server
 prototypes          M1/M2/M3 原型，不进入发布构建
 experiments         实验配置、脚本、报告；原始结果不入库
 scripts             开发与测试数据生成脚本
@@ -29,12 +31,13 @@ testdata            大文件测试数据（不入库）
 
 ```bash
 docker build -t qsync:dev .
-docker build --target proto-runtime -t qsync-proto:dev .
-docker build --target m3-runtime -t qsync-m3:dev .
 ```
 
-M1 镜像在 M1 章节单独构建。完整 target 列表见
-[项目目录规划](docs/project-layout.md)。
+宿主机有 Rust 时也可以直接：
+
+```bash
+cargo build --release -p qsync
+```
 
 需要代理时给 builder 传参，代理不会进入运行镜像：
 
@@ -45,53 +48,61 @@ docker build \
   -t qsync:dev .
 ```
 
-宿主机有 Rust 时，也可以直接
-`cargo build --release -p qsync-prototypes --bin m1-tcp --bin m2-chunk --bin m3-resume`。
+原型镜像：`proto-runtime`、`m1-runtime`、`m3-runtime`。完整 target 列表见
+[项目目录规划](docs/project-layout.md)。
 
-## 原型快速开始
+## 快速开始
 
-### M1：多 TCP 连接基线
+前提：
+
+- 客户端已配置 SSH 免密认证，`ssh -o BatchMode=yes user@host true` 可以直接执行。
+- 远端 `PATH` 中有 `qsync`，或用 `--remote-bin` 指定绝对路径。
+- 客户端能直连 SSH 主机，以及 server 在 `ready` 中返回的数据端口。
 
 ```bash
-./scripts/gen-testdata.sh 1G testdata/test-1G.bin
+qsync send ./test.bin user@host:/data/test.bin \
+  --parallel 8 --chunk-size 16MiB
+```
+
+同一条命令重跑即可续传：目标同目录会保留 `test.bin.qsync.part` 和
+`test.bin.qsync.meta`。meta 与源身份或参数不匹配时默认报错；确认放弃旧状态后加
+`--overwrite`。
+
+退出码：2 参数、3 SSH/启动、4 数据连接、5 目标/文件系统、6 协议/校验、7 源变化、
+8 空间不足、9 版本/meta 不兼容、10 内部错误、130 Ctrl-C。
+
+M4 的协议、loopback 验证和已知限制见
+[M4 报告](experiments/reports/m4-ssh-integration.md)。
+
+## 原型实验
+
+M1 验证多 TCP 连接和缓冲区/分块吞吐；M2 加入 56 B 帧头、1 MiB 帧级 BLAKE3、
+chunk 哈希和 `ACK_COMMIT`；M3 加入 `.part`/`.meta`、bitmap、checkpoint 和
+kill -9 恢复。
+
+```bash
+# M1
 docker build --target m1-runtime -t qsync-m1:dev .
+./scripts/gen-testdata.sh 1G testdata/test-1G.bin
 docker run --rm -v "$PWD/testdata:/data:ro" qsync-m1:dev \
   local --file /data/test-1G.bin --connections 8 --buffer-size 1MiB --chunk-size 16MiB
-```
 
-M1 只验证多连接、buffer/chunk 和吞吐，不做 SSH、断点续传、哈希。
-结果见 [M1 报告](experiments/reports/m1-tcp-baseline.md)。
-
-### M2：帧与校验
-
-M2 加入 56 B 帧头、1 MiB 帧级 BLAKE3、每 chunk 哈希和 `ACK_COMMIT`：
-
-```bash
+# M2
+docker build --target proto-runtime -t qsync-proto:dev .
 docker run --rm -v "$PWD/testdata:/data:ro" qsync-proto:dev \
   local --file /data/test-1G.bin --connections 8 --chunk-size 16MiB
-```
 
-默认在传输后校验全文件和 chunk 哈希；原型调参参数见
-[prototypes/README.md](prototypes/README.md)。
-结果见 [M2 报告](experiments/reports/m2-chunk-baseline.md)。
-
-### M3：断点续传
-
-M3 增加 `.qsync.part` / `.qsync.meta`、bitmap 和 checkpoint：先
-`fdatasync` 数据，再原子更新 meta，最后才回 `ACK_COMMIT`；最终执行 fsync、
-rename、目录 fsync 并删除 meta。
-
-```bash
-# 正确性测试使用非零数据；全零文件的所有 chunk 哈希相同。
+# M3（必须使用非零随机数据）
 dd if=/dev/urandom of=testdata/test-1G-random.bin bs=1m count=1024 conv=fsync
+docker build --target m3-runtime -t qsync-m3:dev .
 docker run --rm --tmpfs /out:rw,size=2g -v "$PWD/testdata:/data:ro" qsync-m3:dev \
   local --file /data/test-1G-random.bin --out /out/out.bin \
   --connections 8 --chunk-size 16MiB --checkpoint-bytes 64MiB
 ```
 
-M3 原型仍用 `READY` 行传递 resume bitmap，尚未接入 SSH 控制协议。
-kill -9 恢复实验入口见 [experiments/README.md](experiments/README.md)，结果见
-[M3 报告](experiments/reports/m3-resume.md)。
+结果见 [M1](experiments/reports/m1-tcp-baseline.md)、
+[M2](experiments/reports/m2-chunk-baseline.md)、
+[M3](experiments/reports/m3-resume.md) 报告。
 
 ## 许可证
 

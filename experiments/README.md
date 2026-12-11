@@ -100,6 +100,18 @@ wall time in `meta.json`, `raw.jsonl`, `runs.csv` and `summary.json`. The
 experiment checks correctness and recovery, not peak throughput. Results are in
 `reports/m3-resume.md`.
 
+## M4
+
+M4 的验收以真实二进制为主，不再新增原型：
+
+```bash
+cargo test --workspace
+```
+
+`crates/qsync/tests/e2e.rs` 用本地 fake `ssh` 透传远端 `qsync server --stdio`，
+然后走真实 TCP 数据面。手工崩溃/续传和错误码验证见
+`reports/m4-ssh-integration.md`；真实 SSH/网卡实验留到 M5。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

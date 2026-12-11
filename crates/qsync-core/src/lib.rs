@@ -14,9 +14,14 @@ pub mod fileio;
 pub mod protocol;
 pub mod resource;
 pub mod scheduler;
+pub mod transfer;
 pub mod transport;
 
 pub use checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 pub use chunk::{Chunk, ChunkPlan};
 pub use config::TransferConfig;
-pub use error::{QsyncError, Result};
+pub use error::{ErrorCode, QsyncError, Result};
+pub use transfer::{
+    Progress, Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats, SenderOptions, SenderStats,
+    send,
+};

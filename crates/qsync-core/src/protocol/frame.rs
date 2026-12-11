@@ -211,6 +211,37 @@ pub fn encode_ack_commit(chunk_ids: &[u64]) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+/// Encode `ERROR`: `u32 code` followed by a UTF-8 message.
+pub fn encode_error(code: u32, message: &str) -> Result<Vec<u8>> {
+    let message = message.as_bytes();
+    let length = 4usize
+        .checked_add(message.len())
+        .ok_or_else(|| QsyncError::Protocol("ERROR payload length overflow".into()))?;
+    if length > MAX_FRAME_PAYLOAD {
+        return Err(QsyncError::Protocol("ERROR payload too large".into()));
+    }
+    let mut payload = Vec::with_capacity(length);
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(message);
+    Ok(payload)
+}
+
+/// Decode `ERROR` into its numeric code and UTF-8 message.
+pub fn decode_error(payload: &[u8]) -> Result<(u32, String)> {
+    if payload.len() < 4 {
+        return Err(QsyncError::Protocol(
+            "ERROR payload shorter than code".into(),
+        ));
+    }
+    let mut code_bytes = [0u8; 4];
+    code_bytes.copy_from_slice(&payload[..4]);
+    let code = u32::from_be_bytes(code_bytes);
+    let message = std::str::from_utf8(&payload[4..])
+        .map_err(|_| QsyncError::Protocol("ERROR message is not valid UTF-8".into()))?
+        .to_string();
+    Ok((code, message))
+}
+
 /// Decode `ACK_COMMIT`, validating that the payload length matches `count`.
 pub fn decode_ack_commit(payload: &[u8]) -> Result<Vec<u64>> {
     if payload.len() < 4 {
@@ -218,7 +249,9 @@ pub fn decode_ack_commit(payload: &[u8]) -> Result<Vec<u64>> {
             "ACK_COMMIT payload shorter than count".into(),
         ));
     }
-    let count = u32::from_be_bytes(payload[..4].try_into().expect("count width")) as usize;
+    let mut count_bytes = [0u8; 4];
+    count_bytes.copy_from_slice(&payload[..4]);
+    let count = u32::from_be_bytes(count_bytes) as usize;
     let expected = 4usize
         .checked_add(
             count
@@ -382,5 +415,17 @@ mod tests {
         let payload = encode_ack_commit(&[1, 2]).unwrap();
         assert!(decode_ack_commit(&payload[..payload.len() - 1]).is_err());
         assert!(decode_ack_commit(&payload[..0]).is_err());
+    }
+
+    #[test]
+    fn error_roundtrip() {
+        let payload = encode_error(4, "bad token").unwrap();
+        assert_eq!(decode_error(&payload).unwrap(), (4, "bad token".into()));
+    }
+
+    #[test]
+    fn error_rejects_malformed_payload() {
+        assert!(decode_error(&[]).is_err());
+        assert!(decode_error(&[0, 0, 0, 4, 0xff]).is_err());
     }
 }
