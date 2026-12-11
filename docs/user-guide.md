@@ -1,0 +1,326 @@
+# qsync 用户指南
+
+本指南面向使用 qsync 传输大文件的用户。它覆盖容器优先的部署方式、一次传输、
+断点续传、防火墙/NAT 和常见故障。协议、meta 布局和内部状态机见
+[v0.1 实现规格](v0.1-implementation-spec.md)；计划和边界见
+[路线图](roadmap.md)。
+
+## 1. 适用场景
+
+qsync 用于**两个节点之间传输一个普通文件**，目标大小 10 GB 以上：
+
+- Linux x86_64；
+- 可信局域网，数据面是明文 TCP；
+- 接收端有可用的 SSH 端点（宿主 sshd 或计算框架的 node-agent 内置 sshd）；
+- 发送端和接收端都使用兼容版本的 `qsync`。
+
+v0.1 不做目录、多文件、压缩、增量、去重、加密、自动重连、NAT 穿透、守护进程
+或 Web UI。需要这些能力时，应使用其他工具或在 qsync 之上另行设计。
+
+## 2. 运行模型
+
+qsync 的主要运行形式是**容器内的 qsync 进程**。宿主机二进制可以用于调试和
+兜底，但不是推荐入口。
+
+```text
+sender 容器                                receiver
+┌─────────────────────────┐               ┌─────────────────────────┐
+│ qsync + openssh-client  │  SSH 控制面   │ 宿主 sshd 或 node-agent │
+│ 挂载源文件              │ ────────────▶ │ 内置 sshd               │
+│                         │               │ qsync                   │
+│                         │  TCP 数据面   │ 挂载目标目录            │
+│                         │ ════════════▶ │                         │
+└─────────────────────────┘               └─────────────────────────┘
+```
+
+- **控制面**：`qsync send` 通过 SSH 启动远端
+  `qsync server --stdio`，交换 `ready`/`file_info`/`config`/`finish`/`result`。
+- **数据面**：独立 TCP 连接，传输帧、BLAKE3 校验、ACK 和 checkpoint。
+- **server 生命周期**：每次 `qsync send` 显式启动一个一次性的
+  `qsync server`；本次传输结束后退出。server 启动由 qsync 负责，不交给
+  node-agent 代管。从协议顺序看，server 先启动并返回 `ready`，之后才建立数据
+  通道；从命令入口看，这两步都由 `qsync send` 驱动，编排脚本不需要单独启动
+  server。多次 `qsync send` 对应多个 SSH 会话和多个 server 进程。
+- **node-agent**：属于计算框架，不属于 qsync。qsync 只要求它提供可执行
+  `qsync server --stdio` 的 SSH 端点，并放行数据端口段；qsync 不设计、
+  不实现 node-agent，也不要求它代理数据面。
+
+## 3. 准备
+
+### 3.1 qsync 二进制或镜像
+
+发送端需要 `qsync` 和 OpenSSH client。接收端需要 `qsync`，并在 SSH 登录后的
+`PATH` 中可执行，或通过 `--remote-bin` 指定绝对路径。
+
+如果使用容器：
+
+```bash
+docker build --target runtime -t qsync:dev .
+```
+
+- sender 镜像至少包含 `qsync` 和 `openssh-client`；
+- receiver 由宿主 sshd 或计算框架的 node-agent 提供，node-agent 镜像中需要有
+  `qsync`（或在 SSH 命令中通过绝对路径调用）。
+
+当前仓库的 Dockerfile 中：
+
+- `runtime` 是发送端/生产运行镜像；
+- `m5-runtime` 是带 sshd、iperf3、iptables 等的实验镜像，不是生产 receiver
+  镜像；
+- qsync 仓库不构建 node-agent 镜像。
+
+### 3.2 SSH 免密
+
+发送端必须能非交互登录接收端：
+
+```bash
+ssh -o BatchMode=yes user@node01 true
+```
+
+qsync 使用 `ssh -o BatchMode=yes -- <target> <command>`，不会提示输入密码。
+免密认证、host key、跳板机和端口映射都通过 OpenSSH 自身配置完成。接收端的
+host key 必须已经在 `known_hosts` 中，否则 BatchMode 会直接失败；容器中挂载
+`~/.ssh` 时，建议预先准备只读的 `known_hosts`。
+
+### 3.3 SSH 端口映射
+
+qsync 没有 `--ssh-port` 参数。容器映射了非 22 端口时，用 `~/.ssh/config`：
+
+```sshconfig
+Host node01
+  HostName 10.0.0.11
+  Port 2222
+  User root
+  IdentityFile ~/.ssh/qsync_ed25519
+```
+
+然后可以使用：
+
+```bash
+qsync send /data/source.bin node01:/data/dest.bin
+```
+
+目标写成 `user@host:path` 或 `host:path` 均可；`user` 可以和 SSH config 配合。
+
+### 3.4 数据端口
+
+server 默认使用临时端口；生产环境建议指定范围：
+
+```bash
+--port-range 41000-41010
+```
+
+接收端必须放行该范围；如果经过 NAT 或容器端口映射，还要把该范围映射到
+receiver。qsync 不做 NAT 穿透，也不做反向连接。
+
+### 3.5 目标路径
+
+目标是**文件路径**，不能是目录或以 `/` 结尾。目标父目录必须存在且可写，
+qsync 不自动创建目录。目标、`.qsync.part`、`.qsync.meta` 不能是符号链接。
+
+## 4. 快速开始
+
+### 4.1 容器发送（推荐）
+
+在 sender 容器中挂载源文件和 SSH 配置：
+
+```bash
+docker run --rm \
+  -v "$PWD:/data:ro" \
+  -v "$HOME/.ssh:/root/.ssh:ro" \
+  qsync:dev send /data/source.bin user@node01:/data/dest.bin \
+  --remote-bin /usr/local/bin/qsync \
+  --port-range 41000-41010
+```
+
+前提：
+
+- sender 容器能解析并访问 `node01`；
+- `node01` 的 SSH 端点允许执行
+  `/usr/local/bin/qsync server --stdio`；
+- `41000-41010` 从 sender 可达。
+
+如果 receiver 是同一 Docker network 中的 node-agent 容器，可以直接使用
+服务名；如果 SSH 端口映射到宿主机，使用 `~/.ssh/config` 的 `Host/Port`。
+
+### 4.2 宿主机二进制（兜底）
+
+```bash
+qsync send /data/source.bin user@node01:/data/dest.bin \
+  --parallel 8 --chunk-size 16MiB --port-range 41000-41010
+```
+
+首次使用建议先用 1 GiB 文件验证 SSH、端口段和权限，再跑 10 GiB。
+
+### 4.3 接收端
+
+接收端不需要手工启动 qsync server。`qsync send` 会通过 SSH 执行：
+
+```text
+qsync server --stdio
+```
+
+server 只服务本次传输，完成后退出。计算框架只需要保证：
+
+1. SSH 端点可登录；
+2. `qsync` 可执行（或在 `--remote-bin` 指定路径）；
+3. 目标目录可写；
+4. 数据端口段从 sender 可达。
+
+## 5. 多次传输与并发
+
+- **顺序多次 send**：每次启动新的 server，互不影响。
+- **不同目标并发**：可以并行；每个 server 使用自己的 token 和数据端口，
+  需要足够的端口范围和系统资源。
+- **同一目标并发**：会争用 `.qsync.part`/`.qsync.meta`，不要这样做；请串行，
+  或改用不同目标路径。`--overwrite` 不是并发锁。
+- server 启动成本相对于 10 GiB 传输可以忽略，因此 v0.1 不提供常驻 server
+  复用。预启动一个 server 再让多个 send 连接的模式不在 v0.1 范围内。
+
+## 6. 断点续传
+
+重跑同一条命令即可续传：
+
+```bash
+qsync send /data/source.bin user@node01:/data/dest.bin \
+  --port-range 41000-41010
+```
+
+- 目标同目录会保留 `<dest>.qsync.part` 和 `<dest>.qsync.meta`。
+- 已提交的 chunk 会跳过；只重传未提交部分。
+- `.meta` 不匹配源身份、文件大小、chunk 大小或校验失败时，默认报错。
+- 确认旧状态可以放弃时，加 `--overwrite` 重新开始。
+- 传输成功后 `.part` 和 `.meta` 会自动清理；不要手工删除正在续传的状态。
+
+源文件身份使用 size、mtime、inode 和 device 校验。传输过程中源文件被修改会
+以退出码 7 中止。
+
+## 7. 防火墙与 NAT
+
+需要放行两类流量：
+
+1. SSH 端口（通常 22，或容器映射端口）；
+2. qsync 数据端口段，例如 `41000-41010`。
+
+NAT/容器场景：
+
+- DNAT/端口映射必须覆盖数据端口段；
+- 只映射 SSH 端口不够，数据连接会失败；
+- node-agent 不应代理数据面；数据连接应直连 qsync server；
+- 云安全组、物理防火墙和容器网络策略都要放行该范围。
+
+qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可信网络应使用 VPN
+或受控隧道承载整个连接，而不是只加密 SSH 控制面。
+
+## 8. 退出码与故障排查
+
+| 退出码 | 含义 | 常见处理 |
+|---:|---|---|
+| 0 | 成功 | 校验目标 SHA-256、确认无 sidecar 残留 |
+| 2 | 参数/用法错误 | 检查 `--parallel`、`--chunk-size`、`--port-range` |
+| 3 | SSH/启动失败 | 检查 `ssh -o BatchMode=yes host true`、key、`--remote-bin` |
+| 4 | 数据连接失败/中断 | 检查数据端口段、防火墙/NAT、端口范围 |
+| 5 | 目标/文件系统/权限/空间 | 检查目标是否存在、父目录权限、磁盘空间 |
+| 6 | 校验/协议错误 | 重跑；持续出现时保留日志和 meta |
+| 7 | 源文件变化 | 确保源文件稳定后重跑 |
+| 8 | 磁盘空间不足 | 扩容或清理目标文件系统 |
+| 9 | 协议/meta 不兼容 | 确认版本；必要时人工清理或 `--overwrite` |
+| 10 | 内部错误 | 保留 stderr 日志和现场，提交问题 |
+| 130 | Ctrl-C | 重跑即可续传 |
+
+常见问题：
+
+- **SSH 成功但数据连接失败**：通常是数据端口段未放行，或 NAT 只映射了 SSH。
+- **`qsync: remote qsync exited with ...`**：远端 `qsync` 不存在、不可执行，
+  或 `--remote-bin` 路径错误。
+- **目标已存在**：默认不覆盖；确认后加 `--overwrite`。
+- **meta 不匹配**：源文件或参数变了；确认可放弃旧状态后再 `--overwrite`。
+- **进度只显示 MiB**：v0.1 的进度输出较简单；不影响传输正确性。
+
+## 9. 性能与调参
+
+默认值适合大多数 10 GE 以内场景：
+
+- `--parallel 8`
+- `--chunk-size 16MiB`
+- `--inflight-chunks 2`
+- `--checkpoint-bytes 256MiB`、`--checkpoint-interval 2s`
+- `--connect-timeout 10s`、`--idle-timeout 60s`
+
+参考结果：
+
+- 物理 10GE、tmpfs 目标：约 1119 MiB/s，接近线速；
+- 物理 10GE、`/data` 磁盘目标：约 750 MiB/s，受目标磁盘限制；
+- 容器 tmpfs：约 2.17 GiB/s；
+- 容器 10 GiB 磁盘：约 740 MiB/s。
+
+不要在没有 profiling 的情况下改默认值。`--parallel` 增大不一定更快；目标磁盘
+或 CPU 可能先成为瓶颈。`--memory-limit` 是预算上限，不是缓存大小；实际内存
+主要由 `--parallel` 决定。
+
+## 10. 命令行参数
+
+### `qsync send`
+
+```text
+qsync send <source> <user@host:path> [options]
+```
+
+| 参数 | 说明 | 默认/范围 |
+|---|---|---|
+| `--parallel N` | 并行 TCP 连接数 | 8，1～32 |
+| `--chunk-size SIZE` | chunk 大小 | 16 MiB，4～64 MiB，1 MiB 对齐 |
+| `--memory-limit auto\|SIZE` | 内存预算上限 | auto；auto 为 `min(MemAvailable×20%, 1 GiB)` |
+| `--checkpoint-bytes SIZE` | 接收端 checkpoint 字节阈值 | 256 MiB |
+| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 2 s |
+| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | 2，1～8 |
+| `--connect-timeout DURATION` | 单条数据连接超时 | 10 s |
+| `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
+| `--port-range A-B` | 数据端口范围 | 临时端口 |
+| `--ssh PATH` | SSH 可执行文件 | `ssh` |
+| `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
+| `--overwrite` | 覆盖目标或重建残留状态 | false |
+| `--encrypt off` | v0.1 仅支持 off | off |
+| `--protocol tcp` | v0.1 仅支持 tcp | tcp |
+| `--verbose` | 详细日志到 stderr | false |
+
+`SIZE` 支持 `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` 等后缀；`DURATION` 支持
+`500ms`、`2s`、`1m`、`1h` 等写法。`--help` 和 `--version` 由 clap 提供。
+
+### `qsync server`
+
+```text
+qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] \
+  [--idle-timeout DURATION] [--port-range A-B] [--verbose]
+```
+
+这是内部接收端命令，通常不需要手工执行；它由 `qsync send` 通过 SSH 启动。
+`--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 由 `qsync send`
+自动传入，手工执行时才需要显式指定。
+
+### 内部常量
+
+以下值不暴露为参数：帧缓冲 1 MiB、`--parallel` 上限 32、chunk 4～64 MiB、
+`ready`/`config`/`result` 超时、接收端 accept timeout 60 秒、进度刷新 1 秒。
+它们是协议约束或安全边界。
+
+## 11. 安全边界
+
+- v0.1 数据面是**明文 TCP**，只用于可信局域网。
+- SSH 只保护控制面；数据连接的 token 也以明文传输。
+- 不要把数据端口暴露到不可信网络；需要跨不可信网络时，使用 VPN 或受控隧道。
+- 接收端使用专用用户和专用 key；多租户环境建议通过 sshd 的 forced command
+  或包装脚本限制为 qsync 所需命令。
+- qsync 不实现 node-agent；node-agent 的密钥、配额、路径限制由计算框架负责。
+
+## 12. 已知限制
+
+- 只传单个普通文件；不支持目录、多文件、递归同步。
+- 不支持压缩、去重、增量差异。
+- 不支持 TLS/QUIC/加密数据面。
+- 不支持自动重连；断线后重跑同一命令续传。
+- 不支持 NAT 穿透、反向连接或服务发现。
+- 不支持预先启动一个 server 供多个 send 复用。
+- 不保留源文件 mode/mtime/xattr；目标权限由接收端 umask 决定。
+- 不做默认全文件校验；传输正确性依赖帧/chunk 校验和最终提交语义。
+- IPv6 目标解析存在，但 v0.1 server 数据监听是 IPv4-only；IPv6 数据面未验证。

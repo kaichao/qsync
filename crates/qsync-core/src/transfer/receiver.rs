@@ -15,7 +15,8 @@ use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
 use crate::config::{
-    CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
+    CHUNK_SIZE_ALIGNMENT, DEFAULT_READ_BUFFER_SIZE, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE,
+    MIN_PARALLEL,
 };
 use crate::error::{ErrorCode, QsyncError, Result};
 use crate::fileio::{preallocate, write_all_at};
@@ -848,7 +849,7 @@ fn handle_connection(
         .try_clone()
         .map_err(|err| QsyncError::DataConnection(format!("clone data stream: {err}")))?;
     writer.set_nodelay(true).ok();
-    let mut reader = FrameReader::new(BufReader::with_capacity(64 * 1024, stream));
+    let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, stream));
 
     let auth = reader
         .next_frame()

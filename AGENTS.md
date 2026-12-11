@@ -8,15 +8,17 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 
 按顺序阅读：
 
-1. `README.md`：当前状态和可运行命令。
-2. `docs/README.md`：文档索引和阶段状态。
-3. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
-4. `docs/project-layout.md`：目录边界和多阶段原型规则。
-5. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、故障测试、瓶颈和限制。
-6. `experiments/reports/m5-physical.md`：r01/r02 物理 10GE 基线。
-7. `experiments/reports/m5-nat.md`：容器 NAT/防火墙和端口段验证。
-8. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
-9. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
+1. `README.md`：当前状态、容器优先入口和可运行命令。
+2. `docs/user-guide.md`：用户安装、容器部署、传输、续传和故障排查。
+3. `docs/roadmap.md`：当前缺口、M6 计划、部署边界和功能取舍。
+4. `docs/README.md`：文档索引和阶段状态。
+5. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
+6. `docs/project-layout.md`：目录边界和多阶段原型规则。
+7. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、故障测试、瓶颈和限制。
+8. `experiments/reports/m5-physical.md`：r01/r02 物理 10GE 基线。
+9. `experiments/reports/m5-nat.md`：容器 NAT/防火墙和端口段验证。
+10. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
+11. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
 
 ## 2. 项目目标与边界
 
@@ -25,11 +27,19 @@ M4 真实二进制链路已完成；M5 已完成 Docker 真实 sshd 容器网络
 10GE 的 1/10 GiB 基线、真实 SSH kill -9 续传检查、容器 NAT/防火墙验证，以及
 ACK 丢失和最终 rename 故障的自动化测试。
 
+主要运行形式是容器内的 qsync 进程。计算框架的 node-agent 属于外部组件：
+qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync 只要求 receiver
+的 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。
+
 必须保持的边界：
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
 - v0.1 数据面是可信局域网内的明文 TCP；不做 TLS、QUIC、加密。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
+- `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
+  server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
+- 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得代理
+  数据面。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
 - `prototypes/` 和 `experiments/` 不进入发布构建。
@@ -58,16 +68,18 @@ ACK 丢失和最终 rename 故障的自动化测试。
 - M5 故障注入自动化：ACK 丢失用“sender 持有过期 bitmap”验证已提交 chunk
   的幂等重传；真实二进制 e2e 覆盖 rename 前和 rename 后删 meta 前两种残局。
 
-M5 已完成，下一步是 M6 发布与可复现交付。物理 10GE 的 tmpfs 结果已达到线速，
-不支持再做批量 ACK、socket buffer 或 Tokio 化。
+M5 已完成，下一步是 M6 发布与可复现交付；当前先做用户文档和发布边界整理。
+物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
+Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
+的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
 
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
   使用 Tokio 任务。M5 容器基线没有显示阻塞线程是瓶颈；不要在没有 profiling
   的情况下重写。
-- `--memory-limit` 只做最小检查；v0.1 每连接固定 1 MiB 帧缓冲，不做运行时
-  自适应缩容。
+- `--memory-limit` 执行 `min(user_limit, MemAvailable×20%, 1 GiB)` 预算检查，
+  但不按预算动态扩缩 buffer；每连接固定 1 MiB 帧缓冲 + 64 KiB 读缓冲。
 - ACK 丢失用过期 sender bitmap 模拟；真实二进制 e2e 已覆盖 rename 前和
   rename 后删 meta 前两种崩溃残局，但未在产品二进制里加入进程级 failpoint。
 - 真实 SSH、真实 SSH kill -9 续传、物理 10GE 和真实跨机 10 GiB 已验证；
@@ -108,7 +120,7 @@ Docker 原型/生产镜像：
 docker build --target proto-runtime -t qsync-proto:dev .
 docker build --target m3-runtime -t qsync-m3:dev .
 docker build --target m5-runtime -t qsync-m5:dev .
-docker build -t qsync:dev .
+docker build --target runtime -t qsync:dev .
 ```
 
 构建需要代理时，给 builder 传 `HTTP_PROXY`/`HTTPS_PROXY` 构建参数；代理不应进入
@@ -126,7 +138,8 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - 数据帧头固定 56 B；最大 payload 1 MiB；默认 chunk 16 MiB。
 - 帧 checksum 是 `BLAKE3-256(payload)`；chunk 哈希由该 chunk 各帧的 32 B checksum
   顺序增量计算，不要对同一份 payload 做第二次全量哈希。
-- 默认每连接最多 2 个未 commit chunk；不要无界预读或整 chunk 缓冲。
+- 默认每连接最多 2 个未 commit chunk（CLI 可配 1～8）；不要无界预读或整
+  chunk 缓冲。
 - 接收端只有在 `fdatasync(.part)` 和 meta 原子持久化都完成后，才能发送
   `ACK_COMMIT`。顺序必须是：数据同步 → bitmap/hash 更新 → meta 写入 → ACK。
 - 最终提交：强制提交全部 pending → fsync `.part` → rename → fsync 目录 →
@@ -135,6 +148,9 @@ python3 -I experiments/scripts/run_m3_resume.py \
   `hard_link` + `unlink`；两者同名同 inode 的崩溃残局必须按“已提交完成”
   清理 `.part`。
 - 已提交 chunk 再次到达时必须幂等：不重写数据，仍回 ACK。
+- `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后退出。
+  不要引入常驻 server、多传输复用或 node-agent 内部协议；node-agent 只提供
+  SSH 入口，数据面必须直连 qsync server。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、
@@ -182,3 +198,14 @@ python3 -I experiments/scripts/run_m3_resume.py \
 6. 物理网卡基线必须使用真实跨机路径；Docker bridge 结果不能代替物理网卡结论。
 7. M5 收尾已包含容器 NAT/防火墙和 ACK-loss/rename 故障测试；发布前仍需在
    目标部署的防火墙或安全组上做一次真实端口段验证。
+
+## 10. 文档分工
+
+- `README.md`：最短入口，不展开协议和实验细节。
+- `docs/user-guide.md`：用户操作、容器部署、续传、防火墙/NAT 和故障排查。
+- `docs/roadmap.md`：当前缺口、M6 计划、部署边界和功能取舍。
+- `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
+- `docs/project-layout.md`：仓库结构、依赖方向和多阶段规则。
+- `experiments/reports/`：实验证据和结论，不是用户指南。
+- 不新增 `install`/`quickstart`/`container`/`faq` 等碎片文档；相关内容并入
+  README 或用户指南。

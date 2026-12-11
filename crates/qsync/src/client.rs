@@ -7,18 +7,18 @@ use std::time::Duration;
 
 use qsync_core::checkpoint::SourceIdentity;
 use qsync_core::config::{
-    CHUNK_SIZE_ALIGNMENT, DEFAULT_BUFFER_SIZE, MAX_CHUNK_SIZE, MAX_INFLIGHT_CHUNKS_PER_WORKER,
-    MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
+    CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
 };
 use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, TOKEN_BYTES, TRANSFER_ID_BYTES,
 };
+use qsync_core::resource::MemoryBudget;
 use qsync_core::transfer::sender::{Progress, SenderOptions, send};
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{SendArgs, parse_size};
 use crate::session::ControlChannel;
-use crate::ssh::{parse_destination, remote_command};
+use crate::ssh::{RemoteServerOptions, parse_destination, remote_command};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,7 +40,14 @@ pub fn run(args: SendArgs) -> Result<()> {
     let file_size = metadata.len();
     let source = SourceIdentity::from_metadata(&metadata)?;
 
-    let command = remote_command(&args.remote_bin, args.port_range.as_deref(), args.verbose);
+    let command = remote_command(RemoteServerOptions {
+        remote_bin: &args.remote_bin,
+        port_range: args.port_range.as_deref(),
+        verbose: args.verbose,
+        checkpoint_bytes: args.checkpoint_bytes,
+        checkpoint_interval: args.checkpoint_interval,
+        idle_timeout: args.idle_timeout,
+    });
     let mut channel = ControlChannel::spawn(&args.ssh, &remote.ssh_target, &command)?;
 
     let ready = channel.recv(READY_TIMEOUT).map_err(|err| match err {
@@ -96,7 +103,12 @@ pub fn run(args: SendArgs) -> Result<()> {
         return Ok(());
     }
 
-    let streams = connect_streams(&remote.connect_host, port, args.parallel)?;
+    let streams = connect_streams(
+        &remote.connect_host,
+        port,
+        args.parallel,
+        args.connect_timeout,
+    )?;
     let progress = Arc::new(Progress::default());
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let progress_thread = {
@@ -124,7 +136,7 @@ pub fn run(args: SendArgs) -> Result<()> {
             expected_source: source,
             chunk_size,
             parallel: args.parallel,
-            inflight: MAX_INFLIGHT_CHUNKS_PER_WORKER,
+            inflight: args.inflight_chunks,
             resume_bitmap: bitmap,
             transfer_id,
             token,
@@ -188,20 +200,30 @@ fn validate_args(args: &SendArgs) -> Result<()> {
             "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
         )));
     }
-    if args.memory_limit != "auto" {
-        let bytes = parse_size(&args.memory_limit).map_err(QsyncError::Config)?;
-        let minimum = args.parallel as u64 * DEFAULT_BUFFER_SIZE as u64;
-        if bytes < minimum {
-            return Err(QsyncError::Config(format!(
-                "memory limit must be at least {minimum} bytes for {} parallel connections",
-                args.parallel
-            )));
-        }
-    }
+    let memory_limit = parse_memory_limit(&args.memory_limit)?;
+    let budget = MemoryBudget::detect(memory_limit, args.parallel)?;
+    tracing::debug!(
+        available = budget.available,
+        budget = budget.budget,
+        required = budget.required,
+        "memory budget"
+    );
     Ok(())
 }
 
-fn connect_streams(host: &str, port: u16, count: usize) -> Result<Vec<TcpStream>> {
+fn parse_memory_limit(value: &str) -> Result<Option<u64>> {
+    if value == "auto" {
+        return Ok(None);
+    }
+    parse_size(value).map(Some).map_err(QsyncError::Config)
+}
+
+fn connect_streams(
+    host: &str,
+    port: u16,
+    count: usize,
+    timeout: Duration,
+) -> Result<Vec<TcpStream>> {
     let addresses: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|err| QsyncError::DataConnection(format!("resolve {host}:{port}: {err}")))?
@@ -217,7 +239,7 @@ fn connect_streams(host: &str, port: u16, count: usize) -> Result<Vec<TcpStream>
         let mut last_error = None;
         let mut connected = None;
         for address in &addresses {
-            match TcpStream::connect_timeout(address, Duration::from_secs(10)) {
+            match TcpStream::connect_timeout(address, timeout) {
                 Ok(stream) => {
                     connected = Some(stream);
                     break;
@@ -264,4 +286,16 @@ fn throughput_mib_s(bytes: u64, elapsed: Duration) -> f64 {
         return 0.0;
     }
     bytes as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_memory_limit() {
+        assert_eq!(parse_memory_limit("auto").unwrap(), None);
+        assert_eq!(parse_memory_limit("512M").unwrap(), Some(512 * 1024 * 1024));
+        assert!(parse_memory_limit("nope").is_err());
+    }
 }

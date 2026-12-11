@@ -1,6 +1,10 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+
+const MIN_INFLIGHT_CHUNKS: usize = 1;
+const MAX_INFLIGHT_CHUNKS: usize = 8;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +40,25 @@ pub struct SendArgs {
     /// Memory budget: auto or a size such as 512M/2G.
     #[arg(long, default_value = "auto")]
     pub memory_limit: String,
+    /// Bytes received before forcing a checkpoint commit.
+    #[arg(long, default_value = "256MiB", value_parser = parse_positive_size)]
+    pub checkpoint_bytes: u64,
+    /// Maximum time between checkpoint commits.
+    #[arg(long, default_value = "2s", value_parser = parse_duration)]
+    pub checkpoint_interval: Duration,
+    /// Uncommitted chunks allowed per worker, 1..=8.
+    #[arg(
+        long,
+        default_value_t = qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER,
+        value_parser = parse_inflight
+    )]
+    pub inflight_chunks: usize,
+    /// Timeout for each data TCP connection.
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    pub connect_timeout: Duration,
+    /// Receiver idle timeout before aborting.
+    #[arg(long, default_value = "60s", value_parser = parse_duration)]
+    pub idle_timeout: Duration,
     /// Server data port range, A-B.
     #[arg(long)]
     pub port_range: Option<String>,
@@ -64,6 +87,15 @@ pub struct ServerArgs {
     /// Use stdin/stdout as the JSON Lines control channel.
     #[arg(long)]
     pub stdio: bool,
+    /// Bytes received before forcing a checkpoint commit.
+    #[arg(long, default_value = "256MiB", value_parser = parse_positive_size)]
+    pub checkpoint_bytes: u64,
+    /// Maximum time between checkpoint commits.
+    #[arg(long, default_value = "2s", value_parser = parse_duration)]
+    pub checkpoint_interval: Duration,
+    /// Exit after this long without a valid frame.
+    #[arg(long, default_value = "60s", value_parser = parse_duration)]
+    pub idle_timeout: Duration,
     /// Data port range, A-B. Defaults to an ephemeral port.
     #[arg(long)]
     pub port_range: Option<String>,
@@ -75,6 +107,62 @@ pub struct ServerArgs {
 fn parse_chunk_size(input: &str) -> std::result::Result<u32, String> {
     let bytes = parse_size(input)?;
     u32::try_from(bytes).map_err(|_| format!("chunk size {input:?} does not fit in u32"))
+}
+
+fn parse_positive_size(input: &str) -> std::result::Result<u64, String> {
+    let bytes = parse_size(input)?;
+    if bytes == 0 {
+        return Err(format!("size {input:?} must be greater than zero"));
+    }
+    Ok(bytes)
+}
+
+fn parse_inflight(input: &str) -> std::result::Result<usize, String> {
+    let value = input
+        .trim()
+        .parse::<usize>()
+        .map_err(|err| format!("invalid in-flight chunk count {input:?}: {err}"))?;
+    if !(MIN_INFLIGHT_CHUNKS..=MAX_INFLIGHT_CHUNKS).contains(&value) {
+        return Err(format!(
+            "in-flight chunks must be {MIN_INFLIGHT_CHUNKS}..={MAX_INFLIGHT_CHUNKS}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parse a duration with a single unit: `500ms`, `2s`, `1m` or `1h`.
+pub fn parse_duration(input: &str) -> std::result::Result<Duration, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty duration".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (number, multiplier_ms) = if let Some(value) = lower.strip_suffix("ms") {
+        (value, 1u64)
+    } else if let Some(value) = lower.strip_suffix('s') {
+        (value, 1000u64)
+    } else if let Some(value) = lower.strip_suffix('m') {
+        (value, 60_000u64)
+    } else if let Some(value) = lower.strip_suffix('h') {
+        (value, 3_600_000u64)
+    } else {
+        return Err(format!(
+            "invalid duration {input:?}: expected 500ms, 2s, 1m or 1h"
+        ));
+    };
+
+    let number = number
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| format!("invalid duration {input:?}: {err}"))?;
+    let millis = number
+        .checked_mul(multiplier_ms)
+        .ok_or_else(|| format!("duration {input:?} overflows u64"))?;
+    if millis == 0 {
+        return Err(format!("duration {input:?} must be greater than zero"));
+    }
+    Ok(Duration::from_millis(millis))
 }
 
 /// Parse a size with optional binary/decimal suffix. v0.1 uses this for CLI
@@ -147,5 +235,123 @@ mod tests {
     #[test]
     fn chunk_size_parser_rejects_overflow() {
         assert!(parse_chunk_size("5GiB").is_err());
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2s").unwrap(), Duration::from_secs(2));
+        assert_eq!(parse_duration("1m").unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(
+            parse_duration(" 250MS ").unwrap(),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_durations() {
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("2").is_err());
+        assert!(parse_duration("2d").is_err());
+        assert!(parse_duration("-1s").is_err());
+    }
+
+    #[test]
+    fn parses_positive_sizes() {
+        assert_eq!(parse_positive_size("256MiB").unwrap(), 256 * 1024 * 1024);
+        assert!(parse_positive_size("0").is_err());
+        assert!(parse_positive_size("0MiB").is_err());
+    }
+
+    #[test]
+    fn parses_inflight_range() {
+        assert_eq!(parse_inflight("1").unwrap(), 1);
+        assert_eq!(parse_inflight("8").unwrap(), 8);
+        assert!(parse_inflight("0").is_err());
+        assert!(parse_inflight("9").is_err());
+        assert!(parse_inflight("nope").is_err());
+    }
+
+    #[test]
+    fn server_defaults_match_core_constants() {
+        let cli = Cli::try_parse_from(["qsync", "server", "--stdio"]).unwrap();
+        let Command::Server(args) = cli.command else {
+            panic!("expected server command");
+        };
+        assert_eq!(
+            args.checkpoint_bytes,
+            qsync_core::config::DEFAULT_CHECKPOINT_BYTES
+        );
+        assert_eq!(
+            args.checkpoint_interval,
+            Duration::from_millis(qsync_core::config::DEFAULT_CHECKPOINT_INTERVAL_MS)
+        );
+        assert_eq!(args.idle_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn send_defaults_match_server_defaults() {
+        let send = Cli::try_parse_from(["qsync", "send", "source.bin", "host:/dest.bin"]).unwrap();
+        let Command::Send(send) = send.command else {
+            panic!("expected send command");
+        };
+        let server = Cli::try_parse_from(["qsync", "server", "--stdio"]).unwrap();
+        let Command::Server(server) = server.command else {
+            panic!("expected server command");
+        };
+        assert_eq!(send.checkpoint_bytes, server.checkpoint_bytes);
+        assert_eq!(send.checkpoint_interval, server.checkpoint_interval);
+        assert_eq!(send.idle_timeout, server.idle_timeout);
+        assert_eq!(
+            send.inflight_chunks,
+            qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER
+        );
+        assert_eq!(send.connect_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn send_accepts_configurable_knobs() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--checkpoint-bytes",
+            "128MiB",
+            "--checkpoint-interval",
+            "500ms",
+            "--inflight-chunks",
+            "4",
+            "--connect-timeout",
+            "3s",
+            "--idle-timeout",
+            "1m",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.checkpoint_bytes, 128 * 1024 * 1024);
+        assert_eq!(args.checkpoint_interval, Duration::from_millis(500));
+        assert_eq!(args.inflight_chunks, 4);
+        assert_eq!(args.connect_timeout, Duration::from_secs(3));
+        assert_eq!(args.idle_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn send_rejects_inflight_above_limit() {
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--inflight-chunks",
+                "9",
+            ])
+            .is_err()
+        );
     }
 }

@@ -3,6 +3,7 @@
 pub const DEFAULT_CHUNK_SIZE: u32 = 16 * 1024 * 1024;
 pub const DEFAULT_PARALLEL: usize = 8;
 pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
+pub const DEFAULT_READ_BUFFER_SIZE: usize = 64 * 1024;
 pub const DEFAULT_MEMORY_CAP: usize = 1024 * 1024 * 1024;
 pub const MAX_INFLIGHT_CHUNKS_PER_WORKER: usize = 2;
 

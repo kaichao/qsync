@@ -21,6 +21,8 @@ qsync/
 │
 ├── docs/
 │   ├── README.md
+│   ├── user-guide.md               # 用户操作与运维
+│   ├── roadmap.md                  # 计划、缺口和决策记录
 │   ├── qsync-design-insights.md
 │   ├── v0.1-implementation-spec.md
 │   └── project-layout.md
@@ -51,8 +53,6 @@ qsync/
 │       │   ├── ssh.rs
 │       │   ├── client.rs
 │       │   ├── server.rs
-│       │   ├── session.rs
-│       │   ├── ssh.rs
 │       │   └── progress.rs
 │       └── tests/                 # 含真实二进制 loopback e2e
 │
@@ -96,7 +96,7 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 | M3 断点续传 | `qsync-core` + `m3_resume.rs` | kill -9 恢复、重复传输量 |
 | M4 SSH 集成 | `crates/qsync-core/src/transfer` + `crates/qsync` | 一条命令端到端；loopback 集成测试 |
 | M5 性能优化 | `crates/qsync` + `experiments/` | 真实 SSH/网卡、参数扫描、瓶颈定位 |
-| M6 发布 | docs、CI、release checklist | 可安装、可复现 |
+| M6 发布 | docs、CI、release checklist | 容器优先、可安装、可复现 |
 
 原型代码允许粗糙；验证过的逻辑再抽进 `qsync-core`。M4/M5 不再另写原型，直接使用
 真实二进制。`transport/` 是早期预留的传输模块名，当前数据面在 `transfer/`。
@@ -114,18 +114,27 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 
 ## 5. Docker 构建
 
+qsync 的主要运行形式是容器内进程。这里的镜像是 **qsync 自身镜像**；receiver
+的 sshd 由节点 sshd 或计算框架的 node-agent 提供，qsync 仓库不构建 node-agent
+镜像。
+
 - `Dockerfile` 的 `builder` 阶段使用 `rust:1.100.1`，编译 `qsync`、`m1-tcp`、`m2-chunk` 和 `m3-resume`。
-- `runtime` 阶段只复制 `qsync`，并安装 `openssh-client`、`ca-certificates`；这是最终生产镜像。
+- `runtime` 阶段只复制 `qsync`，并安装 `openssh-client`、`ca-certificates`；
+  这是发送端/生产运行镜像。
+- receiver 需要宿主 sshd 或 node-agent 内置 sshd，并且能执行
+  `qsync server --stdio`；数据端口段必须从 sender 可达。
 - `proto-runtime` 阶段复制 `m1-tcp`、`m2-chunk` 与 `m3-resume`，用于对比实验；不含 Rust 工具链。
 - `m1-runtime` 阶段只复制 `m1-tcp`，保留为 M1 基线镜像。
 - `m3-runtime` 阶段只复制 `m3-resume`，用于断点续传实验。
 - `m5-runtime` 阶段加入 `openssh-server/client`、`iperf3`、`sysstat`、`iptables`
   等测量/网络工具，用于 M5 的 Docker 真实 sshd 基线、NAT/防火墙验证和续传
-  实验；不进入生产镜像。
+  实验；不进入生产镜像，也不是正式 receiver 镜像。
 - 构建参数 `HTTP_PROXY`/`HTTPS_PROXY` 只用于 builder 的 cargo 下载，不进入运行镜像。
+- 当前 Dockerfile 的最后阶段是 `m5-runtime`；构建发送端镜像时必须显式使用
+  `--target runtime`。M6 会修正默认 target 或固定所有脚本的 target。
 
 ```bash
-docker build -t qsync:dev .
+docker build --target runtime -t qsync:dev .
 docker build --target proto-runtime -t qsync-proto:dev .
 docker build --target m1-runtime -t qsync-m1:dev .
 docker build --target m3-runtime -t qsync-m3:dev .
@@ -140,3 +149,7 @@ docker build --target m5-runtime -t qsync-m5:dev .
 - 一个 `prototypes` package 多个 bin，不为每个阶段建 crate。
 - 大文件不入库；`testdata/` 只放生成说明。
 - 只在出现第二种实现或明确复用需求时再拆模块/抽象。
+- qsync 不实现 node-agent；node-agent 属于计算框架。qsync 只依赖 SSH 端点
+  执行 `qsync server --stdio`。
+- 不做常驻 qsync server、多传输复用或 `qsync receive`；除非出现“完全不允许
+  SSH”的明确需求，再单独立项。

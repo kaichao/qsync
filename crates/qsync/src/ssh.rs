@@ -1,7 +1,10 @@
 //! Remote target parsing and the remote server command line.
 //!
 //! Destination paths are never interpolated into the remote shell command;
-//! only `remote_bin` and the port range are shell-escaped arguments.
+//! the remote binary, port range, and server-side tuning values are
+//! shell-escaped arguments.
+
+use std::time::Duration;
 
 use qsync_core::{QsyncError, Result};
 
@@ -91,16 +94,36 @@ pub fn shell_escape(value: &str) -> String {
     escaped
 }
 
-pub fn remote_command(remote_bin: &str, port_range: Option<&str>, verbose: bool) -> String {
-    let mut command = format!("{} server --stdio", shell_escape(remote_bin));
-    if verbose {
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteServerOptions<'a> {
+    pub remote_bin: &'a str,
+    pub port_range: Option<&'a str>,
+    pub verbose: bool,
+    pub checkpoint_bytes: u64,
+    pub checkpoint_interval: Duration,
+    pub idle_timeout: Duration,
+}
+
+pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
+    let mut command = format!("{} server --stdio", shell_escape(options.remote_bin));
+    if options.verbose {
         command.push_str(" --verbose");
     }
-    if let Some(range) = port_range {
+    if let Some(range) = options.port_range {
         command.push_str(" --port-range ");
         command.push_str(&shell_escape(range));
     }
+    command.push_str(" --checkpoint-bytes ");
+    command.push_str(&shell_escape(&format!("{}B", options.checkpoint_bytes)));
+    command.push_str(" --checkpoint-interval ");
+    command.push_str(&shell_escape(&format_duration(options.checkpoint_interval)));
+    command.push_str(" --idle-timeout ");
+    command.push_str(&shell_escape(&format_duration(options.idle_timeout)));
     command
+}
+
+fn format_duration(duration: Duration) -> String {
+    format!("{}ms", duration.as_millis())
 }
 
 #[cfg(test)]
@@ -140,5 +163,37 @@ mod tests {
     fn shell_escaping_handles_quotes() {
         assert_eq!(shell_escape("qsync"), "'qsync'");
         assert_eq!(shell_escape("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn builds_remote_command_with_escaped_options() {
+        let command = remote_command(RemoteServerOptions {
+            remote_bin: "/opt/q sync/qsync",
+            port_range: Some("41000-41010"),
+            verbose: true,
+            checkpoint_bytes: 256 * 1024 * 1024,
+            checkpoint_interval: Duration::from_secs(2),
+            idle_timeout: Duration::from_millis(1500),
+        });
+        assert_eq!(
+            command,
+            "'/opt/q sync/qsync' server --stdio --verbose --port-range '41000-41010' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
+        );
+    }
+
+    #[test]
+    fn builds_minimal_remote_command() {
+        let command = remote_command(RemoteServerOptions {
+            remote_bin: "qsync",
+            port_range: None,
+            verbose: false,
+            checkpoint_bytes: 1024,
+            checkpoint_interval: Duration::from_millis(250),
+            idle_timeout: Duration::from_secs(60),
+        });
+        assert_eq!(
+            command,
+            "'qsync' server --stdio --checkpoint-bytes '1024B' --checkpoint-interval '250ms' --idle-timeout '60000ms'"
+        );
     }
 }

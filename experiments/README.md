@@ -3,6 +3,10 @@
 This directory is for reproducible, experiment-driven performance work. It is
 not part of the release build.
 
+> 这里是实验与复现文档，不是用户指南。用户安装和操作见
+> [`docs/user-guide.md`](../docs/user-guide.md)，计划和边界见
+> [`docs/roadmap.md`](../docs/roadmap.md)。
+
 ## Layout
 
 ```text

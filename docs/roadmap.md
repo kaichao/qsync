@@ -1,0 +1,266 @@
+# qsync 路线图与决策记录
+
+> 状态：M1～M5 已完成；M6 发布与文档整理进行中。
+> 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
+> [用户指南](user-guide.md)，协议细节见
+> [v0.1 实现规格](v0.1-implementation-spec.md)。
+
+## 1. 当前基线
+
+qsync 已经完成从单文件传输到真实网络验证的闭环：
+
+- **M1～M3**：多 TCP 连接、56 B 帧、BLAKE3、chunk 哈希、`.part`/`.meta`、
+  bitmap、checkpoint 和 kill -9 续传。
+- **M4**：SSH 控制面、JSON Lines 控制协议、真实 `qsync` 二进制和独立 TCP
+  数据面。
+- **M5**：真实 sshd 容器基线、r01/r02 物理 10GE、真实 SSH kill -9 续传、
+  容器 NAT/防火墙、ACK 丢失和最终 rename 崩溃残局测试。
+- **验证结果**：容器 tmpfs 约 2.17 GiB/s；10 GiB 磁盘约 740 MiB/s；物理
+  10GE 的 tmpfs 目标约 1119 MiB/s（接近 iperf3 线速），`/data` 约
+  750 MiB/s（磁盘瓶颈）。
+- **工程底座**：workspace 的 fmt/clippy/test 通过；`.github/workflows/ci.yml`
+  已覆盖 fmt/clippy/test、原型检查和 host release build。
+
+结论：核心传输链路、续传语义和真实网络路径已经具备；当前主要缺口是
+**发布与可复现交付**，不是吞吐或协议能力。
+
+## 2. 部署形态：容器优先
+
+qsync 的主要运行形式是**容器内的 qsync 进程**，不是宿主机上的外部命令。
+宿主机二进制仍然保留，作为调试和兜底方式。
+
+### 2.1 角色划分
+
+- **sender 容器**：包含 `qsync` 和 OpenSSH client；挂载源文件；执行
+  `qsync send`。
+- **receiver**：节点自身的 sshd，或计算框架的 node-agent 容器内置 sshd；
+  需要可执行的 `qsync`，以及可写的目标目录和放行的数据端口段。
+- **node-agent**：属于计算框架，不属于 qsync。qsync 不实现 node-agent、
+  不设计它的 API，也不要求它理解 qsync 控制消息。
+- qsync 对 receiver 的唯一契约是：SSH 端点能执行
+  `qsync server --stdio`，并且数据端口段从 sender 可达。
+
+### 2.2 控制面与数据面
+
+保持现有分层：
+
+- **控制面**：SSH stdio 上的 JSON Lines，负责 `ready`、`file_info`、
+  `config`、`finish`、`result`。
+- **数据面**：独立 TCP 连接，负责帧、BLAKE3、ACK 和 checkpoint。
+
+node-agent 可以提供 SSH 入口和容器生命周期，但**不应代理数据面**。数据连接
+直连 qsync server，避免额外转发、状态和吞吐损失。
+
+### 2.3 qsync server 生命周期
+
+qsync 的边界是明确的：
+
+```text
+qsync send
+  -> ssh <target> "qsync server --stdio"
+  -> ready/config
+  -> 独立 TCP 数据连接
+  -> finish/result
+  -> server 退出
+```
+
+- `qsync send` 自己通过 SSH 启动远端 `qsync server --stdio`；server 只服务
+  本次传输，完成后退出。server 启动是 qsync 自身的显式步骤，不交给 node-agent
+  代管；编排脚本只负责 receiver/SSH 端点，不单独启动 qsync server。
+- **多次 `qsync send` = 多次 SSH 会话 = 多个一次性 server 进程**。不同目标
+  可以并发；同一目标会争用 `.qsync.part`/`.qsync.meta`，应串行或改用不同
+  目标路径。
+- v0.1 **不实现常驻 qsync server**，也不支持“先预启动一个 server，再让多个
+  send 复用”。server 启动成本相对于 10 GiB 传输可以忽略，常驻复用会引入
+  多传输状态、隔离和配额问题，不值得。
+- v0.1 **不实现 `qsync receive`**。node-agent 内置 sshd 已经覆盖“节点没有
+  宿主 sshd”的场景；只有完全不允许 SSH 时，才需要独立的直连接收模式。
+
+### 2.4 如果未来需要无 SSH 接收
+
+只有在“接收端不能运行 sshd、不能配置 SSH key”成为硬约束时，才评估最小
+`qsync receive`：
+
+- 一次性监听，`--once` 后退出，不做守护进程；
+- 控制面走独立 TCP JSON Lines，数据面仍走独立 TCP；
+- 复用现有 `Receiver` 和控制消息；
+- 新增控制面 token，不能只依赖数据面 AUTH；
+- 不引入服务发现、自动重连、加密或目录传输。
+
+这是 v0.1.1/v0.2 的候选，不是 M6 发布阻断项。
+
+## 3. 主要缺口
+
+### P0：发布阻断项
+
+1. **没有版本化发布产物**：缺少静态 musl tarball、SHA-256、release 附件和
+   正式容器发布流程。当前 Docker 生产镜像使用 Debian 13 动态二进制；CentOS 7
+   需要 M5 手工构建的静态 musl 版本。
+2. **Docker 默认 target 不是 `runtime`**：`Dockerfile` 的最后阶段是
+   `m5-runtime`，直接 `docker build .` 会得到测试镜像。发布前应把 `runtime`
+   放到最后，或在所有文档/脚本中固定 `--target runtime`。
+3. **CI 没有 release job**：现有 CI 只做 fmt/clippy/test/host build，不构建
+   `x86_64-unknown-linux-musl`，也不产出可下载产物。
+4. **没有独立安装/运维文档**：缺少双端安装、`--remote-bin`、SSH 免密、端口段/
+   防火墙/NAT、续传语义、退出码、支持平台和明文安全边界。
+5. **版本与发布流程未固化**：没有 `CHANGELOG`、release notes、发布 checklist；
+   工具链在 Dockerfile、`rust-toolchain.toml` 和 CI 之间没有统一固定。
+6. **缺少产物级烟测**：真实 SSH/物理 10GE/NAT 是实验脚本，不是发布门禁；
+   发布前应对最终静态二进制做一次最小真实传输。
+
+### P1：v0.1 规格偏差或可运维性问题
+
+1. **IPv6 数据面不一致**：CLI 支持 `user@[ipv6]:path` 解析，但 server 只绑定
+   `0.0.0.0`；IPv6 目标的数据连接会失败。发布前必须二选一：实现双栈监听，
+   或明确 v0.1 数据面仅 IPv4。
+2. **进度输出过于简单**：当前只打印累计 `sent MiB`，没有百分比、速率、ETA；
+   `progress.rs` 仍是空模块。建议 v0.1.1 做最小进度行，不做 TUI。
+3. **预留空模块/死代码**：`transport/`、`progress.rs` 是占位，应清理或落地，
+   避免误导。
+
+### 不属于缺口的明确边界
+
+TLS/QUIC、自动重连、NAT 穿透、目录/多文件、压缩/去重/增量、守护进程/Web UI/
+配置文件、Windows/macOS、全文件强制校验都不在 v0.1 范围内。它们需要新的威胁
+模型、manifest 层或长期服务模型，不能用“顺手加”的方式进入 M6。
+
+## 4. M6 计划：最小发布闭环
+
+### M6-1 冻结发布范围
+
+- 支持平台：Linux x86_64、静态 musl、外部 OpenSSH；用 CentOS 7 和 Debian 13
+  作为代表环境。
+- 明确数据面 IPv4-only，或先补齐双栈监听；不承诺未验证的 IPv6。
+- 明确安全边界：可信局域网、明文 TCP；不可信网络必须由 VPN 或受控隧道承载。
+- 明确 v0.1 不做项，写入 release notes。
+
+### M6-2 可复现构建与产物
+
+- 固定发布工具链，所有 cargo 命令加 `--locked`。
+- 构建 `x86_64-unknown-linux-musl` 静态二进制。
+- 产出带版本号的 tarball，包含二进制、`LICENSE-MIT`、README/安装说明；
+  生成 `SHA256SUMS`。
+- CI 增加 release job；tag 时构建并上传 GitHub Release。
+- 容器优先场景下，发布 `qsync` 自身镜像；receiver 的 sshd 由宿主或计算框架
+  的 node-agent 提供，qsync 仓库不构建 node-agent 镜像。
+- 先不做 deb/rpm/多架构矩阵，除非出现明确分发需求。
+
+### M6-3 用户文档
+
+- `docs/user-guide.md`：容器优先的安装、运行、续传、防火墙/NAT、退出码、
+  安全边界和故障排查。
+- `README.md`：只保留最短入口和链接。
+- release notes/CHANGELOG：版本、产物、校验和、已知限制。
+
+### M6-4 发布验证
+
+1. `cargo fmt --all -- --check`、clippy、workspace 测试。
+2. 构建最终静态 tarball，校验 SHA-256。
+3. 在干净 Debian 13 和 CentOS 7（或 glibc 2.17 环境）各跑一次 1 GiB 真实
+   SSH 传输。
+4. 校验目标 SHA-256、无 `.part`/`.meta` 残留；再跑一次中断续传。
+5. 按用户文档从零执行一遍，确认命令可用。
+6. 记录 release notes、已知限制和验证结果。
+
+### M6-5 可选小修，不阻塞发布
+
+按优先级：IPv6 决策、最小进度行、空模块清理。
+
+## 5. CLI 参数配置
+
+### 5.1 用户可配置参数
+
+| 参数 | 作用 | 默认/范围 | 生效侧 |
+|---|---|---|---|
+| `--parallel N` | 并行 TCP 连接数 | 8，1～32 | client → server |
+| `--chunk-size SIZE` | chunk 大小 | 16 MiB，4～64 MiB，1 MiB 对齐 | client → server |
+| `--memory-limit auto\|SIZE` | 内存预算上限 | auto；`min(MemAvailable×20%, 1 GiB)` | client |
+| `--checkpoint-bytes SIZE` | checkpoint 字节阈值 | 256 MiB，> 0 | server |
+| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 2 s，> 0 | server |
+| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | 2，1～8 | client |
+| `--connect-timeout DURATION` | 建立单条数据连接的超时 | 10 s，> 0 | client |
+| `--idle-timeout DURATION` | 接收端无有效帧多久后退出 | 60 s，> 0 | server |
+| `--port-range A-B` | 数据端口范围 | 临时端口 | server |
+| `--ssh PATH` | SSH 可执行文件 | `ssh` | client |
+| `--remote-bin PATH` | 远端 qsync 路径 | `qsync` | client |
+| `--overwrite` | 覆盖目标/重建残留状态 | false | server |
+| `--encrypt off` | v0.1 仅 off | off | client |
+| `--protocol tcp` | v0.1 仅 tcp | tcp | client |
+| `--verbose` | 详细日志 | false | 双端 |
+
+约定：
+
+- `DURATION` 支持 `500ms`、`2s`、`1m`、`1h`；`SIZE` 复用现有 `parse_size`。
+- server 侧参数由 `qsync send` 通过 `remote_command` 传给远端
+  `qsync server --stdio`，不修改控制协议和 `file_info` 字段。
+- `--inflight-chunks` 只影响发送端 ACK 窗口，不改变接收端单连接状态机；上限
+  保持 8，避免放大失败重传窗口。
+- `--checkpoint-bytes` 和 `--checkpoint-interval` 只影响提交频率，不改变
+  “数据同步 → meta 持久化 → ACK”的顺序。
+- `qsync server` 也接受 checkpoint/idle 参数，便于手工调试；正常使用由
+  `qsync send` 传入。
+
+### 5.2 内存预算
+
+`--memory-limit` 是**上限/预算**，不是缓存大小；qsync 不根据预算动态扩缩
+buffer，也不做运行时调参。实际内存主要由 `--parallel` 决定。
+
+```text
+auto:   min(MemAvailable * 20%, 1 GiB)
+显式值: min(用户值, MemAvailable * 20%, 1 GiB)
+required = parallel × (1 MiB 帧缓冲 + 64 KiB 读缓冲) + 8 MiB 固定开销
+required > budget => 退出码 2
+```
+
+`/proc/meminfo` 不可读或缺少 `MemAvailable` 时按内部错误退出（10）。
+
+### 5.3 保持内部常量
+
+- 帧缓冲 1 MiB：协议帧上限，不做参数；
+- `--parallel` 上限 32：防止误配置和无依据调参；
+- chunk 4～64 MiB：协议和内存边界；
+- `ready`/`config`/`result` 内部超时；
+- 进度刷新间隔 1 秒；
+- 接收端等待数据连接的 accept timeout 60 秒。
+
+这些是协议约束或安全边界，不适合暴露成用户参数。
+
+### 5.4 实施记录
+
+2026-12-12 已完成：
+
+1. `crates/qsync/src/cli.rs`：新增参数、`DURATION` 解析和范围校验。
+2. `client.rs`/`server.rs`/`ssh.rs`：两端接线；server 参数通过远端命令传递。
+3. `qsync-core/src/resource.rs`：实现 `MemAvailable × 20%` / 1 GiB 预算检查。
+4. 测试：参数解析、范围校验、远端命令转义和预算拒绝路径。
+5. 用户指南、规格和帮助文本同步。
+
+## 6. 功能取舍
+
+| 功能 | 建议 | 理由 |
+|---|---|---|
+| 进度行（百分比/速率/ETA） | v0.1.1 做最小版 | 10 GiB 场景可用性提升，成本低 |
+| IPv6 数据面 | 发布前决定 | 当前解析支持但监听不支持，必须先消除不一致 |
+| `--verify` 全文件校验 | 暂缓 | 需要重读 10 GiB；现有帧/chunk 校验不覆盖落盘后位腐 |
+| SSH 隧道/`--data-host`/NAT 穿透 | 暂缓 | 当前 DNAT/端口映射已验证；通用穿透复杂度高 |
+| 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
+| TLS/QUIC/加密 | v0.2 | 威胁模型变化，不是发布补丁 |
+| 目录/多文件/增量/压缩/去重 | 不做 | 需要 manifest 层，超出单文件目标 |
+| 守护进程/Web UI/配置文件 | 不做 | 与一次性 SSH 启动模型冲突 |
+| deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
+| `--json`/`--quiet` | 条件做 | 自动化场景需要时再加 |
+| 速率限制/多源/拉取模式 | 不做 | 非 v0.1 目标 |
+| Prometheus/指标 | 不做 | 没有守护进程，采集模型不匹配 |
+
+## 7. 决策记录
+
+- **2026-12-11**：qsync 主要运行形式为容器内进程；node-agent 属于计算框架，
+  qsync 不实现 node-agent。
+- **2026-12-11**：保持控制面/数据面分离；node-agent 不代理数据面。
+- **2026-12-11**：`qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；
+  多次 send 使用多个 server 进程，不做常驻多传输 server。
+- **2026-12-11**：v0.1 不实现 `qsync receive`；无 SSH 场景留到后续评估。
+- **2026-12-11**：M6 先完成发布闭环，功能类缺口按 v0.1.1 小修处理。
+- **2026-12-12**：CLI 参数配置落地：checkpoint、in-flight、连接/idle 超时
+  可通过 `qsync send` 配置；server 侧参数由远端命令传入；`--memory-limit`
+  执行真实预算检查。

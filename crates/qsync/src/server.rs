@@ -7,7 +7,6 @@ use std::sync::mpsc::{self, Receiver as MpscReceiver};
 use std::thread;
 use std::time::Duration;
 
-use qsync_core::config::{DEFAULT_CHECKPOINT_BYTES, DEFAULT_CHECKPOINT_INTERVAL_MS};
 use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, ResultStatus, random_token, read_message, write_message,
 };
@@ -74,10 +73,10 @@ pub fn run(args: ServerArgs) -> Result<()> {
         source,
         overwrite,
         parallel: parallel as usize,
-        checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
-        checkpoint_interval: Duration::from_millis(DEFAULT_CHECKPOINT_INTERVAL_MS),
+        checkpoint_bytes: args.checkpoint_bytes,
+        checkpoint_interval: args.checkpoint_interval,
         accept_timeout: Duration::from_secs(60),
-        idle_timeout: Duration::from_secs(60),
+        idle_timeout: args.idle_timeout,
         token,
     }) {
         Ok(receiver) => receiver,
