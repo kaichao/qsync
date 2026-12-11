@@ -15,7 +15,6 @@ pub mod protocol;
 pub mod resource;
 pub mod scheduler;
 pub mod transfer;
-pub mod transport;
 
 pub use checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 pub use chunk::{Chunk, ChunkPlan};

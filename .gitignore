@@ -14,5 +14,6 @@ perf.data*
 # Local/generated files
 /.claude/settings.local.json
 /tmp/
+/dist/
 __pycache__/
 *.py[cod]

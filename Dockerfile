@@ -6,8 +6,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY prototypes ./prototypes
-RUN cargo build --release -p qsync
-RUN cargo build --release -p qsync-prototypes --bin m1-tcp --bin m2-chunk --bin m3-resume
+RUN cargo build --release --locked -p qsync
+RUN cargo build --release --locked -p qsync-prototypes --bin m1-tcp --bin m2-chunk --bin m3-resume
 
 # Development/experiment image with the M1 prototype.
 FROM debian:13-slim AS m1-runtime
@@ -25,15 +25,6 @@ ENTRYPOINT ["/usr/local/bin/m2-chunk"]
 FROM debian:13-slim AS m3-runtime
 COPY --from=builder /src/target/release/m3-resume /usr/local/bin/m3-resume
 ENTRYPOINT ["/usr/local/bin/m3-resume"]
-
-# Production image: qsync only.
-FROM debian:13-slim AS runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssh-client \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /src/target/release/qsync /usr/local/bin/qsync
-ENTRYPOINT ["/usr/local/bin/qsync"]
-CMD ["--help"]
 
 # M5 experiment image: real sshd + qsync + network/process measurement tools.
 # This is test-only; the production runtime image above stays minimal.
@@ -67,3 +58,13 @@ RUN mkdir -p /run/sshd /root/.ssh \
        > /usr/local/bin/qsync-server-timed \
     && chmod 755 /usr/local/bin/qsync-server-timed
 CMD ["/usr/sbin/sshd", "-D", "-e"]
+
+# Production image: qsync only. Keep this stage last so a plain
+# `docker build .` produces the production image.
+FROM debian:13-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/qsync /usr/local/bin/qsync
+ENTRYPOINT ["/usr/local/bin/qsync"]
+CMD ["--help"]

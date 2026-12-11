@@ -1,23 +1,25 @@
 # qsync 文档索引
 
-qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M5 已完成；M6 发布与
-文档整理进行中。
+qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M5 已完成；M6 发布
+闭环已就绪，待首次 tag 验证。
 
 ## 建议阅读顺序
 
-1. [README](../README.md)：最短入口、容器发送示例和退出码。
-2. [用户指南](user-guide.md)：容器部署、传输、续传、防火墙/NAT、故障排查。
-3. [路线图与决策记录](roadmap.md)：当前缺口、M6 计划、功能取舍。
-4. [v0.1 实现规格](v0.1-implementation-spec.md)：协议、CLI、meta/checkpoint。
-5. [项目目录规划](project-layout.md)：目录边界和多阶段原型规则。
-6. [AGENTS.md](../AGENTS.md)：编码代理的构建、测试、协议和 Git 规则。
-7. [M4 报告](../experiments/reports/m4-ssh-integration.md)：SSH 控制协议和
+1. [README](../README.md)：最短入口、安装、容器发送示例和退出码。
+2. [v0.1.0 发布说明](release-notes-v0.1.0.md)：产物、安装、校验和与边界。
+3. [用户指南](user-guide.md)：容器部署、传输、续传、防火墙/NAT、故障排查。
+4. [路线图与决策记录](roadmap.md)：当前缺口、M6 计划、功能取舍。
+5. [v0.1 实现规格](v0.1-implementation-spec.md)：协议、CLI、meta/checkpoint。
+6. [项目目录规划](project-layout.md)：目录边界和多阶段原型规则。
+7. [CHANGELOG](../CHANGELOG.md)：版本变更记录。
+8. [AGENTS.md](../AGENTS.md)：编码代理的构建、测试、协议和 Git 规则。
+9. [M4 报告](../experiments/reports/m4-ssh-integration.md)：SSH 控制协议和
    loopback 验证。
-8. [M5 容器报告](../experiments/reports/m5-baseline.md)：真实 sshd 容器、
-   kill -9 续传、ACK-loss/rename 故障测试。
-9. [M5 物理 10GE 报告](../experiments/reports/m5-physical.md)：r01/r02
-   物理机、磁盘/tmpfs 对比和静态 musl。
-10. [M5 NAT/防火墙报告](../experiments/reports/m5-nat.md)：三容器 DNAT/
+10. [M5 容器报告](../experiments/reports/m5-baseline.md)：真实 sshd 容器、
+    kill -9 续传、ACK-loss/rename 故障测试。
+11. [M5 物理 10GE 报告](../experiments/reports/m5-physical.md)：磁盘/tmpfs
+    对比和静态 musl。
+12. [M5 NAT/防火墙报告](../experiments/reports/m5-nat.md)：三容器 DNAT/
     MASQUERADE 和端口白名单验证。
 
 ## 背景
@@ -44,7 +46,7 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
 | M3 | `.part`/`.meta`、checkpoint、kill -9 恢复 | 完成 |
 | M4 | SSH 控制协议、真实 `qsync` 二进制接入 | 完成 |
 | M5 | 真实 sshd 容器、物理 10GE、NAT、故障注入 | 完成 |
-| M6 | 发布与可复现交付 | 进行中（文档/发布计划） |
+| M6 | 发布与可复现交付 | 进行中（待首次 tag 发布验证） |
 
 ## 实验报告
 

@@ -1,0 +1,35 @@
+# 变更记录
+
+本文件记录 qsync 的用户可见变更。格式参考
+[Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
+
+## [0.1.0] - 2026-12-12
+
+首个发布版本。
+
+### 新增
+
+- 单文件、多 TCP 连接、可断点续传的传输引擎：56 B 帧、BLAKE3-256 帧校验、
+  默认 16 MiB chunk、每连接 2 个未提交 chunk、逐 chunk ACK。
+- SSH 控制面与独立 TCP 数据面；`qsync send` 通过 SSH 启动一次性
+  `qsync server --stdio`，传输结束后 server 退出。
+- `.qsync.part`/`.qsync.meta` 续传：bitmap、原子 meta、`fdatasync`、
+  `renameat2(RENAME_NOREPLACE)`，以及 `ENOSYS` 时的 `hard_link` + `unlink`
+  回退；支持 kill -9 后的崩溃残局恢复。
+- 可配置参数：并行连接数、chunk 大小、内存预算、checkpoint 阈值与间隔、
+  in-flight chunk、连接/空闲超时、数据端口段。
+- 内存预算检查：`min(--memory-limit, MemAvailable × 20%, 1 GiB)`，不足时
+  退出码 2。
+- 静态 `x86_64-unknown-linux-musl` 发布 tarball 与 `SHA256SUMS`。
+
+### 安全
+
+- v0.1 数据面是明文 TCP，只用于可信局域网；SSH 只保护控制面。
+- 数据面仅支持 IPv4；IPv6 目标写法可解析，但 v0.1 不建立 IPv6 数据连接。
+
+### 已知限制
+
+- 仅 Linux x86_64；外部 OpenSSH 是唯一控制面入口。
+- 只传单个普通文件；不支持目录、多文件、压缩、去重、增量同步。
+- 不支持 TLS/QUIC/加密、自动重连、NAT 穿透、常驻 server 或 `qsync receive`。
+- 不做默认全文件校验；正确性依赖帧/chunk 校验和最终提交语义。

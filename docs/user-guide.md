@@ -10,6 +10,7 @@
 qsync 用于**两个节点之间传输一个普通文件**，目标大小 10 GB 以上：
 
 - Linux x86_64；
+- 数据面 IPv4-only；
 - 可信局域网，数据面是明文 TCP；
 - 接收端有可用的 SSH 端点（宿主 sshd 或计算框架的 node-agent 内置 sshd）；
 - 发送端和接收端都使用兼容版本的 `qsync`。
@@ -51,6 +52,21 @@ sender 容器                                receiver
 
 发送端需要 `qsync` 和 OpenSSH client。接收端需要 `qsync`，并在 SSH 登录后的
 `PATH` 中可执行，或通过 `--remote-bin` 指定绝对路径。
+
+从发布 tarball 安装（推荐）：
+
+```bash
+VERSION=v0.1.0
+BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
+curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+curl -LO "$BASE/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+install -m 0755 qsync /usr/local/bin/qsync
+```
+
+发送端和接收端应使用相同版本。接收端无法写入 `/usr/local/bin` 时，把二进制
+放到用户目录，并通过 `--remote-bin` 指定绝对路径。
 
 如果使用容器：
 

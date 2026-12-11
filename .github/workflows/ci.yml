@@ -2,6 +2,8 @@ name: ci
 
 on:
   push:
+    branches:
+      - "**"
   pull_request:
 
 jobs:
@@ -9,12 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo check -p qsync-prototypes --all-targets
-      - run: cargo build --release -p qsync
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo check -p qsync-prototypes --all-targets --locked
+      - run: cargo build --release -p qsync --locked

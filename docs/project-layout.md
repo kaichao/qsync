@@ -41,8 +41,7 @@ qsync/
 │   │   │   ├── checksum.rs
 │   │   │   ├── protocol/{mod,frame,control}.rs
 │   │   │   ├── checkpoint/{mod,bitmap,meta}.rs
-│   │   │   ├── transfer/{mod,receiver,sender}.rs
-│   │   │   └── transport/{mod,tcp}.rs
+│   │   │   └── transfer/{mod,receiver,sender}.rs
 │   │   ├── benches/
 │   │   └── tests/                 # 含 transfer_loopback.rs
 │   └── qsync/                     # 生产二进制 qsync
@@ -52,8 +51,7 @@ qsync/
 │       │   ├── session.rs
 │       │   ├── ssh.rs
 │       │   ├── client.rs
-│       │   ├── server.rs
-│       │   └── progress.rs
+│       │   └── server.rs
 │       └── tests/                 # 含真实二进制 loopback e2e
 │
 ├── prototypes/
@@ -99,7 +97,7 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 | M6 发布 | docs、CI、release checklist | 容器优先、可安装、可复现 |
 
 原型代码允许粗糙；验证过的逻辑再抽进 `qsync-core`。M4/M5 不再另写原型，直接使用
-真实二进制。`transport/` 是早期预留的传输模块名，当前数据面在 `transfer/`。
+真实二进制。数据面在 `transfer/`；不保留空 `transport/` 模块。
 
 ## 4. 实验规范
 
@@ -130,8 +128,10 @@ qsync 的主要运行形式是容器内进程。这里的镜像是 **qsync 自�
   等测量/网络工具，用于 M5 的 Docker 真实 sshd 基线、NAT/防火墙验证和续传
   实验；不进入生产镜像，也不是正式 receiver 镜像。
 - 构建参数 `HTTP_PROXY`/`HTTPS_PROXY` 只用于 builder 的 cargo 下载，不进入运行镜像。
-- 当前 Dockerfile 的最后阶段是 `m5-runtime`；构建发送端镜像时必须显式使用
-  `--target runtime`。M6 会修正默认 target 或固定所有脚本的 target。
+- `runtime` 是 Dockerfile 的最后阶段，直接 `docker build .` 得到生产镜像；
+  实验镜像必须显式指定 `--target`。
+- `scripts/build-release.sh` 构建静态 musl tarball 和 `SHA256SUMS`；发布流程
+  由 `.github/workflows/release.yml` 在 `v*` tag 上触发。
 
 ```bash
 docker build --target runtime -t qsync:dev .
@@ -144,7 +144,8 @@ docker build --target m5-runtime -t qsync-m5:dev .
 ## 6. 避免过度设计
 
 - 生产只两个 crate；不拆 `transport`/`io`/`server` 独立 crate。
-- 不建 `TransportFactory`/`ProtocolRegistry` 插件框架；v0.1 只有 `transport/tcp.rs`。
+- 不建 `TransportFactory`/`ProtocolRegistry` 插件框架；v0.1 数据面直接实现在
+  `transfer/` 中。
 - 不建 `xtask`；实验编排先用 shell/Python，复杂了再评估。
 - 一个 `prototypes` package 多个 bin，不为每个阶段建 crate。
 - 大文件不入库；`testdata/` 只放生成说明。

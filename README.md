@@ -3,7 +3,8 @@
 单文件、高吞吐、可断点续传的点对点文件传输工具。目标文件 10 GB 以上，Linux，
 可信局域网明文 TCP。
 
-当前状态：M1～M5 完成；M6 发布与文档整理进行中。物理 10GE 的 tmpfs 目标约
+当前状态：v0.1.0 发布产物已就绪；首次 `v*` tag 后由 CI 构建并上传 GitHub
+Release。物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。
 
@@ -11,6 +12,23 @@ qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 no
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。
 `qsync send` 通过 SSH 启动一次性的 `qsync server`，传输结束后 server 退出；
 多次 send 对应多个 SSH 会话和多个 server 进程。
+
+## 安装
+
+从 GitHub Release 下载静态 musl 二进制：
+
+```bash
+VERSION=v0.1.0
+BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
+curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+curl -LO "$BASE/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+install -m 0755 qsync /usr/local/bin/qsync
+```
+
+发送端和接收端应使用相同版本。产物说明和校验方式见
+[v0.1.0 发布说明](docs/release-notes-v0.1.0.md)。
 
 ## 快速开始（容器优先）
 

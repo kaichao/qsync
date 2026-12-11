@@ -1,6 +1,6 @@
 # qsync 路线图与决策记录
 
-> 状态：M1～M5 已完成；M6 发布与文档整理进行中。
+> 状态：M1～M5 已完成；M6 发布闭环已就绪，待首次 tag 验证。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -13,7 +13,7 @@ qsync 已经完成从单文件传输到真实网络验证的闭环：
   bitmap、checkpoint 和 kill -9 续传。
 - **M4**：SSH 控制面、JSON Lines 控制协议、真实 `qsync` 二进制和独立 TCP
   数据面。
-- **M5**：真实 sshd 容器基线、r01/r02 物理 10GE、真实 SSH kill -9 续传、
+- **M5**：真实 sshd 容器基线、物理 10GE 服务器、真实 SSH kill -9 续传、
   容器 NAT/防火墙、ACK 丢失和最终 rename 崩溃残局测试。
 - **验证结果**：容器 tmpfs 约 2.17 GiB/s；10 GiB 磁盘约 740 MiB/s；物理
   10GE 的 tmpfs 目标约 1119 MiB/s（接近 iperf3 线速），`/data` 约
@@ -91,32 +91,25 @@ qsync send
 
 ## 3. 主要缺口
 
-### P0：发布阻断项
+### P0：发布阻断项（已解决 2026-12-12）
 
-1. **没有版本化发布产物**：缺少静态 musl tarball、SHA-256、release 附件和
-   正式容器发布流程。当前 Docker 生产镜像使用 Debian 13 动态二进制；CentOS 7
-   需要 M5 手工构建的静态 musl 版本。
-2. **Docker 默认 target 不是 `runtime`**：`Dockerfile` 的最后阶段是
-   `m5-runtime`，直接 `docker build .` 会得到测试镜像。发布前应把 `runtime`
-   放到最后，或在所有文档/脚本中固定 `--target runtime`。
-3. **CI 没有 release job**：现有 CI 只做 fmt/clippy/test/host build，不构建
-   `x86_64-unknown-linux-musl`，也不产出可下载产物。
-4. **没有独立安装/运维文档**：缺少双端安装、`--remote-bin`、SSH 免密、端口段/
-   防火墙/NAT、续传语义、退出码、支持平台和明文安全边界。
-5. **版本与发布流程未固化**：没有 `CHANGELOG`、release notes、发布 checklist；
-   工具链在 Dockerfile、`rust-toolchain.toml` 和 CI 之间没有统一固定。
-6. **缺少产物级烟测**：真实 SSH/物理 10GE/NAT 是实验脚本，不是发布门禁；
-   发布前应对最终静态二进制做一次最小真实传输。
+1. **版本化发布产物**：`scripts/build-release.sh` 产出静态 musl tarball 和
+   `SHA256SUMS`；release workflow 上传 GitHub Release。
+2. **Docker 默认 target**：`runtime` 已移到 Dockerfile 最后，plain
+   `docker build .` 得到生产镜像。
+3. **CI release job**：`.github/workflows/release.yml` 在 `v*` tag 上构建、
+   校验静态链接并上传产物。
+4. **安装/运维文档**：README 和用户指南已补 tarball 安装、校验和、SSH、
+   端口段和故障排查；release notes 已入库。
+5. **版本与发布流程**：工具链固定 `1.100.1`，所有发布构建使用 `--locked`；
+   新增 `CHANGELOG.md`。
+6. **产物级烟测**：已用最终静态二进制完成真实跨机 1 GiB 传输和 kill -9 续传，
+   目标 SHA-256 一致、无 sidecar 残留。
 
 ### P1：v0.1 规格偏差或可运维性问题
 
-1. **IPv6 数据面不一致**：CLI 支持 `user@[ipv6]:path` 解析，但 server 只绑定
-   `0.0.0.0`；IPv6 目标的数据连接会失败。发布前必须二选一：实现双栈监听，
-   或明确 v0.1 数据面仅 IPv4。
-2. **进度输出过于简单**：当前只打印累计 `sent MiB`，没有百分比、速率、ETA；
-   `progress.rs` 仍是空模块。建议 v0.1.1 做最小进度行，不做 TUI。
-3. **预留空模块/死代码**：`transport/`、`progress.rs` 是占位，应清理或落地，
-   避免误导。
+1. **进度输出过于简单**：当前只打印累计 `sent MiB`，没有百分比、速率、ETA。
+   建议 v0.1.1 做最小进度行，不做 TUI。
 
 ### 不属于缺口的明确边界
 
@@ -126,15 +119,16 @@ TLS/QUIC、自动重连、NAT 穿透、目录/多文件、压缩/去重/增量�
 
 ## 4. M6 计划：最小发布闭环
 
-### M6-1 冻结发布范围
+### M6-1 冻结发布范围（已完成 2026-12-12）
 
 - 支持平台：Linux x86_64、静态 musl、外部 OpenSSH；用 CentOS 7 和 Debian 13
   作为代表环境。
-- 明确数据面 IPv4-only，或先补齐双栈监听；不承诺未验证的 IPv6。
+- 明确数据面 IPv4-only；IPv6 目标写法仅解析，不建立数据连接。
 - 明确安全边界：可信局域网、明文 TCP；不可信网络必须由 VPN 或受控隧道承载。
 - 明确 v0.1 不做项，写入 release notes。
+- 发布产物只做静态 tarball + `SHA256SUMS`；不发布 registry 镜像。
 
-### M6-2 可复现构建与产物
+### M6-2 可复现构建与产物（已完成 2026-12-12）
 
 - 固定发布工具链，所有 cargo 命令加 `--locked`。
 - 构建 `x86_64-unknown-linux-musl` 静态二进制。
@@ -144,15 +138,19 @@ TLS/QUIC、自动重连、NAT 穿透、目录/多文件、压缩/去重/增量�
 - 容器优先场景下，发布 `qsync` 自身镜像；receiver 的 sshd 由宿主或计算框架
   的 node-agent 提供，qsync 仓库不构建 node-agent 镜像。
 - 先不做 deb/rpm/多架构矩阵，除非出现明确分发需求。
+- 已固定工具链 `1.100.1` 和 `--locked`；`scripts/build-release.sh` 产出
+  tarball/`SHA256SUMS`；`release.yml` 在 `v*` tag 上构建并上传。
 
-### M6-3 用户文档
+### M6-3 用户文档（已完成 2026-12-12）
 
 - `docs/user-guide.md`：容器优先的安装、运行、续传、防火墙/NAT、退出码、
   安全边界和故障排查。
 - `README.md`：只保留最短入口和链接。
 - release notes/CHANGELOG：版本、产物、校验和、已知限制。
+- 已新增 `CHANGELOG.md`、`docs/release-notes-v0.1.0.md`，用户指南和 README
+  补充 tarball 安装步骤。
 
-### M6-4 发布验证
+### M6-4 发布验证（已完成 2026-12-12）
 
 1. `cargo fmt --all -- --check`、clippy、workspace 测试。
 2. 构建最终静态 tarball，校验 SHA-256。
@@ -162,9 +160,13 @@ TLS/QUIC、自动重连、NAT 穿透、目录/多文件、压缩/去重/增量�
 5. 按用户文档从零执行一遍，确认命令可用。
 6. 记录 release notes、已知限制和验证结果。
 
+已完成静态产物的真实跨机 1 GiB 传输和 kill -9 续传（CentOS 7 环境）：目标
+SHA-256 一致，无 sidecar 残留，续传跳过已提交 chunk。Debian 13 环境验证了
+静态二进制可执行；首次 tag 后的 CI release 仍需实际跑一次。
+
 ### M6-5 可选小修，不阻塞发布
 
-按优先级：IPv6 决策、最小进度行、空模块清理。
+IPv6 决策已完成（v0.1 明确 IPv4-only）；空模块已清理；最小进度行留 v0.1.1。
 
 ## 5. CLI 参数配置
 
@@ -264,3 +266,7 @@ required > budget => 退出码 2
 - **2026-12-12**：CLI 参数配置落地：checkpoint、in-flight、连接/idle 超时
   可通过 `qsync send` 配置；server 侧参数由远端命令传入；`--memory-limit`
   执行真实预算检查。
+- **2026-12-12**：v0.1 数据面明确 IPv4-only；IPv6 目标仅解析，不建立数据
+  连接，双栈监听留 v0.1.1。
+- **2026-12-12**：v0.1.0 发布产物为静态 musl tarball + `SHA256SUMS`；不发布
+  registry 镜像。

@@ -15,7 +15,7 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 5. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
 6. `docs/project-layout.md`：目录边界和多阶段原型规则。
 7. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、故障测试、瓶颈和限制。
-8. `experiments/reports/m5-physical.md`：r01/r02 物理 10GE 基线。
+8. `experiments/reports/m5-physical.md`：物理 10GE 基线。
 9. `experiments/reports/m5-nat.md`：容器 NAT/防火墙和端口段验证。
 10. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
 11. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
@@ -23,8 +23,8 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 ## 2. 项目目标与边界
 
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具，目标文件为 10 GB 以上。
-M4 真实二进制链路已完成；M5 已完成 Docker 真实 sshd 容器网络和 r01/r02 物理
-10GE 的 1/10 GiB 基线、真实 SSH kill -9 续传检查、容器 NAT/防火墙验证，以及
+M4 真实二进制链路已完成；M5 已完成 Docker 真实 sshd 容器网络和物理 10GE 的
+1/10 GiB 基线、真实 SSH kill -9 续传检查、容器 NAT/防火墙验证，以及
 ACK 丢失和最终 rename 故障的自动化测试。
 
 主要运行形式是容器内的 qsync 进程。计算框架的 node-agent 属于外部组件：
@@ -34,7 +34,7 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 必须保持的边界：
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
-- v0.1 数据面是可信局域网内的明文 TCP；不做 TLS、QUIC、加密。
+- v0.1 数据面是可信局域网内的明文 TCP（IPv4-only）；不做 TLS、QUIC、加密。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
@@ -58,7 +58,7 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   以及真实 SSH kill -9 续传检查。入口为
   `experiments/scripts/run_m5_baseline.py`、`run_m5_resume.py`，结论见
   `experiments/reports/m5-baseline.md`。
-- M5 物理 10GE 基线：r01/r02 CentOS 7、静态 musl、10 GiB；tmpfs 目标达到
+- M5 物理 10GE 基线：CentOS 7、静态 musl、10 GiB；tmpfs 目标达到
   10GE 线速，`/data` 磁盘目标约 750 MiB/s。结论见
   `experiments/reports/m5-physical.md`。
 - M5 NAT/防火墙验证：client/router/server 三容器，DNAT + MASQUERADE，
@@ -68,7 +68,8 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 - M5 故障注入自动化：ACK 丢失用“sender 持有过期 bitmap”验证已提交 chunk
   的幂等重传；真实二进制 e2e 覆盖 rename 前和 rename 后删 meta 前两种残局。
 
-M5 已完成，下一步是 M6 发布与可复现交付；当前先做用户文档和发布边界整理。
+M6 发布闭环已完成构建脚本、release workflow、CHANGELOG/release notes 和
+产物级验证；首次 `v*` tag 后由 CI 构建并上传 GitHub Release。
 物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
 Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
@@ -93,8 +94,8 @@ M4/M5 已知限制：
 ## 4. 构建与测试
 
 宿主机不一定安装 Rust。优先使用已有 Docker 工具镜像 `qsync-builder-tools:dev`。
-`rust-toolchain.toml` 请求 stable，而镜像未默认安装 rustfmt/clippy，因此需要显式
-`RUSTUP_TOOLCHAIN=1.100.1`。
+`rust-toolchain.toml` 已固定 `1.100.1`；镜像未默认安装 rustfmt/clippy，因此
+Docker 命令仍显式设置 `RUSTUP_TOOLCHAIN=1.100.1`。
 
 ```bash
 # 格式检查
