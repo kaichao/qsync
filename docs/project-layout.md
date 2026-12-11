@@ -119,8 +119,9 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 - `proto-runtime` 阶段复制 `m1-tcp`、`m2-chunk` 与 `m3-resume`，用于对比实验；不含 Rust 工具链。
 - `m1-runtime` 阶段只复制 `m1-tcp`，保留为 M1 基线镜像。
 - `m3-runtime` 阶段只复制 `m3-resume`，用于断点续传实验。
-- `m5-runtime` 阶段加入 `openssh-server/client`、`iperf3`、`sysstat` 等测量工具，
-  只用于 M5 的 Docker 真实 sshd 基线；不进入生产镜像。
+- `m5-runtime` 阶段加入 `openssh-server/client`、`iperf3`、`sysstat`、`iptables`
+  等测量/网络工具，用于 M5 的 Docker 真实 sshd 基线、NAT/防火墙验证和续传
+  实验；不进入生产镜像。
 - 构建参数 `HTTP_PROXY`/`HTTPS_PROXY` 只用于 builder 的 cargo 下载，不进入运行镜像。
 
 ```bash

@@ -2,10 +2,10 @@
 
 单文件、高吞吐、可断点续传的点对点文件传输工具。
 
-当前状态：M4 完成；M5 已完成容器真实 sshd 和 r01/r02 物理 10GE 的 1/10 GiB
-基线，以及真实 SSH kill -9 续传检查。物理 10 GiB 磁盘目标约 750 MiB/s，tmpfs
-目标达到 10GE 线速（约 1120 MiB/s）；NAT/防火墙和部分故障注入待补。
-M1/M2/M3 原型保留用于实验。
+当前状态：M4、M5 完成。M5 已完成容器真实 sshd 和 r01/r02 物理 10GE 的
+1/10 GiB 基线、真实 SSH kill -9 续传、容器 NAT/防火墙验证，以及 ACK 丢失和
+最终 rename 故障的自动化测试。物理 10 GiB 磁盘目标约 750 MiB/s，tmpfs 目标
+达到 10GE 线速（约 1120 MiB/s）。M1/M2/M3 原型保留用于实验。
 
 ## 文档
 
@@ -75,8 +75,9 @@ qsync send ./test.bin user@host:/data/test.bin \
 
 M4 的协议、loopback 验证和已知限制见
 [M4 报告](experiments/reports/m4-ssh-integration.md)。M5 的容器网络基线、
-并行度扫描和瓶颈结论见 [M5 报告](experiments/reports/m5-baseline.md)；物理
-10GE 结果见 [M5 物理报告](experiments/reports/m5-physical.md)。
+并行度扫描、瓶颈结论和故障测试见 [M5 报告](experiments/reports/m5-baseline.md)；
+物理 10GE 结果见 [M5 物理报告](experiments/reports/m5-physical.md)，NAT/防火墙
+验证见 [M5 NAT 报告](experiments/reports/m5-nat.md)。
 
 ## 原型实验
 

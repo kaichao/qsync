@@ -146,6 +146,18 @@ python3 -I experiments/scripts/run_m5_resume.py \
 构建；构建和部署命令见 `reports/m5-physical.md`，原始结果在
 `experiments/results/m5-physical-*`。
 
+NAT/防火墙验证使用 client/router/server 三容器：router 做 DNAT 和
+MASQUERADE，`FORWARD` 只放行 SSH 22 与数据端口段；正向传输校验 SHA-256，
+反向用范围外端口确认防火墙会拦截：
+
+```bash
+python3 -I experiments/scripts/run_m5_nat.py \
+  experiments/configs/m5-nat.json --skip-build
+```
+
+这是 Linux 容器 NAT，不是物理防火墙。结果写入
+`experiments/results/m5-nat-*`，结论见 `reports/m5-nat.md`。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

@@ -40,7 +40,7 @@ CMD ["--help"]
 FROM debian:13-slim AS m5-runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       ca-certificates iproute2 iperf3 openssh-client openssh-server \
+       ca-certificates iproute2 iptables iperf3 openssh-client openssh-server \
        procps strace sysstat time \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/qsync /usr/local/bin/qsync

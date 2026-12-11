@@ -1,7 +1,7 @@
 # Experiment: M5 physical 10GE baseline
 
-- **Status**: physical 10GE baseline complete; NAT/firewall and ACK-loss/rename
-  failpoints still pending.
+- **Status**: physical 10GE baseline complete. NAT/firewall validation is in
+  `m5-nat.md`; ACK-loss/final-rename automation is in `m5-baseline.md`.
 - **Date (UTC)**: 2026-12-11
 - **Commit**: `7c2c5ff` (M4) plus uncommitted M5 changes, including the
   `renameat2` syscall portability fix
@@ -141,16 +141,52 @@ produced the expected destination size; they were not separately hashed.
   destination is not disk-bound, and 10 GiB completes with matching SHA-256.
 - Keep the current defaults (8 connections, 16 MiB chunks, 256 MiB / 2 s
   checkpoint). The p16 single-run improvement is not enough to change them.
-- Keep the `renameat2` syscall portability fix; it is required for the static
-  musl/CentOS 7 deployment and preserves the existing no-overwrite behavior.
-- Remaining M5 work is NAT/firewall coverage and automated ACK-loss /
-  rename-before-meta-removal fault injection. Do not mark M5 fully complete
-  until those are resolved or explicitly deferred.
+- Keep the `renameat2` syscall portability fix; direct syscall avoids the old
+  glibc/musl link failure and preserves the existing no-overwrite behavior.
+  `ENOSYS` now falls back to `hard_link` + `unlink`; filesystems without hard
+  links must support `RENAME_NOREPLACE` natively.
+- M5 is complete. The container NAT/firewall case is in `m5-nat.md`; the
+  ACK-loss and final-rename automation is in `m5-baseline.md`.
+
+## Static musl fallback deployment check (2026-12-11)
+
+The `renameat2` fallback was built from the current working tree and deployed
+to the same hosts:
+
+```bash
+docker run --rm -e RUSTUP_TOOLCHAIN=1.100.1 \
+  -e HTTP_PROXY=http://10.255.129.20:8118 \
+  -e HTTPS_PROXY=http://10.255.129.20:8118 \
+  -e CARGO_TARGET_DIR=/target \
+  -v "$PWD:/src" -v qsync-target:/target -w /src rust:1.100.1 \
+  sh -c 'rustup target add x86_64-unknown-linux-musl &&
+         cargo build --release -p qsync --target x86_64-unknown-linux-musl'
+# binary: static-pie, 14.3 MiB
+# sha256: 9ccabe5c4db0d57eebece7d97ad83b2f4cc8894757963b66095c542fb6c7ed65
+```
+
+It was copied to `/root/qsync-m5/qsync-fallback` on r01 and r02. Both checks
+used a 256 MiB random source in `/dev/shm`, 4 MiB chunks, 4 connections and
+port range `50000-50010`:
+
+| check | result | SHA-256 |
+|---|---|---|
+| normal r01 -> r02 | 978.2 MiB/s, 0.262 s, no residual sidecars | match |
+| forced `renameat2` ENOSYS on r02 | 1016.0 MiB/s, 0.252 s, no residual sidecars | match |
+
+For the second check, a temporary C seccomp launcher installed a filter that
+returns `ENOSYS` for `renameat2`, then executed the static qsync binary. The
+launcher logged `qsync seccomp: renameat2 forced to ENOSYS`; the transfer still
+completed, so the `hard_link` + `unlink` path finalized the file. This is a
+functional check, not a throughput measurement; the 256 MiB transfer is
+startup-dominated. Test files and the seccomp launcher were removed afterward;
+the `qsync-fallback` binary remains on both hosts.
 
 ## Limitations
 
 - Direct 10GE link, no NAT or firewall in the path; both iptables policies are
-  ACCEPT.
+  ACCEPT. NAT/firewall was validated separately in a container router, not on
+  these physical hosts.
 - `dd` is a sequential 1 GiB zero-write baseline; qsync's 8-stream interleaved
   writes are a different disk access pattern.
 - The tmpfs point uses r02 RAM as the destination; it isolates the network and
@@ -161,6 +197,10 @@ produced the expected destination size; they were not separately hashed.
 - The static binary is a test artifact; the production build compatibility with
   older glibc is covered by the syscall change and the existing test suite, but
   not by a distro package matrix.
+- The `ENOSYS` fallback was added after the original baseline. It was exercised
+  on r02 with a seccomp wrapper forcing `renameat2` to return `ENOSYS`; r02's
+  kernel natively supports the syscall, so this is not a test on a kernel that
+  lacks it. The seccomp launcher was temporary and is not committed.
 
 ## Raw-data integrity
 

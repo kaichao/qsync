@@ -465,11 +465,30 @@ impl Receiver {
                         )));
                     }
                 } else {
-                    if dest.exists() && !options.overwrite {
-                        return Err(target(format!(
-                            "destination {} exists; pass --overwrite to replace it",
-                            dest.display()
-                        )));
+                    if dest.exists() {
+                        // The link/unlink fallback has a small window where a
+                        // crash leaves both names pointing at the same inode.
+                        // Treat that as a published destination, not a
+                        // conflict, and drop the redundant .part name.
+                        #[cfg(unix)]
+                        if meta.is_complete() && same_file(&part, &dest)? {
+                            std::fs::remove_file(&part).map_err(|err| {
+                                target(format!("remove duplicate part {}: {err}", part.display()))
+                            })?;
+                            fsync_parent(&part)?;
+                            let file = File::open(&dest).map_err(|err| {
+                                target(format!("open destination {}: {err}", dest.display()))
+                            })?;
+                            return Self::from_prepared(
+                                options, plan, meta, file, dest, part, meta_path, true,
+                            );
+                        }
+                        if !options.overwrite {
+                            return Err(target(format!(
+                                "destination {} exists; pass --overwrite to replace it",
+                                dest.display()
+                            )));
+                        }
                     }
                     let file = OpenOptions::new()
                         .read(true)
@@ -1150,18 +1169,51 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EEXIST) {
-        Err(target(format!(
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Err(target(format!(
             "destination {} exists; pass --overwrite",
             to.display()
-        )))
-    } else {
-        Err(target(format!(
+        ))),
+        Some(libc::ENOSYS) => link_noreplace(from, to),
+        _ => Err(target(format!(
             "rename {} -> {}: {err}",
             from.display(),
             to.display()
-        )))
+        ))),
     }
+}
+
+/// Fallback for kernels without `renameat2(RENAME_NOREPLACE)`.
+///
+/// `hard_link` is atomic and refuses an existing destination; removing the
+/// source name completes the rename. `.part` and the destination are always in
+/// the same directory, so the hard link stays on one filesystem. The caller
+/// fsyncs the parent directory after this returns.
+#[cfg(target_os = "linux")]
+fn link_noreplace(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(target(format!(
+                "destination {} exists; pass --overwrite",
+                to.display()
+            )));
+        }
+        Err(err) => {
+            return Err(target(format!(
+                "link {} -> {}: {err}",
+                from.display(),
+                to.display()
+            )));
+        }
+    }
+    std::fs::remove_file(from).map_err(|err| {
+        target(format!(
+            "remove {} after link to {}: {err}",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1212,6 +1264,20 @@ fn reject_symlink(path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(target(format!("stat {}: {err}", path.display()))),
     }
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let a = std::fs::symlink_metadata(a)
+        .map_err(|err| target(format!("stat {}: {err}", a.display())))?;
+    let b = std::fs::symlink_metadata(b)
+        .map_err(|err| target(format!("stat {}: {err}", b.display())))?;
+    Ok(a.file_type().is_file()
+        && b.file_type().is_file()
+        && a.dev() == b.dev()
+        && a.ino() == b.ino())
 }
 
 fn fsync_parent(path: &Path) -> Result<()> {
@@ -1286,4 +1352,54 @@ fn target(message: impl Into<String>) -> QsyncError {
 
 fn internal(message: impl Into<String>) -> QsyncError {
     QsyncError::Internal(message.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::link_noreplace;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "qsync-rename-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn link_fallback_publishes_and_removes_source() {
+        let dir = temp_dir();
+        let from = dir.join("data.qsync.part");
+        let to = dir.join("data");
+        fs::write(&from, b"new").unwrap();
+
+        link_noreplace(&from, &to).unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn link_fallback_refuses_existing_destination() {
+        let dir = temp_dir();
+        let from = dir.join("data.qsync.part");
+        let to = dir.join("data");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        let err = link_noreplace(&from, &to).unwrap_err();
+        assert!(err.to_string().contains("exists"), "{err}");
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

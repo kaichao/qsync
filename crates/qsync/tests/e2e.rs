@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use qsync_core::checkpoint::{SourceIdentity, TransferMeta};
+use qsync_core::checksum::{ChunkHasher, frame_checksum};
+use qsync_core::chunk::ChunkPlan;
+use qsync_core::protocol::frame::MAX_FRAME_PAYLOAD;
+
 fn temp_dir() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -58,6 +63,56 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     output
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn chunk_hash(data: &[u8]) -> [u8; 32] {
+    let mut hasher = ChunkHasher::new();
+    for payload in data.chunks(MAX_FRAME_PAYLOAD) {
+        hasher.update_frame(&frame_checksum(payload));
+    }
+    hasher.finalize()
+}
+
+fn write_complete_meta(source: &Path, dest: &Path, chunk_size: u32) {
+    let data = fs::read(source).unwrap();
+    let metadata = fs::metadata(source).unwrap();
+    let identity = SourceIdentity::from_metadata(&metadata).unwrap();
+    let plan = ChunkPlan::new(data.len() as u64, chunk_size).unwrap();
+    let mut meta = TransferMeta::new([0x5a; 16], plan, identity).unwrap();
+    for chunk in plan.iter() {
+        let start = chunk.offset as usize;
+        let end = start + chunk.length as usize;
+        meta.set_chunk_committed(chunk.id, chunk_hash(&data[start..end]))
+            .unwrap();
+    }
+    fs::write(sidecar(dest, ".qsync.meta"), meta.encode().unwrap()).unwrap();
+}
+
+fn run_send(dir: &Path, source: &Path, dest: &Path, fake_ssh: &Path) -> std::process::Output {
+    let destination = format!("fake@127.0.0.1:{}", dest.display());
+    Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &destination,
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+        ])
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -159,6 +214,60 @@ fn real_binary_binds_requested_port_range() {
     assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
     assert!(!dir.join("dest.bin.qsync.part").exists());
     assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_finishes_complete_part_left_before_rename() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_complete_meta(&source, &dest, 4 * 1024 * 1024);
+
+    let output = run_send(&dir, &source, &dest, &fake_ssh);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_cleans_meta_after_rename_before_meta_removal() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let data = fs::read(&source).unwrap();
+    fs::write(&dest, &data).unwrap();
+    write_complete_meta(&source, &dest, 4 * 1024 * 1024);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+
+    let output = run_send(&dir, &source, &dest, &fake_ssh);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
 
     fs::remove_dir_all(&dir).unwrap();
 }

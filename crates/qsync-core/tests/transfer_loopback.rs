@@ -7,8 +7,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use qsync_core::Bitmap;
 use qsync_core::checkpoint::{SourceIdentity, TransferMeta};
+use qsync_core::checksum::{ChunkHasher, frame_checksum};
 use qsync_core::chunk::ChunkPlan;
+use qsync_core::protocol::frame::MAX_FRAME_PAYLOAD;
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
 use qsync_core::transfer::sender::{SenderOptions, send};
 
@@ -292,6 +295,165 @@ fn complete_meta_with_part_renames_without_data_connections() {
     assert!(!part_path.exists());
     assert!(!meta_path.exists());
     assert_eq!(std::fs::read(&dest_path).unwrap(), data);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn chunk_hash(data: &[u8]) -> [u8; 32] {
+    let mut hasher = ChunkHasher::new();
+    for payload in data.chunks(MAX_FRAME_PAYLOAD) {
+        hasher.update_frame(&frame_checksum(payload));
+    }
+    hasher.finalize()
+}
+
+#[test]
+fn hard_link_fallback_crash_between_link_and_unlink_resumes() {
+    let dir = temp_dir();
+    let source_path = dir.join("source.bin");
+    let dest_path = dir.join("dest.bin");
+    let part_path = dir.join("dest.bin.qsync.part");
+    let meta_path = dir.join("dest.bin.qsync.meta");
+    let size = 5 * 1024 * 1024 + 1234;
+    let chunk_size = 4 * 1024 * 1024;
+    let mut data = vec![0u8; size];
+    fill_pattern(&mut data);
+    std::fs::write(&source_path, &data).unwrap();
+    std::fs::write(&part_path, &data).unwrap();
+
+    let metadata = std::fs::metadata(&source_path).unwrap();
+    let source = SourceIdentity::from_metadata(&metadata).unwrap();
+    let plan = ChunkPlan::new(size as u64, chunk_size).unwrap();
+    let mut meta = TransferMeta::new([0x79; 16], plan, source).unwrap();
+    for chunk in plan.iter() {
+        let start = chunk.offset as usize;
+        let end = start + chunk.length as usize;
+        meta.set_chunk_committed(chunk.id, chunk_hash(&data[start..end]))
+            .unwrap();
+    }
+    std::fs::write(&meta_path, meta.encode().unwrap()).unwrap();
+
+    // State left by the link/unlink fallback if the process stops between the
+    // two steps: both names point at the same inode.
+    std::fs::hard_link(&part_path, &dest_path).unwrap();
+
+    let receiver = Receiver::prepare(ReceiverOptions {
+        dest_path: dest_path.clone(),
+        requested_chunk_size: chunk_size,
+        file_size: size as u64,
+        source,
+        overwrite: false,
+        parallel: 2,
+        checkpoint_bytes: 1024 * 1024,
+        checkpoint_interval: Duration::from_millis(50),
+        accept_timeout: Duration::from_secs(1),
+        idle_timeout: Duration::from_secs(30),
+        token: [0x7a; 32],
+    })
+    .unwrap();
+    assert!(receiver.config().bitmap.is_complete());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stats = receiver.run(listener).unwrap();
+    assert!(stats.already_committed);
+    receiver.finish().unwrap();
+    assert!(!part_path.exists());
+    assert!(!meta_path.exists());
+    assert_eq!(std::fs::read(&dest_path).unwrap(), data);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
+    let dir = temp_dir();
+    let source_path = dir.join("source.bin");
+    let dest_path = dir.join("dest.bin");
+    let part_path = dir.join("dest.bin.qsync.part");
+    let meta_path = dir.join("dest.bin.qsync.meta");
+    let size = 5 * 1024 * 1024 + 1234;
+    let chunk_size = 4 * 1024 * 1024;
+    let mut data = vec![0u8; size];
+    fill_pattern(&mut data);
+    std::fs::write(&source_path, &data).unwrap();
+    std::fs::write(&part_path, &data).unwrap();
+
+    let metadata = std::fs::metadata(&source_path).unwrap();
+    let source = SourceIdentity::from_metadata(&metadata).unwrap();
+    let plan = ChunkPlan::new(size as u64, chunk_size).unwrap();
+    let committed = plan.chunk(0).unwrap();
+    let mut meta = TransferMeta::new([0x77; 16], plan, source).unwrap();
+    meta.set_chunk_committed(0, chunk_hash(&data[..committed.length as usize]))
+        .unwrap();
+    std::fs::write(&meta_path, meta.encode().unwrap()).unwrap();
+
+    let token = [0x78; 32];
+    let receiver = Receiver::prepare(ReceiverOptions {
+        dest_path: dest_path.clone(),
+        requested_chunk_size: chunk_size,
+        file_size: size as u64,
+        source,
+        overwrite: false,
+        parallel: 2,
+        checkpoint_bytes: 1024 * 1024,
+        checkpoint_interval: Duration::from_millis(50),
+        accept_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        token,
+    })
+    .unwrap();
+    let config = receiver.config();
+    assert_eq!(config.completed_chunks(), 1);
+
+    // The sender's bitmap is stale: it believes chunk 0 was not committed,
+    // which is equivalent to the sender never seeing the ACK_COMMIT.
+    let mut stale_bytes = config.bitmap.as_bytes().to_vec();
+    stale_bytes[0] &= !1u8;
+    let stale_bitmap = Bitmap::from_bytes(config.bitmap.chunk_count(), stale_bytes).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    let receiver_handle = thread::spawn(move || {
+        let run_stats = receiver.run(listener).unwrap();
+        let finish_stats = receiver.finish().unwrap();
+        tx.send((run_stats, finish_stats, receiver.dest_path().to_path_buf()))
+            .unwrap();
+    });
+
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        streams.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    }
+    let sender_stats = send(
+        SenderOptions {
+            source: source_path,
+            expected_source: source,
+            chunk_size: config.chunk_size,
+            parallel: 2,
+            inflight: 2,
+            resume_bitmap: stale_bitmap,
+            transfer_id: config.transfer_id,
+            token,
+            progress: None,
+        },
+        streams,
+    )
+    .unwrap();
+    assert_eq!(sender_stats.bytes_sent, size as u64);
+    assert_eq!(sender_stats.resumed_chunks, 0);
+
+    let (run_stats, finish_stats, finished_path) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("receiver did not finish");
+    receiver_handle.join().unwrap();
+    assert_eq!(run_stats.duplicate_bytes, committed.length as u64);
+    assert_eq!(run_stats.completed_chunks, plan.chunk_count());
+    assert_eq!(finish_stats.completed_chunks, plan.chunk_count());
+    assert_eq!(finished_path, dest_path);
+    assert_eq!(std::fs::read(&dest_path).unwrap(), data);
+    assert!(!part_path.exists());
+    assert!(!meta_path.exists());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

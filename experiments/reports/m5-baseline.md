@@ -1,8 +1,9 @@
 # Experiment: M5 real-SSH container baseline
 
-- **Status**: container-network baseline, real-SSH kill -9 resume, and physical
-  10GE baseline complete; NAT/firewall and ACK-loss/rename failpoints pending.
-  The physical 10GE results are in `m5-physical.md`.
+- **Status**: complete. This report covers the container-network baseline,
+  real-SSH kill -9 resume, and automated ACK-loss/final-rename fault tests.
+  The physical 10GE results are in `m5-physical.md`; the NAT/firewall
+  validation is in `m5-nat.md`.
 - **Date (UTC)**: 2026-12-11
 - **Commit**: `7c2c5ff` (M4) plus uncommitted M5 harness; image
   `qsync-m5:dev` (`sha256:0c6e26456571bf6bdf9b244c628737350ea23e842dec8471b93706784c9c4011`)
@@ -121,9 +122,48 @@ Observed in `m5-resume-20261211T054821Z-7936b874`:
   `4 GiB - 1,920 MiB`; client exit 0.
 - Final SHA-256 equals the source; no `.qsync.part`/`.qsync.meta` remains.
 
-This closes the "real binary, real SSH" resume check. ACK-loss and
-rename-before-meta-removal failpoints remain separate cases; the loopback tests
-and M3 prototype cover the state machine but not those exact crash points.
+This closes the "real binary, real SSH" resume check.
+
+## ACK-loss and final-rename fault injection
+
+The remaining fault cases are now automated. They do not add a production
+failpoint: the tests construct the exact on-disk or sender state that the fault
+would leave, then run the real state machine.
+
+- **ACK loss / duplicate committed chunk.** TCP retransmits bytes, so an
+  application-level `ACK_COMMIT` is only lost when the connection fails; v0.1
+  then exits and the next run uses the server bitmap. The idempotency contract
+  is still exercised by giving the sender a stale bitmap that omits a chunk the
+  receiver already committed. `qsync-core` test
+  `stale_sender_bitmap_resends_committed_chunk_idempotently` sends the
+  duplicate chunk; the receiver discards 4 MiB (`duplicate_bytes`), does not
+  rewrite it, ACKs it, and the final file matches the source.
+- **Crash before the final rename.** `qsync` e2e test
+  `real_binary_finishes_complete_part_left_before_rename` pre-creates a
+  complete `.qsync.part` and a fully committed `.qsync.meta`, then runs the
+  real binary. The server skips data connections, sends the complete bitmap,
+  and the client's `finish` publishes the destination and removes the meta.
+- **Crash after rename, before meta removal.** `qsync` e2e test
+  `real_binary_cleans_meta_after_rename_before_meta_removal` pre-creates the
+  renamed destination and a complete `.qsync.meta`, with no `.part`. The real
+  binary takes the `already_committed` path, removes the stale meta, and keeps
+  the destination byte-for-byte intact.
+
+Commands and results:
+
+```bash
+cargo test -p qsync-core --test transfer_loopback \
+  stale_sender_bitmap_resends_committed_chunk_idempotently
+# 1 passed
+
+cargo test -p qsync --test e2e real_binary_
+# 4 passed (two new fault tests plus normal transfer and --port-range)
+```
+
+The e2e tests use the real `${CARGO_BIN_EXE_qsync}` binary over loopback with
+the fake `ssh` shim; the core test uses the real sender and receiver engines.
+This closes the M3 follow-up to automate the ACK-loss discard path and the
+rename/meta crash states.
 
 ## Observations
 
@@ -168,18 +208,21 @@ and M3 prototype cover the state machine but not those exact crash points.
   code, start iperf3 once per scenario, add Linux `/proc` fallbacks for host
   info, and use a port range in the e2e test. Smoke reruns passed after these
   changes.
-- Follow-up work:
-  1. Add NAT/firewall coverage; the direct 10GE physical baseline is complete.
-  2. Add ACK-loss and rename-before-meta-removal failpoints to the real-SSH
-     harness if those cases need automated coverage beyond the loopback tests.
-  3. The physical tmpfs run already reaches the 10GE ceiling; only revisit ACK
-     batching, socket buffers or checkpoint policy if a later NIC/disk setup
-     shows a new protocol bottleneck.
+- M5 coverage is complete: the direct 10GE physical baseline is in
+  `m5-physical.md`, NAT/firewall validation is in `m5-nat.md`, and the
+  ACK-loss/final-rename cases are automated above.
+- The physical tmpfs run already reaches the 10GE ceiling; only revisit ACK
+  batching, socket buffers or checkpoint policy if a later NIC/disk setup
+  shows a new protocol bottleneck.
 
 ## Limitations
 
 - Docker Desktop bridge and virtual disk, not a physical NIC or bare-metal disk.
-- No NAT, firewall, packet loss or cross-host routing in this matrix.
+- No NAT, firewall, packet loss or cross-host routing in this matrix; the
+  container NAT/firewall case is separate in `m5-nat.md`.
+- The ACK-loss test models a stale sender bitmap, not a dropped TCP segment;
+  TCP-level loss is handled by the kernel and does not surface as a missing
+  application ACK.
 - The 1 GiB tmpfs runs are short; startup and finalization are a larger fraction
   of wall time than in a 10 GiB run.
 - `dd` is a coarse disk baseline (1 GiB zero writes, different access pattern

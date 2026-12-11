@@ -105,6 +105,10 @@ qsync send source.bin fake@localhost:/tmp/dest.bin \
 - ACK 丢失幂等、rename 后删 meta 前崩溃等 M3 故障注入尚未迁移成 M4 自动化测试。
 - 尚未跑 10 GiB 文件。
 
+**M5 更新（2026-12-11）**：上述未验证项已在 M5 补齐——真实 SSH/10 GiB、
+物理 10GE、容器 NAT/防火墙，以及 ACK-loss/rename 故障 e2e；`--port-range`
+也已有自动化测试。本节保留 M4 当时的状态记录。
+
 ## 下一步
 
 M5 优先级：
