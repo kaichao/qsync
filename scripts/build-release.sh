@@ -47,6 +47,7 @@ tar -C "$DIST_DIR/stage" -czf "$DIST_DIR/${NAME}.tar.gz" \
     cd "$DIST_DIR"
     sha256sum "${NAME}.tar.gz" > SHA256SUMS
 )
+rm -rf "$DIST_DIR/stage"
 
 echo "built $DIST_DIR/${NAME}.tar.gz"
 cat "$DIST_DIR/SHA256SUMS"

@@ -50,7 +50,7 @@ jobs:
           if [ ! -f "$NOTES" ]; then
             NOTES=CHANGELOG.md
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "qsync $GITHUB_REF_NAME" \
             --notes-file "$NOTES"
