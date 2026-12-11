@@ -34,3 +34,36 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/qsync /usr/local/bin/qsync
 ENTRYPOINT ["/usr/local/bin/qsync"]
 CMD ["--help"]
+
+# M5 experiment image: real sshd + qsync + network/process measurement tools.
+# This is test-only; the production runtime image above stays minimal.
+FROM debian:13-slim AS m5-runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates iproute2 iperf3 openssh-client openssh-server \
+       procps strace sysstat time \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/qsync /usr/local/bin/qsync
+RUN mkdir -p /run/sshd /root/.ssh \
+    && chmod 700 /root/.ssh \
+    && ssh-keygen -A \
+    && printf '%s\n' \
+       'Port 22' \
+       'ListenAddress 0.0.0.0' \
+       'HostKey /etc/ssh/ssh_host_ed25519_key' \
+       'HostKey /etc/ssh/ssh_host_rsa_key' \
+       'PermitRootLogin yes' \
+       'PasswordAuthentication no' \
+       'KbdInteractiveAuthentication no' \
+       'PubkeyAuthentication yes' \
+       'AuthorizedKeysFile .ssh/authorized_keys' \
+       'UsePAM no' \
+       'PrintMotd no' \
+       'Subsystem sftp internal-sftp' \
+       > /etc/ssh/sshd_config \
+    && printf '%s\n' \
+       '#!/bin/sh' \
+       'exec /usr/bin/time -v -o /data/qsync-server-time.log /usr/local/bin/qsync "$@"' \
+       > /usr/local/bin/qsync-server-timed \
+    && chmod 755 /usr/local/bin/qsync-server-timed
+CMD ["/usr/sbin/sshd", "-D", "-e"]

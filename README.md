@@ -2,9 +2,10 @@
 
 单文件、高吞吐、可断点续传的点对点文件传输工具。
 
-当前状态：M4 核心链路完成（loopback）。真实 `qsync` 二进制已接入 SSH JSON 控制
-协议和 TCP 数据面，支持 `.qsync.part` / `.qsync.meta` 续传；真实 SSH、10 GiB 和
-性能优化属于 M5。M1/M2/M3 原型保留用于实验。
+当前状态：M4 完成；M5 已完成容器真实 sshd 和 r01/r02 物理 10GE 的 1/10 GiB
+基线，以及真实 SSH kill -9 续传检查。物理 10 GiB 磁盘目标约 750 MiB/s，tmpfs
+目标达到 10GE 线速（约 1120 MiB/s）；NAT/防火墙和部分故障注入待补。
+M1/M2/M3 原型保留用于实验。
 
 ## 文档
 
@@ -48,8 +49,9 @@ docker build \
   -t qsync:dev .
 ```
 
-原型镜像：`proto-runtime`、`m1-runtime`、`m3-runtime`。完整 target 列表见
-[项目目录规划](docs/project-layout.md)。
+原型/实验镜像：`proto-runtime`、`m1-runtime`、`m3-runtime`、`m5-runtime`。完整
+target 列表和 M5 真实 sshd 镜像用法见 [项目目录规划](docs/project-layout.md) 和
+[实验说明](experiments/README.md)。
 
 ## 快速开始
 
@@ -72,7 +74,9 @@ qsync send ./test.bin user@host:/data/test.bin \
 8 空间不足、9 版本/meta 不兼容、10 内部错误、130 Ctrl-C。
 
 M4 的协议、loopback 验证和已知限制见
-[M4 报告](experiments/reports/m4-ssh-integration.md)。
+[M4 报告](experiments/reports/m4-ssh-integration.md)。M5 的容器网络基线、
+并行度扫描和瓶颈结论见 [M5 报告](experiments/reports/m5-baseline.md)；物理
+10GE 结果见 [M5 物理报告](experiments/reports/m5-physical.md)。
 
 ## 原型实验
 

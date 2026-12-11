@@ -1133,9 +1133,12 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
     let to_c = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| target("destination path contains NUL"))?;
     // SAFETY: both pointers are valid NUL-terminated strings for the duration
-    // of the call, and the directories are referenced by AT_FDCWD.
+    // of the call, and the directories are referenced by AT_FDCWD. Use the
+    // syscall directly because older glibc/musl builds do not export the
+    // renameat2 wrapper.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from_c.as_ptr(),
             libc::AT_FDCWD,

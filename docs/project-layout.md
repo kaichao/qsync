@@ -9,7 +9,7 @@
 qsync/
 ├── Cargo.toml                     # workspace
 ├── Cargo.lock
-├── Dockerfile                     # builder -> runtime / proto-runtime / m1-runtime / m3-runtime
+├── Dockerfile                     # builder -> runtime / proto-runtime / m1-runtime / m3-runtime / m5-runtime
 ├── .dockerignore
 ├── README.md
 ├── AGENTS.md
@@ -119,6 +119,8 @@ experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
 - `proto-runtime` 阶段复制 `m1-tcp`、`m2-chunk` 与 `m3-resume`，用于对比实验；不含 Rust 工具链。
 - `m1-runtime` 阶段只复制 `m1-tcp`，保留为 M1 基线镜像。
 - `m3-runtime` 阶段只复制 `m3-resume`，用于断点续传实验。
+- `m5-runtime` 阶段加入 `openssh-server/client`、`iperf3`、`sysstat` 等测量工具，
+  只用于 M5 的 Docker 真实 sshd 基线；不进入生产镜像。
 - 构建参数 `HTTP_PROXY`/`HTTPS_PROXY` 只用于 builder 的 cargo 下载，不进入运行镜像。
 
 ```bash
@@ -126,6 +128,7 @@ docker build -t qsync:dev .
 docker build --target proto-runtime -t qsync-proto:dev .
 docker build --target m1-runtime -t qsync-m1:dev .
 docker build --target m3-runtime -t qsync-m3:dev .
+docker build --target m5-runtime -t qsync-m5:dev .
 ```
 
 ## 6. 避免过度设计

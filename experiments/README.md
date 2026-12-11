@@ -110,7 +110,41 @@ cargo test --workspace
 
 `crates/qsync/tests/e2e.rs` 用本地 fake `ssh` 透传远端 `qsync server --stdio`，
 然后走真实 TCP 数据面。手工崩溃/续传和错误码验证见
-`reports/m4-ssh-integration.md`；真实 SSH/网卡实验留到 M5。
+`reports/m4-ssh-integration.md`；真实 SSH 和容器网络实验见 M5。
+
+## M5
+
+M5 不再用 fake `ssh`，而是在 Docker 中运行真实 OpenSSH daemon：一个 server
+容器跑 `sshd` 和 `qsync server`，一个 client 容器跑 `qsync send`，两者通过
+user-defined bridge 网络通信。它验证真实 SSH 认证、控制通道和 TCP 数据面，
+但仍是容器网络，不是物理网卡。
+
+```bash
+docker build --target m5-runtime -t qsync-m5:dev .
+python3 -I experiments/scripts/run_m5_baseline.py \
+  experiments/configs/m5-baseline.json --skip-build
+```
+
+烟测可加 `--only tmpfs-1g --repeats 1`。脚本自动生成非零随机源文件，采集
+qsync 吞吐、wall time、client/server CPU 和 RSS、iperf3 网络基线、服务端
+磁盘写入基线，并用 SHA-256 校验目标文件。原始结果写入
+`experiments/results/m5-baseline-*`，结论见 `reports/m5-baseline.md`。
+
+真实 SSH 下的 kill -9 续传检查：
+
+```bash
+python3 -I experiments/scripts/run_m5_resume.py \
+  experiments/configs/m5-resume.json --skip-build
+```
+
+它在 4 GiB 源文件传输到 30% 进度后 `pkill -9` 远端 qsync server，再重跑同一
+命令，校验 meta bitmap、续传字节数和最终 SHA-256。结果写入
+`experiments/results/m5-resume-*`。
+
+物理 10GE 基线使用 r01/r02（CentOS 7，10.255.11.1/2）。CentOS 7 的 glibc 2.17
+无法直接运行 Debian 13 动态二进制，因此用 `x86_64-unknown-linux-musl` 静态
+构建；构建和部署命令见 `reports/m5-physical.md`，原始结果在
+`experiments/results/m5-physical-*`。
 
 ## Report template
 

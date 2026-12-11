@@ -1,0 +1,12 @@
+{
+  "image": "qsync-m5:dev",
+  "port_range": "40000-40010",
+  "chunk_size": "16MiB",
+  "parallel": 8,
+  "size": "4GiB",
+  "crash_percent": 30,
+  "source_name": "source.bin",
+  "dest_name": "dest.bin",
+  "backing": "volume",
+  "timeout": 900
+}

@@ -12,13 +12,17 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 2. `docs/README.md`：文档索引和阶段状态。
 3. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
 4. `docs/project-layout.md`：目录边界和多阶段原型规则。
-5. `experiments/reports/m4-ssh-integration.md`：当前真实二进制链路、验证和限制。
-6. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
+5. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、瓶颈和限制。
+6. `experiments/reports/m5-physical.md`：r01/r02 物理 10GE 基线。
+7. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
+8. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
 
 ## 2. 项目目标与边界
 
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具，目标文件为 10 GB 以上。
-当前 M4 真实二进制链路已打通（loopback）；M5 尚未开始。
+M4 真实二进制链路已完成；M5 已完成 Docker 真实 sshd 容器网络和 r01/r02 物理
+10GE 的 1/10 GiB 基线，以及真实 SSH kill -9 续传检查；NAT/防火墙和部分故障
+注入仍待补。
 
 必须保持的边界：
 
@@ -39,18 +43,32 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具，目�
 - M3：`.part`/`.meta`、bitmap、checkpoint、kill -9 恢复，`m3_resume.rs`。
 - M4：SSH JSON 控制协议 + 真实 `qsync` 二进制 + TCP 数据面；
   `crates/qsync-core/src/transfer/` 和 `crates/qsync/src/`。
+- M5 容器网络基线：Docker 双容器真实 sshd，1/10 GiB、并行度 1/2/4/8 扫描；
+  以及真实 SSH kill -9 续传检查。入口为
+  `experiments/scripts/run_m5_baseline.py`、`run_m5_resume.py`，结论见
+  `experiments/reports/m5-baseline.md`。
+- M5 物理 10GE 基线：r01/r02 CentOS 7、静态 musl、10 GiB；tmpfs 目标达到
+  10GE 线速，`/data` 磁盘目标约 750 MiB/s。结论见
+  `experiments/reports/m5-physical.md`。
 
-下一步是 M5：真实 SSH/网卡上的 10 GiB 基线、瓶颈定位和协议参数优化。
+下一步是 M5 收尾：NAT/防火墙，以及 ACK 丢失和 rename 后删 meta 前崩溃的
+故障注入。物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket
+buffer 或 Tokio 化。
 
-M4/M3 已知限制：
+M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
-  使用 Tokio 任务。不要在没有 profiling 的情况下重写。
+  使用 Tokio 任务。M5 容器基线没有显示阻塞线程是瓶颈；不要在没有 profiling
+  的情况下重写。
 - `--memory-limit` 只做最小检查；v0.1 每连接固定 1 MiB 帧缓冲，不做运行时
   自适应缩容。
-- ACK 丢失幂等、rename 后删 meta 前崩溃的故障注入尚未迁移到 M4 自动化测试。
-- 真实 SSH、NAT/防火墙和 10 GiB 尚未验证。
-- 每 chunk 阻塞 ACK 的提交模型较简单，M5 再评估批量 ACK。
+- ACK 丢失幂等、rename 后删 meta 前崩溃的故障注入尚未迁移到 M4/M5 自动化测试。
+- 真实 SSH、真实 SSH kill -9 续传、物理 10GE 和真实跨机 10 GiB 已验证；
+  NAT/防火墙场景尚未验证。
+- 静态 musl/CentOS 7 兼容性依赖 `SYS_renameat2` 直接 syscall；不要改回
+  `libc::renameat2`，否则老 glibc/musl 链接失败。
+- 每 chunk 阻塞 ACK 的提交模型在容器基线上未显示为 10 GiB 瓶颈；物理网卡上再
+  评估批量 ACK。
 
 ## 4. 构建与测试
 
@@ -81,6 +99,7 @@ Docker 原型/生产镜像：
 ```bash
 docker build --target proto-runtime -t qsync-proto:dev .
 docker build --target m3-runtime -t qsync-m3:dev .
+docker build --target m5-runtime -t qsync-m5:dev .
 docker build -t qsync:dev .
 ```
 
@@ -140,11 +159,14 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - 不删除或改写用户的测试数据、实验原始结果或未提交文件，除非用户明确要求。
 - 仓库使用 SSH 方式推送到 GitHub：`git@github.com:kaichao/qsync.git`。
 
-## 9. M5 开始前的检查
+## 9. M5 基线与收尾检查
 
 1. `cargo fmt --all -- --check`、clippy、workspace 测试保持通过。
-2. 真实二进制 loopback 测试（`crates/qsync/tests/e2e.rs`）保持通过。
+2. 真实二进制 loopback 测试（`crates/qsync/tests/e2e.rs`）保持通过，包括
+   `--port-range` 测试。
 3. 先用真实 SSH 和 1 GiB 验证功能，再跑 10 GiB；不要用 debug 数据当性能结论。
 4. 记录 host/kernel/CPU/NIC/disk、构建类型和命令，区分协议开销与磁盘/网络开销。
 5. 任何 Tokio 化、批量 ACK 或缓冲区改动都必须有 profiling 依据，并同步更新
    `docs/v0.1-implementation-spec.md` 和 M4/M5 报告。
+6. 物理网卡基线必须使用真实跨机路径；Docker bridge 结果不能代替物理网卡结论。
+7. NAT/防火墙和剩余故障注入完成前，M5 不能标记为全部完成。

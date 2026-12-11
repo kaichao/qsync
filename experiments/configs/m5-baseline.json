@@ -1,0 +1,31 @@
+{
+  "image": "qsync-m5:dev",
+  "port_range": "40000-40010",
+  "chunk_size": "16MiB",
+  "repeats": 3,
+  "warmup": 1,
+  "tmpfs_size_mb": 3072,
+  "source_name": "source.bin",
+  "dest_name": "dest.bin",
+  "disk_baseline_mib": 1024,
+  "scenarios": [
+    {
+      "name": "tmpfs-1g",
+      "size": "1GiB",
+      "backing": "tmpfs",
+      "parallels": [1, 2, 4, 8]
+    },
+    {
+      "name": "disk-1g",
+      "size": "1GiB",
+      "backing": "volume",
+      "parallels": [8]
+    },
+    {
+      "name": "disk-10g",
+      "size": "10GiB",
+      "backing": "volume",
+      "parallels": [1, 2, 4, 8]
+    }
+  ]
+}
