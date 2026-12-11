@@ -1,0 +1,12 @@
+{
+  "experiment": "m2-compare",
+  "file": "testdata/test-1G.bin",
+  "implementations": ["m1-tcp", "m2-chunk"],
+  "connections": [1, 4, 8, 16],
+  "chunk_sizes": ["16MiB"],
+  "m1_buffer_size": "1MiB",
+  "repeats": 5,
+  "warmup": 1,
+  "runner": "docker",
+  "docker_image": "qsync-proto:dev"
+}

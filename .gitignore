@@ -1,0 +1,18 @@
+/target
+/testdata/*
+!/testdata/README.md
+/experiments/results/*
+!/experiments/results/.gitkeep
+
+*.qsync.part
+*.qsync.meta
+*.qsync.meta.tmp
+*.profraw
+perf.data*
+.DS_Store
+
+# Local/generated files
+/.claude/settings.local.json
+/tmp/
+__pycache__/
+*.py[cod]

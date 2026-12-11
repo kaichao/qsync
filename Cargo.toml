@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/qsync-core", "crates/qsync", "prototypes"]
+default-members = ["crates/qsync-core", "crates/qsync"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+libc = "0.2"
+serde_json = "1"
+thiserror = "2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

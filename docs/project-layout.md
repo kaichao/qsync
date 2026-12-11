@@ -1,0 +1,134 @@
+# qsync 项目目录规划
+
+> 目标：支持 M1～M6 多阶段原型迭代和实验驱动的性能优化，同时避免过度设计。  
+> 生产代码只有两个 crate：`qsync-core`（库）和 `qsync`（二进制）。原型与实验不进入发布构建。
+
+## 1. 目录树
+
+```text
+qsync/
+├── Cargo.toml                     # workspace
+├── Cargo.lock
+├── Dockerfile                     # builder -> runtime / proto-runtime / m1-runtime
+├── .dockerignore
+├── README.md
+├── AGENTS.md
+├── CLAUDE.md
+├── LICENSE-MIT
+├── rust-toolchain.toml
+├── .gitignore
+├── .github/workflows/ci.yml
+│
+├── docs/
+│   ├── README.md
+│   ├── qsync-design-insights.md
+│   ├── v0.1-implementation-spec.md
+│   └── project-layout.md
+│
+├── crates/
+│   ├── qsync-core/                # 纯数据平面库，不依赖 clap/ssh
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── error.rs
+│   │   │   ├── config.rs
+│   │   │   ├── chunk.rs
+│   │   │   ├── scheduler.rs
+│   │   │   ├── buffer.rs
+│   │   │   ├── fileio.rs
+│   │   │   ├── resource.rs
+│   │   │   ├── checksum.rs
+│   │   │   ├── protocol/{mod,frame,control}.rs
+│   │   │   ├── checkpoint/{mod,bitmap,meta}.rs
+│   │   │   └── transport/{mod,tcp}.rs
+│   │   ├── benches/
+│   │   └── tests/
+│   └── qsync/                     # 生产二进制 qsync
+│       ├── src/
+│       │   ├── main.rs
+│       │   ├── cli.rs
+│       │   ├── session.rs
+│       │   ├── ssh.rs
+│       │   ├── client.rs
+│       │   ├── server.rs
+│       │   └── progress.rs
+│       └── tests/
+│
+├── prototypes/
+│   ├── Cargo.toml
+│   ├── README.md
+│   └── src/bin/
+│       ├── m1_tcp.rs              # 独立原型，不依赖 core
+│       ├── m2_chunk.rs            # 使用 core
+│       └── m3_resume.rs           # 使用 core
+│
+├── experiments/
+│   ├── README.md
+│   ├── configs/
+│   ├── scripts/
+│   ├── results/                   # gitignored
+│   └── reports/
+│
+├── scripts/
+│   ├── check.sh
+│   └── gen-testdata.sh
+└── testdata/                      # 大文件不入库
+```
+
+## 2. 依赖方向
+
+```text
+crates/qsync        -> crates/qsync-core
+prototypes          -> crates/qsync-core（M2/M3；M1 不依赖）
+experiments/scripts -> 编译后的 qsync / m1-tcp 二进制
+```
+
+禁止反向依赖：core 不知道 CLI/SSH，生产代码不知道 prototypes/experiments。
+
+## 3. 阶段映射
+
+| 阶段 | 代码位置 | 实验/验收 |
+|---|---|---|
+| M1 TCP 原型 | `prototypes/src/bin/m1_tcp.rs` | 连接数/缓冲区扫描，吞吐报告 |
+| M2 Chunk 传输 | `qsync-core` + `m2_chunk.rs` | 帧协议、调度、BLAKE3 正确性 |
+| M3 断点续传 | `qsync-core` + `m3_resume.rs` | kill -9 恢复、重复传输量 |
+| M4 SSH 集成 | `crates/qsync` | 一条命令端到端；loopback 集成测试 |
+| M5 性能优化 | `crates/qsync` + `experiments/` | 参数扫描、瓶颈定位、对比报告 |
+| M6 发布 | docs、CI、release checklist | 可安装、可复现 |
+
+原型代码允许粗糙；验证过的逻辑再抽进 `qsync-core`。M4/M5 不再另写原型，直接使用真实二进制。
+
+## 4. 实验规范
+
+- `experiments/configs/`：参数配置，提交到 git。
+- `experiments/scripts/`：运行与采集脚本。
+- `experiments/results/<experiment>-<timestamp>/`：`meta.json`、`raw.jsonl`、`runs.csv`，不提交。
+- `experiments/reports/<experiment>.md`：结论、对比、决策，提交到 git。
+- 单变量原则；至少重复 3 次；报告 median/min/max。
+- 每次实验先跑丢弃的 warm-up；协议/校验开销用 tmpfs 隔离，端到端吞吐再用磁盘。
+- 每次实验记录：commit、rustc/cargo、host/kernel/CPU/NIC/disk、文件大小、命令、配置。
+- 先跑 `iperf3`/`fio` 基线，再跑 qsync；报告里明确瓶颈假设。
+
+## 5. Docker 构建
+
+- `Dockerfile` 的 `builder` 阶段使用 `rust:1.100.1`，编译 `qsync`、`m1-tcp`、`m2-chunk` 和 `m3-resume`。
+- `runtime` 阶段只复制 `qsync`，并安装 `openssh-client`、`ca-certificates`；这是最终生产镜像。
+- `proto-runtime` 阶段复制 `m1-tcp`、`m2-chunk` 与 `m3-resume`，用于对比实验；不含 Rust 工具链。
+- `m1-runtime` 阶段只复制 `m1-tcp`，保留为 M1 基线镜像。
+- `m3-runtime` 阶段只复制 `m3-resume`，用于断点续传实验。
+- 构建参数 `HTTP_PROXY`/`HTTPS_PROXY` 只用于 builder 的 cargo 下载，不进入运行镜像。
+
+```bash
+docker build -t qsync:dev .
+docker build --target proto-runtime -t qsync-proto:dev .
+docker build --target m1-runtime -t qsync-m1:dev .
+docker build --target m3-runtime -t qsync-m3:dev .
+```
+
+## 6. 避免过度设计
+
+- 生产只两个 crate；不拆 `transport`/`io`/`server` 独立 crate。
+- 不建 `TransportFactory`/`ProtocolRegistry` 插件框架；v0.1 只有 `transport/tcp.rs`。
+- 不建 `xtask`；实验编排先用 shell/Python，复杂了再评估。
+- 一个 `prototypes` package 多个 bin，不为每个阶段建 crate。
+- 大文件不入库；`testdata/` 只放生成说明。
+- 只在出现第二种实现或明确复用需求时再拆模块/抽象。

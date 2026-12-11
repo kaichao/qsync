@@ -1,0 +1,8 @@
+{
+  "experiment": "m1-connections",
+  "file": "testdata/test-1G.bin",
+  "connections": [1, 2, 4, 8, 16, 32],
+  "buffer_sizes": ["1MiB"],
+  "chunk_sizes": ["16MiB"],
+  "repeats": 3
+}

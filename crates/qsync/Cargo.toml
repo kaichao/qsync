@@ -1,0 +1,17 @@
+[package]
+name = "qsync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qsync CLI: single-file high-throughput transfer"
+
+[[bin]]
+name = "qsync"
+path = "src/main.rs"
+
+[dependencies]
+qsync-core = { path = "../qsync-core" }
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true

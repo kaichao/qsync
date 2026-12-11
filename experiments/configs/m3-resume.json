@@ -1,0 +1,13 @@
+{
+  "image": "qsync-m3:dev",
+  "source": "testdata/test-1G-random.bin",
+  "connections": 8,
+  "chunk_size": "16MiB",
+  "checkpoint_bytes": "64MiB",
+  "checkpoint_interval_ms": 2000,
+  "inflight": 2,
+  "crash_percents": [10, 50, 90],
+  "repeats": 3,
+  "warmup": 1,
+  "tmpfs_mb": 2048
+}

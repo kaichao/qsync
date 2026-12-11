@@ -1,0 +1,13 @@
+{
+  "experiment": "m2-tune-tmpfs",
+  "file": "testdata/test-1G.bin",
+  "connections": [8],
+  "chunk_size": "16MiB",
+  "inflight": [2, 4, 8],
+  "verify": [true],
+  "repeats": 5,
+  "warmup": 1,
+  "tmpfs": true,
+  "runner": "docker",
+  "docker_image": "qsync-proto:dev"
+}

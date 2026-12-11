@@ -1,0 +1,11 @@
+target
+tmp
+testdata
+experiments
+scripts
+docs
+.github
+.claude
+.git
+.DS_Store
+*.md
