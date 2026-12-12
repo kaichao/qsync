@@ -2,7 +2,7 @@
 
 > 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12；Q-G2 10 GiB
 > 82.6% 未达 85%，非阻塞）；Q1 数据面抽象完成；Q2 显式 QUIC 完成
-> （2026-12-13），待 Q3。
+> （2026-12-13）；Q3 `auto` 策略完成（2026-12-13），下一步 Q4。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -58,10 +58,10 @@ TCP+BBR；显式强制 QUIC 的新内核平替需在 Q4 再评估。静态 musl 
 
 | 侧 | 参数 | 取值 | 默认 |
 |---|---|---|---|
-| client | `--protocol` | `tcp` / `quic` / `auto` | `auto`（Q2 暂为 `tcp`） |
+| client | `--protocol` | `tcp` / `quic` / `auto` | `auto` |
 | server | `--transport` | `tcp` / `quic` / `both` | `tcp` |
 
-- Q2 只实现 `tcp`/`quic`，CLI 默认仍为 `tcp`；Q3 实现 `auto` 后切换默认值。
+- Q3 起 CLI 默认为 `auto`；显式 `tcp`/`quic` 不经过选择逻辑。
 - `--protocol tcp`：`qsync send` 以 `server --transport tcp` 启动远端。
 - `--protocol quic`：以 `server --transport quic` 启动远端；不提供 TCP 回退。
 - `--protocol auto`：
@@ -280,12 +280,15 @@ Q0 结果（2026-12-12）：第 1～4 项通过，第 5 项数据充分。静态
   返回错误。runtime 由 `Arc` 持有，最后一个 stream/session 释放后才退出。
 - server：
   1. 按 `--transport` 绑定 TCP/UDP，生成一次性证书，发送 v2 `ready`。
-  2. 等待 `file_info.transport`；校验所选传输在本次 `ready` 中可用。
-  3. `Receiver::prepare` 后关闭未选中的数据面。
-  4. TCP 走 `run(listener)`；QUIC 接受 1 条连接 + N 条 stream，走
+  2. `both` 模式下在 `ready` 后后台接受一条 QUIC 连接，供 client 在
+     `file_info` 前做握手探测；`quic` 模式在 `config` 后接受连接。
+  3. 等待 `file_info.transport`；校验所选传输在本次 `ready` 中可用。
+  4. `Receiver::prepare` 后关闭未选中的数据面。
+  5. TCP 走 `run(listener)`；QUIC 复用已接受的连接 + N 条 stream，走
      `run_streams(streams)`。
 - client：
-  1. `--protocol tcp|quic` 显式选择远端 `--transport`；`auto` 在 Q3 实现。
+  1. `--protocol tcp|quic|auto` 选择远端 `--transport`；`auto` 使用本机
+     BBR 探测和 `both` 下的 QUIC 握手选择。
   2. 读取 `ready`，校验证书指纹，建立 N 条 TCP 连接或 1 条 QUIC 连接的
      N 条 stream。
   3. 发送 `file_info{transport}`；收到 `config` 后开始数据面。
@@ -393,11 +396,24 @@ musl、本机 Docker：4 MiB chunk 174.6 MiB/s，16 MiB chunk 110.2 MiB/s）
 
 ### Q3 auto 策略
 
+状态：已完成（2026-12-13）。
+
 1. 实现本机 BBR 探测和 server 模式映射。
 2. 实现 `both` 下的 QUIC 握手 RTT 门槛、丢包信号和 TCP 回退。
 3. 实现证书错误不回退、显式 quic 不降级。
 4. 更新 CLI 帮助、用户指南、防火墙说明和安全边界。
 5. 补选择策略和故障测试。
+
+实现说明：`--protocol` 默认 `auto`。发送端用临时 TCP socket 的
+`TCP_CONGESTION=bbr` 探测；成功时以 `--transport tcp` 启动，并只在本进程
+的数据 socket 设置 BBR，不修改系统 sysctl；失败时以 `--transport both`
+启动。server 在 `both` 下于发送 `ready` 后后台接受一条 QUIC 连接；client
+在 `file_info` 前完成握手并读取 RTT/丢失包，选择 QUIC 时复用该连接，
+选择 TCP 时关闭连接。10 ms 门槛、回退和证书错误规则见 §3.3。自动化覆盖
+选择规则、证书 mismatch 分类和 loopback 探测路径；手工 netem 60 ms
+验证 auto 选 QUIC 并完成 18 MiB 传输，UDP 阻断验证 auto 回退 TCP、显式
+quic 失败。测试内核没有 BBR，auto+BBR 路径留 Q4 在目标内核验证。Q3 没有
+新增依赖或 C 代码，静态 musl 构建沿用 Q2 结果，Q4 在 release 流程复核。
 
 ### Q4 WAN 矩阵与发布
 
@@ -425,7 +441,15 @@ musl、本机 Docker：4 MiB chunk 174.6 MiB/s，16 MiB chunk 110.2 MiB/s）
 - **构建与许可证**：ring 的 musl C 工具链、BSD-3-Clause BBR 文件的
   NOTICE、二进制大小。
 - **RTT 门槛**：10 ms 是初始值；低 RTT 高丢包路径可能误判，保留显式
-  `--protocol quic` 覆盖，Q4 根据数据调整。
+  `--protocol quic` 覆盖，Q4 根据数据调整。Q3 并发 e2e 负载下 loopback
+  握手 RTT 偶尔达到 11.4 ms，`auto` 会选 QUIC；门槛包含调度抖动，Q4
+  需在真实 LAN 的空闲和负载条件下校准。
+- **auto+BBR 路径**：Q3 的自动化测试内核没有 BBR，`auto` 成功设置 BBR
+  后走 TCP 的分支只有模式映射单测；Q4 必须在目标内核验证探测、数据
+  socket 设置和吞吐没有回归。
+- **UDP 防火墙**：auto 在 UDP 被挡时要等 QUIC 握手超时（默认 10 s）
+  才回退 TCP；需要快速失败时用显式 `--protocol tcp`。Q4 补容器 NAT/
+  防火墙 UDP 验证。
 - **流控窗口**：连接/stream 窗口和 socket buffer 需要实测，不能照搬 M8
   原型的 256 MiB。
 - **协议 v2 破坏性变更**：当前无部署，接受；版本不匹配按退出码 9。
@@ -463,6 +487,14 @@ musl、本机 Docker：4 MiB chunk 174.6 MiB/s，16 MiB chunk 110.2 MiB/s）
   loopback、blake3、已有 meta 续传和证书 pin 单测；手工验证 1 GiB
   loopback 和 kill -9 后 16 chunk 续传。`auto` 与 `both` 自动选择留到
   Q3。
+- **2026-12-13**：Q3 完成。`--protocol` 默认 `auto`；本机 BBR 探测
+  成功时以 `server --transport tcp` 启动并只在本进程数据 socket 设置
+  BBR，失败时以 `both` 启动。`both` 下 server 先接受探测连接，client
+  在 `file_info` 前握手；RTT ≥ 10 ms 或握手丢包选 QUIC，否则 TCP；
+  超时/UDP 不可达回退 TCP，证书/TLS 错误不降级。选择规则、证书分类
+  和 loopback 低 RTT 选 TCP 已自动化；netem 60 ms 手工验证选 QUIC 并
+  完成传输，UDP 阻断验证回退和显式 quic 失败。测试内核无 BBR，
+  auto+BBR 路径留 Q4。
 
 ## 14. 参考
 

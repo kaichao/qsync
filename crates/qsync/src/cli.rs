@@ -31,7 +31,7 @@ pub struct SendArgs {
     pub source: PathBuf,
     /// Remote destination: user@host:/path/file or user@[ipv6]:/path/file.
     pub destination: String,
-    /// Number of TCP data connections, 1..=32.
+    /// Number of data connections or QUIC streams, 1..=32.
     #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
     pub parallel: usize,
     /// Chunk size, 4..=64 MiB and 1 MiB aligned.
@@ -53,7 +53,7 @@ pub struct SendArgs {
         value_parser = parse_inflight
     )]
     pub inflight_chunks: usize,
-    /// Timeout for each data TCP connection.
+    /// Timeout for TCP connect and QUIC handshake.
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
     pub connect_timeout: Duration,
     /// Receiver idle timeout before aborting.
@@ -78,8 +78,8 @@ pub struct SendArgs {
     /// v0.1 only accepts off.
     #[arg(long, default_value = "off")]
     pub encrypt: String,
-    /// Data transport: tcp or quic.
-    #[arg(long, default_value = "tcp")]
+    /// Data transport: auto, tcp or quic.
+    #[arg(long, default_value = "auto")]
     pub protocol: String,
     /// Verbose logs to stderr.
     #[arg(long)]
@@ -319,6 +319,7 @@ mod tests {
         assert_eq!(send.checkpoint_bytes, server.checkpoint_bytes);
         assert_eq!(send.checkpoint_interval, server.checkpoint_interval);
         assert_eq!(send.idle_timeout, server.idle_timeout);
+        assert_eq!(send.protocol, "auto");
         assert_eq!(
             send.inflight_chunks,
             qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER

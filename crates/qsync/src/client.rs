@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::IsTerminal;
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -11,13 +13,13 @@ use qsync_core::config::{
     CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
 };
 use qsync_core::protocol::control::{
-    ControlMessage, PROTOCOL_VERSION, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
+    ControlMessage, PROTOCOL_VERSION, QuicInfo, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
 };
 use qsync_core::resource::MemoryBudget;
 use qsync_core::transfer::sender::{Progress, SenderOptions, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{SendArgs, parse_size};
+use crate::cli::{SendArgs, ServerTransport, parse_size};
 use crate::quic;
 use crate::session::ControlChannel;
 use crate::ssh::{RemoteServerOptions, parse_destination, remote_command};
@@ -25,9 +27,22 @@ use crate::ssh::{RemoteServerOptions, parse_destination, remote_command};
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Minimum QUIC handshake RTT that selects QUIC in `auto` mode. Low-RTT
+/// paths stay on TCP; see docs/quic-data-plane.md §3.3.
+const AUTO_QUIC_RTT_THRESHOLD: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Tcp,
+    Quic,
+    Auto,
+}
 
 pub fn run(args: SendArgs) -> Result<()> {
-    let transport = validate_args(&args)?;
+    let protocol = validate_args(&args)?;
+    let auto_bbr = protocol == Protocol::Auto && bbr_available();
+    let server_transport = server_transport_for(protocol, auto_bbr);
+    validate_memory(&args, server_transport)?;
     let remote = parse_destination(&args.destination)?;
 
     let metadata = fs::metadata(&args.source).map_err(|err| {
@@ -44,7 +59,7 @@ pub fn run(args: SendArgs) -> Result<()> {
 
     let command = remote_command(RemoteServerOptions {
         remote_bin: &args.remote_bin,
-        transport,
+        transport: server_transport,
         port_range: args.port_range.as_deref(),
         verbose: args.verbose,
         checkpoint_bytes: args.checkpoint_bytes,
@@ -77,19 +92,32 @@ pub fn run(args: SendArgs) -> Result<()> {
         other => return Err(unexpected("ready", &other)),
     };
     let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
-    match transport {
-        Transport::Tcp if tcp_port.is_none() => {
-            return Err(QsyncError::Protocol(
-                "server did not offer tcp transport".into(),
-            ));
+    let mut probed = None;
+    let transport = match protocol {
+        Protocol::Tcp => {
+            if tcp_port.is_none() {
+                return Err(QsyncError::Protocol(
+                    "server did not offer tcp transport".into(),
+                ));
+            }
+            Transport::Tcp
         }
-        Transport::Quic if quic.is_none() => {
-            return Err(QsyncError::Protocol(
-                "server did not offer quic transport".into(),
-            ));
+        Protocol::Quic => {
+            if quic.is_none() {
+                return Err(QsyncError::Protocol(
+                    "server did not offer quic transport".into(),
+                ));
+            }
+            Transport::Quic
         }
-        _ => {}
-    }
+        Protocol::Auto => auto_select(
+            &remote.connect_host,
+            &args,
+            tcp_port,
+            quic.as_ref(),
+            &mut probed,
+        )?,
+    };
 
     channel.send(&ControlMessage::FileInfo {
         protocol: PROTOCOL_VERSION,
@@ -147,7 +175,7 @@ pub fn run(args: SendArgs) -> Result<()> {
         progress: Some(Arc::clone(&progress)),
         blake3: args.blake3,
     };
-    let mut session = None;
+    let mut session = probed;
     let send_result = match transport {
         Transport::Tcp => {
             let port = tcp_port
@@ -157,23 +185,34 @@ pub fn run(args: SendArgs) -> Result<()> {
                 port,
                 args.parallel,
                 args.connect_timeout,
+                auto_bbr,
             )?;
             send(options, streams)
         }
         Transport::Quic => {
-            let info = quic
-                .as_ref()
-                .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
-            let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
-            let (streams, accepted) = quic::connect(
-                &remote.connect_host,
-                info.port,
-                cert_hash,
-                args.parallel,
-                args.connect_timeout,
-                args.idle_timeout,
-            )?;
-            session = Some(accepted);
+            let streams = match session.take() {
+                Some(existing) => {
+                    let streams = existing.open_streams(args.parallel, args.connect_timeout)?;
+                    session = Some(existing);
+                    streams
+                }
+                None => {
+                    let info = quic
+                        .as_ref()
+                        .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
+                    let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+                    let (streams, accepted) = quic::connect(
+                        &remote.connect_host,
+                        info.port,
+                        cert_hash,
+                        args.parallel,
+                        args.connect_timeout,
+                        args.idle_timeout,
+                    )?;
+                    session = Some(accepted);
+                    streams
+                }
+            };
             send_streams(options, streams)
         }
     };
@@ -335,21 +374,13 @@ fn finish_result(channel: &mut ControlChannel) -> Result<()> {
     channel.finish()
 }
 
-fn validate_args(args: &SendArgs) -> Result<Transport> {
+fn validate_args(args: &SendArgs) -> Result<Protocol> {
     if args.encrypt != "off" {
         return Err(QsyncError::Config(
             "v0.1 only supports --encrypt off".into(),
         ));
     }
-    let transport = match args.protocol.as_str() {
-        "tcp" => Transport::Tcp,
-        "quic" => Transport::Quic,
-        other => {
-            return Err(QsyncError::Config(format!(
-                "unsupported --protocol {other:?}; expected tcp or quic"
-            )));
-        }
-    };
+    let protocol = parse_protocol(&args.protocol)?;
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -367,10 +398,38 @@ fn validate_args(args: &SendArgs) -> Result<Transport> {
             "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
         ));
     }
+    Ok(protocol)
+}
+
+fn parse_protocol(value: &str) -> Result<Protocol> {
+    match value {
+        "tcp" => Ok(Protocol::Tcp),
+        "quic" => Ok(Protocol::Quic),
+        "auto" => Ok(Protocol::Auto),
+        other => Err(QsyncError::Config(format!(
+            "unsupported --protocol {other:?}; expected tcp, quic or auto"
+        ))),
+    }
+}
+
+fn server_transport_for(protocol: Protocol, bbr_available: bool) -> ServerTransport {
+    match protocol {
+        Protocol::Tcp => ServerTransport::Tcp,
+        Protocol::Quic => ServerTransport::Quic,
+        Protocol::Auto if bbr_available => ServerTransport::Tcp,
+        Protocol::Auto => ServerTransport::Both,
+    }
+}
+
+fn validate_memory(args: &SendArgs, server_transport: ServerTransport) -> Result<()> {
     let memory_limit = parse_memory_limit(&args.memory_limit)?;
-    let extra = match transport {
-        Transport::Quic => qsync_core::resource::quic_overhead(args.parallel),
-        Transport::Tcp => 0,
+    // `both` reserves QUIC buffers even when the probe later selects TCP;
+    // the check is intentionally conservative.
+    let extra = match server_transport {
+        ServerTransport::Tcp => 0,
+        ServerTransport::Quic | ServerTransport::Both => {
+            qsync_core::resource::quic_overhead(args.parallel)
+        }
     };
     let budget = MemoryBudget::detect_with_extra(memory_limit, args.parallel, extra)?;
     tracing::debug!(
@@ -379,7 +438,65 @@ fn validate_args(args: &SendArgs) -> Result<Transport> {
         required = budget.required,
         "memory budget"
     );
-    Ok(transport)
+    Ok(())
+}
+
+fn auto_select(
+    host: &str,
+    args: &SendArgs,
+    tcp_port: Option<u16>,
+    quic_info: Option<&QuicInfo>,
+    probed: &mut Option<quic::QuicSession>,
+) -> Result<Transport> {
+    match (tcp_port, quic_info) {
+        (Some(_), Some(info)) => {
+            let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+            match quic::probe(
+                host,
+                info.port,
+                cert_hash,
+                args.connect_timeout,
+                args.idle_timeout,
+            ) {
+                Ok(session) => {
+                    let rtt = session.rtt();
+                    let lost = session.handshake_lost_packets();
+                    let transport = select_auto_transport(rtt, lost);
+                    tracing::info!(
+                        rtt_ms = rtt.as_secs_f64() * 1000.0,
+                        handshake_lost_packets = lost,
+                        ?transport,
+                        "auto selected data transport"
+                    );
+                    if transport == Transport::Quic {
+                        *probed = Some(session);
+                    }
+                    Ok(transport)
+                }
+                Err(quic::ProbeError::Fallback(err)) => {
+                    tracing::warn!(error = %err, "QUIC probe failed; falling back to TCP");
+                    Ok(Transport::Tcp)
+                }
+                Err(quic::ProbeError::Fatal(err)) => Err(err),
+            }
+        }
+        (Some(_), None) => {
+            tracing::warn!("server did not offer QUIC; using TCP");
+            Ok(Transport::Tcp)
+        }
+        (None, Some(_)) => Ok(Transport::Quic),
+        (None, None) => Err(QsyncError::Protocol(
+            "server offered neither tcp nor quic transport".into(),
+        )),
+    }
+}
+
+fn select_auto_transport(rtt: Duration, handshake_lost_packets: u64) -> Transport {
+    if rtt >= AUTO_QUIC_RTT_THRESHOLD || handshake_lost_packets > 0 {
+        Transport::Quic
+    } else {
+        Transport::Tcp
+    }
 }
 
 fn parse_memory_limit(value: &str) -> Result<Option<u64>> {
@@ -394,6 +511,7 @@ fn connect_streams(
     port: u16,
     count: usize,
     timeout: Duration,
+    bbr: bool,
 ) -> Result<Vec<TcpStream>> {
     let addresses: Vec<_> = (host, port)
         .to_socket_addrs()
@@ -427,9 +545,68 @@ fn connect_streams(
             ))
         })?;
         stream.set_nodelay(true).ok();
+        if bbr {
+            if let Err(err) = set_tcp_bbr(&stream) {
+                tracing::warn!(error = %err, "failed to enable BBR on data socket");
+            }
+        }
         streams.push(stream);
     }
     Ok(streams)
+}
+
+/// Test whether this kernel accepts BBR as a per-socket congestion control.
+#[cfg(target_os = "linux")]
+fn bbr_available() -> bool {
+    // SAFETY: `fd` is a socket owned by this function until `close`; the
+    // option value is a valid NUL-terminated string for its length.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+        if fd < 0 {
+            return false;
+        }
+        let value = b"bbr\0";
+        let rc = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            value.as_ptr() as *const libc::c_void,
+            value.len() as libc::socklen_t,
+        );
+        libc::close(fd);
+        rc == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bbr_available() -> bool {
+    false
+}
+
+/// Enable BBR on a data socket selected by `auto`.
+#[cfg(target_os = "linux")]
+fn set_tcp_bbr(stream: &TcpStream) -> std::io::Result<()> {
+    let value = b"bbr\0";
+    // SAFETY: `stream` owns a valid socket; the option value is valid.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            value.as_ptr() as *const libc::c_void,
+            value.len() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tcp_bbr(_stream: &TcpStream) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn decode_fixed<const N: usize>(value: &str, field: &str) -> Result<[u8; N]> {
@@ -468,6 +645,50 @@ mod tests {
         assert_eq!(parse_memory_limit("auto").unwrap(), None);
         assert_eq!(parse_memory_limit("512M").unwrap(), Some(512 * 1024 * 1024));
         assert!(parse_memory_limit("nope").is_err());
+    }
+
+    #[test]
+    fn parses_protocol_values() {
+        assert_eq!(parse_protocol("tcp").unwrap(), Protocol::Tcp);
+        assert_eq!(parse_protocol("quic").unwrap(), Protocol::Quic);
+        assert_eq!(parse_protocol("auto").unwrap(), Protocol::Auto);
+        assert!(parse_protocol("udp").is_err());
+    }
+
+    #[test]
+    fn maps_auto_to_server_transport() {
+        assert_eq!(
+            server_transport_for(Protocol::Auto, true),
+            ServerTransport::Tcp
+        );
+        assert_eq!(
+            server_transport_for(Protocol::Auto, false),
+            ServerTransport::Both
+        );
+        assert_eq!(
+            server_transport_for(Protocol::Tcp, true),
+            ServerTransport::Tcp
+        );
+        assert_eq!(
+            server_transport_for(Protocol::Quic, false),
+            ServerTransport::Quic
+        );
+    }
+
+    #[test]
+    fn auto_selection_uses_rtt_and_handshake_loss() {
+        assert_eq!(
+            select_auto_transport(Duration::from_millis(9), 0),
+            Transport::Tcp
+        );
+        assert_eq!(
+            select_auto_transport(Duration::from_millis(10), 0),
+            Transport::Quic
+        );
+        assert_eq!(
+            select_auto_transport(Duration::from_millis(1), 1),
+            Transport::Quic
+        );
     }
 
     #[test]

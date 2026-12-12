@@ -126,8 +126,11 @@ server 默认使用临时端口；生产环境建议指定范围：
 --port-range 41000-41010
 ```
 
-接收端必须放行该范围；如果经过 NAT 或容器端口映射，还要把该范围映射到
-receiver。qsync 不做 NAT 穿透，也不做反向连接。
+接收端必须放行该范围。默认 `auto` 在发送端不能用 BBR 时会同时建立 TCP 和
+QUIC 监听并做探测，因此建议同一端口段同时放行 TCP 和 UDP；显式
+`--protocol tcp` 只需 TCP，显式 `--protocol quic` 只需 UDP。如果经过 NAT
+或容器端口映射，还要把该范围映射到 receiver。qsync 不做 NAT 穿透，也不做
+反向连接。
 
 ### 3.5 目标路径
 
@@ -268,12 +271,13 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 需要放行两类流量：
 
 1. SSH 端口（通常 22，或容器映射端口）；
-2. qsync 数据端口段，例如 `41000-41010`。TCP 模式放行 TCP；QUIC 模式
-   （`--protocol quic`）放行同一范围的 UDP。
+2. qsync 数据端口段，例如 `41000-41010`。默认 `auto` 可能使用 TCP 或
+   QUIC，建议同一范围同时放行 TCP 和 UDP；显式 `--protocol tcp` 只需
+   TCP，显式 `--protocol quic` 只需 UDP。
 
 NAT/容器场景：
 
-- DNAT/端口映射必须覆盖数据端口段；QUIC 还需放行 UDP；
+- DNAT/端口映射必须覆盖数据端口段；`auto`/`both` 和 QUIC 还需放行 UDP；
 - 只映射 SSH 端口不够，数据连接会失败；
 - node-agent 不应代理数据面；数据连接应直连 qsync server；
 - 云安全组、物理防火墙和容器网络策略都要放行该范围。
@@ -329,8 +333,9 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 
 高延时 WAN（RTT 50 ms 以上、有随机丢包）：
 
-- 发送端内核必须 >= 4.9 并启用 BBR；Rocky Linux 9+ 默认满足。CentOS 7
-  （3.10）没有 BBR，elrepo 也已停止为 el7 构建新内核。
+- 优先使用 TCP+BBR：发送端内核 >= 4.9 并启用 BBR；Rocky Linux 9+ 默认
+  满足。CentOS 7（3.10）没有 BBR，elrepo 也已停止为 el7 构建新内核；
+  这类发送端由默认 `auto` 选 QUIC，不依赖内核 BBR。
 - 启用方式：
 
   ```bash
@@ -345,8 +350,14 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
   承载，或显式使用 `--protocol quic`（QUIC 数据面自带 TLS）。
 - LAN 场景继续使用 TCP 多流：TCP+BBR 已接近链路上限。M8 评估结论：仅当
   发送端无法启用内核 BBR 且实测 CUBIC 塌陷时，才考虑用户态 QUIC；目标
-  平台（Rocky Linux 9+）继续 TCP+BBR。Q2 起可用 `--protocol quic` 显式
-  选择 QUIC；`auto` 选择策略在 Q3 实现。
+  平台（Rocky Linux 9+）继续 TCP+BBR。
+- 默认 `--protocol auto`：发送端能用 BBR 时启动 `server --transport tcp`，
+  走 TCP+BBR 并只在数据 socket 上设置 BBR（不修改系统 sysctl）；不能设置
+  BBR 时启动 `both`，先做一次 QUIC 握手，RTT ≥ 10 ms 或握手有丢包则走
+  QUIC，低 RTT 且无丢包则走 TCP。UDP 被挡或握手超时会回退 TCP。
+- 低 RTT 但高丢包的路径可能被 `auto` 判成 TCP；这种场景用
+  `--protocol quic` 强制 QUIC。证书指纹错误/TLS alert 不会回退，传输直接
+  失败。
 
 ## 10. 命令行参数
 
@@ -358,13 +369,13 @@ qsync send <source> <user@host:path> [options]
 
 | 参数 | 说明 | 默认/范围 |
 |---|---|---|
-| `--parallel N` | 并行 TCP 连接数 | 8，1～32 |
+| `--parallel N` | 并行连接数；QUIC 下为 stream 数 | 8，1～32 |
 | `--chunk-size SIZE` | chunk 大小 | 16 MiB，4～64 MiB，1 MiB 对齐 |
 | `--memory-limit auto\|SIZE` | 内存预算上限 | auto；auto 为 `min(MemAvailable×20%, 1 GiB)` |
 | `--checkpoint-bytes SIZE` | 接收端 checkpoint 字节阈值 | 256 MiB |
 | `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 2 s |
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | 2，1～8 |
-| `--connect-timeout DURATION` | 单条数据连接超时 | 10 s |
+| `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s |
 | `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
 | `--port-range A-B` | 数据端口范围 | 临时端口 |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
@@ -372,11 +383,13 @@ qsync send <source> <user@host:path> [options]
 | `--overwrite` | 覆盖目标或重建残留状态 | false |
 | `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
-| `--protocol tcp\|quic` | 数据面传输；`auto` 在 Q3 实现 | tcp |
+| `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto |
 | `--verbose` | 详细日志到 stderr | false |
 
 `SIZE` 支持 `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` 等后缀；`DURATION` 支持
 `500ms`、`2s`、`1m`、`1h` 等写法。`--help` 和 `--version` 由 clap 提供。
+`auto` 的选择日志会输出 RTT、握手丢包数和最终 transport；低 RTT 误判时用
+`--protocol quic` 覆盖。
 
 ### `qsync server`
 
@@ -400,9 +413,11 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 
 ## 11. 安全边界
 
-- 默认数据面是**明文 TCP**，只用于可信局域网。
-- `--protocol quic` 的 QUIC 数据面使用 TLS（临时自签证书，BLAKE3 指纹经
-  SSH 下发并 pin）；TCP 模式仍是明文。
+- 默认 `auto` 的数据面可能是**明文 TCP**（BBR 可用或低 RTT 探测时），
+  只用于可信局域网。QUIC 数据面使用 TLS（临时自签证书，BLAKE3 指纹经
+  SSH 下发并 pin）；`auto` 回退 TCP 时没有这层加密。
+- 证书指纹错误或 TLS alert 不会降级到 TCP；UDP 被挡、握手超时才会回退，
+  因此需要强制加密时使用 `--protocol quic`，失败即失败。
 - SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
 - 不要把 TCP 数据端口暴露到不可信网络；需要跨不可信网络时，使用 VPN、
   受控隧道或显式 `--protocol quic`。
@@ -414,7 +429,8 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 
 - 只传单个普通文件；不支持目录、多文件、递归同步。
 - 不支持压缩、去重、增量差异。
-- TCP 数据面不加密；QUIC 数据面需显式 `--protocol quic`，`auto` 尚未启用。
+- TCP 数据面不加密；`auto` 可能选择或回退到 TCP。需要强制加密时使用
+  `--protocol quic`。
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透、反向连接或服务发现。
 - 不支持预先启动一个 server 供多个 send 复用。

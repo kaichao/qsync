@@ -172,6 +172,60 @@ fn real_binary_transfers_over_loopback_with_fake_ssh() {
 }
 
 #[test]
+fn real_binary_auto_transfers_over_loopback_with_fake_ssh() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--protocol",
+            "auto",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if let Some(line) = stderr
+        .lines()
+        .find(|line| line.contains("auto selected data transport"))
+    {
+        // A loaded CI host can push even loopback RTT over the 10 ms
+        // threshold, so only require a valid transport here. The threshold
+        // itself is covered by the client unit test.
+        assert!(
+            line.contains("transport=Tcp") || line.contains("transport=Quic"),
+            "auto selection log must name a transport: {line}"
+        );
+    }
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_binary_transfers_over_quic_loopback_with_fake_ssh() {
     let dir = temp_dir();
     let source = dir.join("source.bin");

@@ -9,6 +9,22 @@
 
 - `qsync send --blake3`：传输中计算源文件 BLAKE3-256，结束后向 stdout 输出
   b3sum 兼容的 `<hex>  <source>` 行；续传跳过的 chunk 由后台线程补算。
+- QUIC 数据面：quinn 0.11（BBR）、TLS 1.3、临时自签证书和 BLAKE3 指纹
+  pin；一条连接承载 N 条双向 stream，复用现有帧、AUTH、ACK 和续传语义。
+- client `--protocol tcp|quic|auto` 和 server `--transport tcp|quic|both`；
+  控制协议升到 v2，`ready` 报告 `tcp_port`/`quic`，`file_info` 带
+  `transport`。
+
+### 变更
+
+- 默认数据面改为 `--protocol auto`：发送端可用 BBR 时走 TCP+BBR；
+  不可用时探测 QUIC，RTT ≥ 10 ms 或握手丢包选 QUIC，否则 TCP。UDP
+  不可达或握手超时回退 TCP；证书/TLS 错误不回退。
+
+### 安全
+
+- QUIC 数据面加密；`auto` 可能选择或回退到明文 TCP。需要强制加密时
+  使用 `--protocol quic`（失败即失败）或 VPN/受控隧道。
 
 ## [0.1.1] - 2026-12-12
 

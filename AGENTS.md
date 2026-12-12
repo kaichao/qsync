@@ -37,12 +37,14 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 必须保持的边界：
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
-- 默认数据面是可信局域网内的明文 TCP（v0.1.1 起 IPv4/IPv6 双栈监听）；
-  M9 的 QUIC 数据面已可在生产代码中通过 `--protocol quic` 显式启用
-  （Q2），仅用于无法启用内核 BBR 的 WAN 发送端，见
-  `docs/quic-data-plane.md`；CLI 默认仍是 TCP，`auto` 策略在 Q3。
-- WAN 默认要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
-  仅作为 M9 QUIC 条件化路径的评估场景，不作为默认 TCP WAN 目标平台。
+- 默认 `--protocol auto`；v0.1.1 起数据监听为 IPv4/IPv6 双栈。发送端
+  能用 BBR 时走 TCP+BBR；不能时启动 TCP/QUIC 双数据面并探测，QUIC
+  握手 RTT ≥ 10 ms 或握手丢包选 QUIC，否则 TCP。也可用
+  `--protocol tcp` 或 `--protocol quic` 显式覆盖。QUIC 仅用于无法启用
+  内核 BBR 的 WAN 发送端，见 `docs/quic-data-plane.md`。
+- WAN 优先要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
+  由 `auto` 选 QUIC，不作为默认 TCP WAN 目标平台。Q4 仍需在目标内核和
+  真实 WAN 路径复核。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
@@ -83,16 +85,20 @@ v0.1.1 已完成最小进度行（百分比/速率/ETA）和 IPv4/IPv6 双栈数
 Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
 
-M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象
-和 Q2 显式 QUIC 已完成（2026-12-12），尚未开始 Q3。设计见
-`docs/quic-data-plane.md`，Q0 结果见 `experiments/reports/m9-q0.md`。
+M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象、
+Q2 显式 QUIC 和 Q3 `auto` 策略已完成（2026-12-13），下一步 Q4 WAN 矩阵
+与发布。设计见 `docs/quic-data-plane.md`，Q0 结果见
+`experiments/reports/m9-q0.md`。
 Q0 使用 `prototypes` 的 `m9` feature，未改生产代码；老内核 10 GiB、
 100 ms/0.1% 下 quinn 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×），新内核
 10 GiB 下为 TCP+BBR 的 82.6%（1 GiB 86.2%），未达 Q-G2 的 85% 但
 非阻塞。Q1 已在 `qsync-core` 引入 `DataStream`、`send_streams()`、
 `run_streams()`；Q2 已落地控制协议 v2、server
 `--transport tcp|quic|both`、client `--protocol tcp|quic`、quinn 0.11
-数据面、证书 pin 和阻塞适配。`auto` 选择策略是下一步 Q3。
+数据面、证书 pin 和阻塞适配。Q3 已将默认改为 `--protocol auto`：本机
+BBR 探测决定启动 `tcp` 还是 `both`，`both` 下用 QUIC 握手 RTT/丢包
+选择，超时回退 TCP，证书错误不降级；选择规则、证书分类和
+loopback/netem 路径已测。下一步 Q4 WAN 矩阵与发布。
 
 M4/M5 已知限制：
 

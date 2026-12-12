@@ -5,7 +5,7 @@ use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver as MpscReceiver};
+use std::sync::mpsc::{self, Receiver as MpscReceiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -69,6 +69,12 @@ pub fn run(args: ServerArgs) -> Result<()> {
         return Err(err);
     }
 
+    // Close the endpoint on every exit path. For a successful QUIC transfer
+    // this runs after the control result has been sent.
+    let _endpoint_guard = EndpointGuard {
+        quic: quic.as_ref(),
+    };
+
     let tcp_port = match &listener {
         Some(listener) => Some(
             listener
@@ -99,6 +105,34 @@ pub fn run(args: ServerArgs) -> Result<()> {
     } else if let Some(quic) = &quic {
         tracing::debug!(quic_port = quic.port(), "sent ready");
     }
+
+    // In `both` mode the client probes QUIC before sending `file_info`.
+    // Accept that connection in the background and hold it for the data
+    // phase; closing the endpoint releases the thread on every other path.
+    let (accept_tx, accept_rx) = mpsc::channel();
+    let accept_rx = if matches!(args.transport, ServerTransport::Both) {
+        match quic.as_ref() {
+            Some(server) => {
+                let server = server.clone();
+                let cancel = control.cancel();
+                thread::Builder::new()
+                    .name("qsync-quic-accept".into())
+                    .spawn(move || {
+                        let accepted = server.accept_connection(&cancel, Duration::from_secs(60));
+                        let _ = accept_tx.send(accepted);
+                    })
+                    .map_err(|err| {
+                        let err = QsyncError::Internal(format!("spawn QUIC accept thread: {err}"));
+                        send_error(&mut output, &err);
+                        err
+                    })?;
+                Some(accept_rx)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let file_info = control.recv_or_error(Duration::from_secs(30), &mut output)?;
     let ControlMessage::FileInfo {
@@ -195,16 +229,40 @@ pub fn run(args: ServerArgs) -> Result<()> {
             drop(listener);
             if receiver.is_complete() {
                 // The client skips the data plane when the bitmap is complete.
+                if let Some(quic) = &quic {
+                    quic.close();
+                }
                 receiver.run_streams_with_cancel(Vec::new(), control.cancel())
             } else {
-                let quic = quic
-                    .as_ref()
-                    .ok_or_else(|| QsyncError::Internal("quic server missing".into()))?;
-                match quic.accept_streams(parallel, &control.cancel(), Duration::from_secs(60)) {
-                    Ok((streams, accepted)) => {
-                        session = Some(accepted);
-                        receiver.run_streams_with_cancel(streams, control.cancel())
-                    }
+                let accepted = match &accept_rx {
+                    Some(accept_rx) => match accept_rx.recv_timeout(Duration::from_secs(60)) {
+                        Ok(accepted) => accepted,
+                        Err(RecvTimeoutError::Timeout) => Err(QsyncError::DataConnection(
+                            "timed out waiting for QUIC connection".into(),
+                        )),
+                        Err(RecvTimeoutError::Disconnected) => Err(QsyncError::DataConnection(
+                            "QUIC accept thread exited".into(),
+                        )),
+                    },
+                    None => quic
+                        .as_ref()
+                        .ok_or_else(|| QsyncError::Internal("quic server missing".into()))
+                        .and_then(|quic| {
+                            quic.accept_connection(&control.cancel(), Duration::from_secs(60))
+                        }),
+                };
+                match accepted {
+                    Ok(accepted) => match accepted.accept_streams(
+                        parallel,
+                        &control.cancel(),
+                        Duration::from_secs(60),
+                    ) {
+                        Ok(streams) => {
+                            session = Some(accepted);
+                            receiver.run_streams_with_cancel(streams, control.cancel())
+                        }
+                        Err(err) => Err(err),
+                    },
                     Err(err) => Err(err),
                 }
             }
@@ -263,6 +321,19 @@ pub fn run(args: ServerArgs) -> Result<()> {
     );
     drop(session);
     Ok(())
+}
+
+/// Closes the QUIC endpoint on every exit path.
+struct EndpointGuard<'a> {
+    quic: Option<&'a QuicServer>,
+}
+
+impl Drop for EndpointGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(quic) = self.quic {
+            quic.close();
+        }
+    }
 }
 
 struct ControlReader {

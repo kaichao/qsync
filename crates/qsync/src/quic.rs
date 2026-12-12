@@ -31,6 +31,7 @@ const MAX_BIDI_STREAMS: u32 = 64;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A running QUIC server endpoint.
+#[derive(Clone)]
 pub struct QuicServer {
     // Runtime must outlive the endpoint and any connections; fields drop in
     // declaration order.
@@ -72,24 +73,15 @@ impl QuicServer {
         hex::encode(self.cert_hash)
     }
 
-    /// Stop accepting before a transport has been selected.
+    /// Close the endpoint and every connection on it.
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"transport not selected");
+        self.endpoint.close(0u32.into(), b"closed");
     }
 
-    /// Accept one connection and `parallel` bidirectional streams. The caller
-    /// must keep the returned session alive until the data phase is over.
-    pub fn accept_streams(
-        &self,
-        parallel: usize,
-        cancel: &AtomicBool,
-        timeout: Duration,
-    ) -> Result<(Vec<DataStream>, QuicSession)> {
-        if parallel == 0 {
-            return Err(data_error("QUIC needs at least one stream"));
-        }
+    /// Accept one connection. The caller must keep the returned session alive
+    /// for as long as the connection is needed.
+    pub fn accept_connection(&self, cancel: &AtomicBool, timeout: Duration) -> Result<QuicSession> {
         let deadline = Instant::now() + timeout;
-
         let incoming = loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(data_error("transfer cancelled"));
@@ -112,58 +104,116 @@ impl QuicServer {
             .block_on_timeout(remaining, async move { incoming.await })
             .map_err(|_| data_error("timed out waiting for QUIC handshake"))?
             .map_err(|err| data_error(format!("QUIC handshake: {err}")))?;
+        Ok(QuicSession {
+            _endpoint: self.endpoint.clone(),
+            connection,
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+}
 
+/// One QUIC connection shared by the client and server data paths.
+pub struct QuicSession {
+    // The runtime is declared last so it drops after the endpoint and
+    // connection.
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    runtime: Arc<QuicRuntime>,
+}
+
+impl QuicSession {
+    /// Smoothed RTT observed after the handshake.
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    /// Packets the client detected as lost during the handshake.
+    pub fn handshake_lost_packets(&self) -> u64 {
+        self.connection.stats().path.lost_packets
+    }
+
+    /// Client side: open `parallel` bidirectional streams.
+    pub fn open_streams(&self, parallel: usize, timeout: Duration) -> Result<Vec<DataStream>> {
+        if parallel == 0 {
+            return Err(data_error("QUIC needs at least one stream"));
+        }
+        let mut pairs = Vec::with_capacity(parallel);
+        for _ in 0..parallel {
+            let pair = self
+                .runtime
+                .block_on_timeout_with(timeout, || self.connection.open_bi())
+                .map_err(|_| data_error("timed out opening QUIC stream"))?
+                .map_err(|err| data_error(format!("open QUIC stream: {err}")))?;
+            pairs.push(pair);
+        }
+        Ok(pairs
+            .into_iter()
+            .map(|(send, recv)| build_data_stream(&self.runtime, &self.connection, send, recv))
+            .collect())
+    }
+
+    /// Server side: accept `parallel` bidirectional streams.
+    pub fn accept_streams(
+        &self,
+        parallel: usize,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<Vec<DataStream>> {
+        if parallel == 0 {
+            return Err(data_error("QUIC needs at least one stream"));
+        }
+        let deadline = Instant::now() + timeout;
         let mut pairs = Vec::with_capacity(parallel);
         for _ in 0..parallel {
             loop {
                 if cancel.load(Ordering::Relaxed) {
-                    connection.close(0u32.into(), b"cancelled");
+                    self.connection.close(0u32.into(), b"cancelled");
                     return Err(data_error("transfer cancelled"));
                 }
                 let remaining = remaining_until(deadline, timeout, "QUIC streams")?;
                 match self
                     .runtime
                     .block_on_timeout_with(remaining.min(ACCEPT_POLL_INTERVAL), || {
-                        connection.accept_bi()
+                        self.connection.accept_bi()
                     }) {
                     Ok(Ok(pair)) => {
                         pairs.push(pair);
                         break;
                     }
                     Ok(Err(err)) => {
-                        connection.close(0u32.into(), b"accept failed");
+                        self.connection.close(0u32.into(), b"accept failed");
                         return Err(data_error(format!("accept QUIC stream: {err}")));
                     }
                     Err(_) => continue,
                 }
             }
         }
-
-        let streams = pairs
+        Ok(pairs
             .into_iter()
-            .map(|(send, recv)| build_data_stream(&self.runtime, &connection, send, recv))
-            .collect();
-        let session = QuicSession {
-            _runtime: Arc::clone(&self.runtime),
-            _endpoint: self.endpoint.clone(),
-            connection,
-        };
-        Ok((streams, session))
+            .map(|(send, recv)| build_data_stream(&self.runtime, &self.connection, send, recv))
+            .collect())
     }
-}
-
-/// Client-side QUIC connection kept alive for the data phase.
-pub struct QuicSession {
-    // The runtime is declared last so it drops after the endpoint and
-    // connection.
-    _endpoint: quinn::Endpoint,
-    connection: quinn::Connection,
-    _runtime: Arc<QuicRuntime>,
 }
 
 impl Drop for QuicSession {
     fn drop(&mut self) {
         self.connection.close(0u32.into(), b"done");
+    }
+}
+
+/// Why a QUIC handshake failed.
+pub enum ProbeError {
+    /// Timeout or unreachable UDP path: `auto` may fall back to TCP.
+    Fallback(QsyncError),
+    /// Certificate, TLS, or protocol error: never fall back.
+    Fatal(QsyncError),
+}
+
+impl ProbeError {
+    pub fn into_error(self) -> QsyncError {
+        match self {
+            Self::Fallback(err) | Self::Fatal(err) => err,
+        }
     }
 }
 
@@ -177,79 +227,114 @@ pub fn connect(
     connect_timeout: Duration,
     idle_timeout: Duration,
 ) -> Result<(Vec<DataStream>, QuicSession)> {
-    if parallel == 0 {
-        return Err(data_error("QUIC needs at least one stream"));
-    }
+    let session = probe(host, port, cert_hash, connect_timeout, idle_timeout)
+        .map_err(ProbeError::into_error)?;
+    let streams = session.open_streams(parallel, connect_timeout)?;
+    Ok((streams, session))
+}
+
+/// Establish one QUIC connection and pin its certificate. The connection is
+/// kept open so `auto` can measure the handshake and reuse it for the data
+/// phase.
+pub fn probe(
+    host: &str,
+    port: u16,
+    cert_hash: [u8; 32],
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+) -> std::result::Result<QuicSession, ProbeError> {
     let addresses: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|err| data_error(format!("resolve {host}:{port}: {err}")))?
+        .map_err(|err| ProbeError::Fatal(data_error(format!("resolve {host}:{port}: {err}"))))?
         .collect();
     if addresses.is_empty() {
-        return Err(data_error(format!("no addresses for {host}:{port}")));
+        return Err(ProbeError::Fatal(data_error(format!(
+            "no addresses for {host}:{port}"
+        ))));
     }
 
-    let runtime = QuicRuntime::new()?;
-    let mut last_error = None;
+    let runtime = QuicRuntime::new().map_err(ProbeError::Fatal)?;
+    let mut fatal = None;
+    let mut fallback = None;
     for address in addresses {
+        let cert_mismatch = Arc::new(AtomicBool::new(false));
         let socket = match bind_client_udp(address) {
             Ok(socket) => socket,
             Err(err) => {
-                last_error = Some(err);
+                fatal = Some(err);
                 continue;
             }
         };
-        let endpoint = match client_endpoint(&runtime, socket, cert_hash, idle_timeout) {
+        let endpoint = match client_endpoint(
+            &runtime,
+            socket,
+            cert_hash,
+            idle_timeout,
+            Arc::clone(&cert_mismatch),
+        ) {
             Ok(endpoint) => endpoint,
             Err(err) => {
-                last_error = Some(err);
+                fatal = Some(err);
                 continue;
             }
         };
-        let result = (|| -> Result<(quinn::Connection, Vec<(quinn::SendStream, quinn::RecvStream)>)> {
-            let connecting = runtime.block_on(async {
-                endpoint
-                    .connect(address, SERVER_NAME)
-                    .map_err(|err| data_error(format!("start QUIC connection: {err}")))
-            })?;
-            let connection = runtime
-                .block_on_timeout(connect_timeout, connecting)
-                .map_err(|_| {
-                    data_error(format!(
-                        "QUIC handshake timed out after {connect_timeout:?}"
-                    ))
-                })?
-                .map_err(|err| data_error(format!("QUIC handshake: {err}")))?;
-            let mut pairs = Vec::with_capacity(parallel);
-            for _ in 0..parallel {
-                let pair = runtime
-                    .block_on_timeout_with(connect_timeout, || connection.open_bi())
-                    .map_err(|_| data_error("timed out opening QUIC stream"))?
-                    .map_err(|err| data_error(format!("open QUIC stream: {err}")))?;
-                pairs.push(pair);
-            }
-            Ok((connection, pairs))
-        })();
-
-        match result {
-            Ok((connection, pairs)) => {
-                let streams = pairs
-                    .into_iter()
-                    .map(|(send, recv)| build_data_stream(&runtime, &connection, send, recv))
-                    .collect();
-                let session = QuicSession {
-                    _runtime: Arc::clone(&runtime),
-                    _endpoint: endpoint,
-                    connection,
-                };
-                return Ok((streams, session));
-            }
+        let connecting = match runtime.block_on(async {
+            endpoint
+                .connect(address, SERVER_NAME)
+                .map_err(|err| data_error(format!("start QUIC connection: {err}")))
+        }) {
+            Ok(connecting) => connecting,
             Err(err) => {
                 endpoint.close(0u32.into(), b"connect failed");
-                last_error = Some(err);
+                fatal = Some(err);
+                continue;
+            }
+        };
+
+        match runtime.block_on_timeout(connect_timeout, connecting) {
+            Ok(Ok(connection)) => {
+                return Ok(QuicSession {
+                    _endpoint: endpoint,
+                    connection,
+                    runtime: Arc::clone(&runtime),
+                });
+            }
+            Ok(Err(err)) => {
+                endpoint.close(0u32.into(), b"connect failed");
+                match classify_probe_error(err, cert_mismatch.load(Ordering::SeqCst)) {
+                    ProbeError::Fatal(err) => fatal = Some(err),
+                    ProbeError::Fallback(err) => fallback = Some(err),
+                }
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"connect failed");
+                fallback = Some(data_error(format!(
+                    "QUIC handshake timed out after {connect_timeout:?}"
+                )));
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| data_error(format!("no addresses for {host}:{port}"))))
+
+    if let Some(err) = fatal {
+        return Err(ProbeError::Fatal(err));
+    }
+    Err(ProbeError::Fallback(fallback.unwrap_or_else(|| {
+        data_error(format!("could not connect to {host}:{port}"))
+    })))
+}
+
+fn classify_probe_error(err: quinn::ConnectionError, cert_mismatch: bool) -> ProbeError {
+    if cert_mismatch {
+        return ProbeError::Fatal(data_error("QUIC certificate fingerprint mismatch"));
+    }
+    if matches!(
+        err,
+        quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
+    ) {
+        ProbeError::Fallback(data_error(format!("QUIC handshake: {err}")))
+    } else {
+        ProbeError::Fatal(data_error(format!("QUIC handshake: {err}")))
+    }
 }
 
 struct QuicRuntime {
@@ -431,13 +516,14 @@ fn client_endpoint(
     socket: UdpSocket,
     cert_hash: [u8; 32],
     idle_timeout: Duration,
+    cert_mismatch: Arc<AtomicBool>,
 ) -> Result<quinn::Endpoint> {
     let provider = ring_provider();
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|err| data_error(format!("client TLS versions: {err}")))?
         .dangerous()
-        .with_custom_certificate_verifier(PinnedVerifier::new(cert_hash, provider))
+        .with_custom_certificate_verifier(PinnedVerifier::new(cert_hash, provider, cert_mismatch))
         .with_no_client_auth();
     crypto.alpn_protocols = vec![ALPN.to_vec()];
     let quic_crypto = QuicClientConfig::try_from(crypto)
@@ -646,11 +732,20 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 struct PinnedVerifier {
     expected: [u8; 32],
     provider: Arc<rustls::crypto::CryptoProvider>,
+    cert_mismatch: Arc<AtomicBool>,
 }
 
 impl PinnedVerifier {
-    fn new(expected: [u8; 32], provider: Arc<rustls::crypto::CryptoProvider>) -> Arc<Self> {
-        Arc::new(Self { expected, provider })
+    fn new(
+        expected: [u8; 32],
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        cert_mismatch: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            expected,
+            provider,
+            cert_mismatch,
+        })
     }
 }
 
@@ -665,6 +760,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let actual = blake3::hash(end_entity.as_ref());
         if actual.as_bytes() != &self.expected {
+            self.cert_mismatch.store(true, Ordering::SeqCst);
             return Err(rustls::Error::General(
                 "QUIC certificate fingerprint mismatch".into(),
             ));
@@ -713,6 +809,26 @@ mod tests {
     use rustls::client::danger::ServerCertVerifier;
 
     #[test]
+    fn probe_errors_only_fall_back_for_timeouts_and_resets() {
+        assert!(matches!(
+            classify_probe_error(quinn::ConnectionError::TimedOut, false),
+            ProbeError::Fallback(_)
+        ));
+        assert!(matches!(
+            classify_probe_error(quinn::ConnectionError::Reset, false),
+            ProbeError::Fallback(_)
+        ));
+        assert!(matches!(
+            classify_probe_error(quinn::ConnectionError::TimedOut, true),
+            ProbeError::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_probe_error(quinn::ConnectionError::VersionMismatch, false),
+            ProbeError::Fatal(_)
+        ));
+    }
+
+    #[test]
     fn pinned_verifier_accepts_only_the_expected_hash() {
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).unwrap();
         let cert = CertificateDer::from(certified.cert.der().to_vec());
@@ -720,18 +836,22 @@ mod tests {
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let provider = ring_provider();
 
-        let matching = PinnedVerifier::new(hash, provider.clone());
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let matching = PinnedVerifier::new(hash, provider.clone(), Arc::clone(&mismatch));
         assert!(
             matching
                 .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
                 .is_ok()
         );
+        assert!(!mismatch.load(Ordering::SeqCst));
 
-        let wrong = PinnedVerifier::new([0u8; 32], provider);
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let wrong = PinnedVerifier::new([0u8; 32], provider, Arc::clone(&mismatch));
         assert!(
             wrong
                 .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
                 .is_err()
         );
+        assert!(mismatch.load(Ordering::SeqCst));
     }
 }
