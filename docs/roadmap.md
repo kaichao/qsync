@@ -173,6 +173,11 @@ chunk。Debian 13 环境验证了静态二进制可执行。
 
 v0.1.1 已完成最小进度行和 IPv4/IPv6 双栈监听；空模块已清理。
 
+v0.1.1 已于 2026-12-12 发布：tag 触发 CI release，产物为静态 musl tarball +
+`SHA256SUMS`。CI 产物校验通过；另用发布 tarball 在容器内复测 IPv4/IPv6
+loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行原地刷新并在
+结束时清行。跨机 IPv6、目标防火墙和安全组场景仍未实测。
+
 ## 5. CLI 参数配置
 
 ### 5.1 用户可配置参数
