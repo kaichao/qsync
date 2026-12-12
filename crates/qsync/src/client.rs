@@ -101,6 +101,10 @@ pub fn run(args: SendArgs) -> Result<()> {
     if bitmap.is_complete() {
         channel.send(&ControlMessage::Finish)?;
         finish_result(&mut channel)?;
+        if args.blake3 {
+            let hash = qsync_core::summary::hash_file(&args.source)?;
+            println!("{hash}  {}", args.source.display());
+        }
         return Ok(());
     }
 
@@ -126,6 +130,7 @@ pub fn run(args: SendArgs) -> Result<()> {
             transfer_id,
             token,
             progress: Some(Arc::clone(&progress)),
+            blake3: args.blake3,
         },
         streams,
     );
@@ -135,6 +140,9 @@ pub fn run(args: SendArgs) -> Result<()> {
 
     channel.send(&ControlMessage::Finish)?;
     finish_result(&mut channel)?;
+    if let Some(hash) = stats.blake3 {
+        println!("{hash}  {}", args.source.display());
+    }
     eprintln!(
         "qsync: sent {} bytes in {:.3}s ({:.1} MiB/s), {} chunks, {} resumed",
         stats.bytes_sent,
@@ -305,6 +313,11 @@ fn validate_args(args: &SendArgs) -> Result<()> {
         return Err(QsyncError::Config(format!(
             "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
         )));
+    }
+    if args.blake3 && !args.chunk_size.is_power_of_two() {
+        return Err(QsyncError::Config(
+            "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
+        ));
     }
     let memory_limit = parse_memory_limit(&args.memory_limit)?;
     let budget = MemoryBudget::detect(memory_limit, args.parallel)?;

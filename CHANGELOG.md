@@ -3,6 +3,13 @@
 本文件记录 qsync 的用户可见变更。格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [Unreleased]
+
+### 新增
+
+- `qsync send --blake3`：传输中计算源文件 BLAKE3-256，结束后向 stdout 输出
+  b3sum 兼容的 `<hex>  <source>` 行；续传跳过的 chunk 由后台线程补算。
+
 ## [0.1.1] - 2026-12-12
 
 ### 新增

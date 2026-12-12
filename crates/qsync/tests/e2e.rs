@@ -204,6 +204,50 @@ fn real_binary_transfers_over_ipv6_loopback_with_fake_ssh() {
 }
 
 #[test]
+fn real_binary_reports_blake3_summary() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 9 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--blake3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = qsync_core::summary::hash_file(&source).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().expect("missing blake3 line");
+    assert_eq!(line, format!("{expected}  {}", source.display()));
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!dir.join("dest.bin.qsync.part").exists());
+    assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_binary_binds_requested_port_range() {
     let dir = temp_dir();
     let source = dir.join("source.bin");
@@ -286,6 +330,54 @@ fn real_binary_finishes_complete_part_left_before_rename() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_reports_blake3_when_all_chunks_are_committed() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_complete_meta(&source, &dest, 4 * 1024 * 1024);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--blake3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = qsync_core::summary::hash_file(&source).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().expect("missing blake3 line");
+    assert_eq!(line, format!("{expected}  {}", source.display()));
     assert_eq!(fs::read(&dest).unwrap(), data);
     assert!(!sidecar(&dest, ".qsync.part").exists());
     assert!(!sidecar(&dest, ".qsync.meta").exists());

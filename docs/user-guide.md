@@ -213,6 +213,28 @@ qsync: sent 10737418240 bytes in 105.612s (96.9 MiB/s), 640 chunks, 0 resumed
 
 进度行只影响显示，不改变协议或重试行为；自动化脚本应解析最终统计行。
 
+### 4.5 BLAKE3 摘要
+
+`--blake3` 在传输过程中计算源文件的 BLAKE3-256，不需要传输结束后再读一遍
+文件。成功后向 stdout 输出一行，格式与 `b3sum` 相同：
+
+```text
+$ qsync send /data/source.bin user@node01:/data/dest.bin --blake3
+3c559804cd9d0c476fcb9bccbbb0e347f1cecba2d0406d4a6579499818d5527f  /data/source.bin
+```
+
+接收端用 `b3sum /data/dest.bin` 校验同一值即可。进度行和最终统计仍写到
+stderr，stdout 只有摘要行。
+
+限制：
+
+- 要求 `--chunk-size` 是 2 的幂（4/8/16/32/64 MiB；默认 16MiB），否则退出码 2。
+- 发送端每个 chunk 会多算一次 BLAKE3；BLAKE3 吞吐远高于数据面带宽，实测未
+  观察到明显退化。
+- 续传时已提交的 chunk 不重传，但会由后台线程读取并计入摘要；摘要始终覆盖
+  整个文件。
+- BLAKE3 不是 SHA-256，应用层需要用 `b3sum` 或 BLAKE3 库校验。
+
 ## 5. 多次传输与并发
 
 - **顺序多次 send**：每次启动新的 server，互不影响。
@@ -344,6 +366,7 @@ qsync send <source> <user@host:path> [options]
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
 | `--overwrite` | 覆盖目标或重建残留状态 | false |
+| `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
 | `--protocol tcp` | v0.1 仅支持 tcp | tcp |
 | `--verbose` | 详细日志到 stderr | false |

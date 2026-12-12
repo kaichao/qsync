@@ -10,10 +10,12 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blake3::hazmat::HasherExt;
+
 use crate::buffer::FrameBuffer;
 use crate::checkpoint::{Bitmap, SourceIdentity};
 use crate::checksum;
-use crate::chunk::ChunkPlan;
+use crate::chunk::{Chunk, ChunkPlan};
 use crate::config::{
     CHUNK_SIZE_ALIGNMENT, DEFAULT_READ_BUFFER_SIZE, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE,
     MIN_PARALLEL,
@@ -23,6 +25,7 @@ use crate::fileio::read_exact_at;
 use crate::protocol::control::{TOKEN_BYTES, TRANSFER_ID_BYTES};
 use crate::protocol::frame::{self, FrameHeader, FrameReader, FrameType, MAX_FRAME_PAYLOAD};
 use crate::scheduler::ChunkScheduler;
+use crate::summary::Blake3Summary;
 
 const FRAME_SIZE: usize = MAX_FRAME_PAYLOAD;
 const MAX_INFLIGHT: usize = 64;
@@ -38,6 +41,7 @@ pub struct SenderOptions {
     pub transfer_id: [u8; TRANSFER_ID_BYTES],
     pub token: [u8; TOKEN_BYTES],
     pub progress: Option<Arc<Progress>>,
+    pub blake3: bool,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +67,7 @@ pub struct SenderStats {
     pub resumed_bytes: u64,
     pub total_chunks: u64,
     pub elapsed: Duration,
+    pub blake3: Option<blake3::Hash>,
 }
 
 pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderStats> {
@@ -100,6 +105,19 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
     let sent_bytes = size.saturating_sub(skipped_bytes);
     let total_chunks = plan.chunk_count();
 
+    let summary = if options.blake3 {
+        Some(Arc::new(Blake3Summary::new(
+            options.chunk_size,
+            plan.chunk_count(),
+        )?))
+    } else {
+        None
+    };
+    let skipped: Vec<Chunk> = plan
+        .iter()
+        .filter(|chunk| options.resume_bitmap.is_set(chunk.id).unwrap_or(false))
+        .collect();
+
     let file = Arc::new(file);
     let scheduler = Arc::new(ChunkScheduler::with_completed(plan, options.resume_bitmap)?);
     let started = Arc::new(OnceLock::new());
@@ -113,6 +131,17 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
         );
     }
 
+    let skipped_handle = match &summary {
+        Some(summary) if !skipped.is_empty() => {
+            let file = Arc::clone(&file);
+            let summary = Arc::clone(summary);
+            Some(thread::spawn(move || {
+                hash_skipped_chunks(&file, &skipped, &summary)
+            }))
+        }
+        _ => None,
+    };
+
     let mut handles = Vec::with_capacity(streams.len());
     for stream in streams {
         let file = Arc::clone(&file);
@@ -123,6 +152,7 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
         let transfer_id = options.transfer_id;
         let token = options.token;
         let progress = options.progress.clone();
+        let summary = summary.clone();
         handles.push(thread::spawn(move || {
             sender_worker(
                 stream,
@@ -134,6 +164,7 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
                 transfer_id,
                 token,
                 progress,
+                summary,
             )
         }));
     }
@@ -172,6 +203,23 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
             thread::sleep(Duration::from_millis(10));
         }
     }
+    if let Some(handle) = skipped_handle {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some(QsyncError::Internal(
+                        "blake3 summary thread panicked".into(),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(err) = first_error {
         return Err(err);
     }
@@ -189,6 +237,10 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
         .get()
         .map(Instant::elapsed)
         .unwrap_or(Duration::ZERO);
+    let blake3 = match &summary {
+        Some(summary) => Some(summary.finalize()?),
+        None => None,
+    };
     Ok(SenderStats {
         bytes_sent: sent_bytes,
         frames,
@@ -196,6 +248,7 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
         resumed_bytes: skipped_bytes,
         total_chunks,
         elapsed,
+        blake3,
     })
 }
 
@@ -210,6 +263,7 @@ fn sender_worker(
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
     progress: Option<Arc<Progress>>,
+    summary: Option<Arc<Blake3Summary>>,
 ) -> Result<u64> {
     stream.set_nodelay(true).ok();
     let mut writer = stream
@@ -265,6 +319,7 @@ fn sender_worker(
             &mut buffer,
             &started,
             progress.as_deref(),
+            summary.as_deref(),
         )?;
         let current = SourceIdentity::from_metadata(
             &file
@@ -293,13 +348,19 @@ fn sender_worker(
 fn send_chunk(
     writer: &mut TcpStream,
     file: &File,
-    chunk: crate::chunk::Chunk,
+    chunk: Chunk,
     buffer: &mut FrameBuffer,
     started: &OnceLock<Instant>,
     progress: Option<&Progress>,
+    summary: Option<&Blake3Summary>,
 ) -> Result<u64> {
     let mut sent = 0u64;
     let mut frames = 0u64;
+    let mut hasher = summary.map(|_| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.set_input_offset(chunk.offset);
+        hasher
+    });
 
     while sent < chunk.length as u64 {
         let length = (chunk.length as u64 - sent).min(FRAME_SIZE as u64) as usize;
@@ -314,6 +375,9 @@ fn send_chunk(
         }
 
         let checksum = checksum::frame_checksum(buffer.payload());
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(buffer.payload());
+        }
         let header = FrameHeader {
             frame_type: FrameType::ChunkData,
             chunk_id: chunk.id,
@@ -335,7 +399,35 @@ fn send_chunk(
         frames += 1;
     }
 
+    if let (Some(summary), Some(hasher)) = (summary, hasher.as_ref()) {
+        summary.record(chunk, hasher);
+    }
     Ok(frames)
+}
+
+/// Hash chunks that a resumed transfer skipped because they were already
+/// committed. Runs alongside the workers so the summary covers the whole
+/// file without another pass after the transfer.
+fn hash_skipped_chunks(file: &File, chunks: &[Chunk], summary: &Blake3Summary) -> Result<()> {
+    let mut buffer = vec![0u8; FRAME_SIZE];
+    for chunk in chunks {
+        let mut hasher = blake3::Hasher::new();
+        hasher.set_input_offset(chunk.offset);
+        let mut done = 0u64;
+        while done < u64::from(chunk.length) {
+            let length = (u64::from(chunk.length) - done).min(buffer.len() as u64) as usize;
+            read_exact_at(file, &mut buffer[..length], chunk.offset + done).map_err(|err| {
+                QsyncError::Target(format!(
+                    "read source at offset {}: {err}",
+                    chunk.offset + done
+                ))
+            })?;
+            hasher.update(&buffer[..length]);
+            done += length as u64;
+        }
+        summary.record(*chunk, &hasher);
+    }
+    Ok(())
 }
 
 fn read_acks(
@@ -409,6 +501,11 @@ fn validate_options(options: &SenderOptions, stream_count: usize) -> Result<()> 
             "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
         )));
     }
+    if options.blake3 && !options.chunk_size.is_power_of_two() {
+        return Err(QsyncError::Config(
+            "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
+        ));
+    }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&options.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -426,4 +523,47 @@ fn validate_options(options: &SenderOptions, stream_count: usize) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_pattern(bytes: &mut [u8]) {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 24) as u8;
+        }
+    }
+
+    #[test]
+    fn hashes_skipped_chunks_for_resume() {
+        let dir = std::env::temp_dir().join(format!(
+            "qsync-sender-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        let size = 5 * 1024 * 1024u64 + 1234;
+        let mut data = vec![0u8; size as usize];
+        fill_pattern(&mut data);
+        std::fs::write(&path, &data).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let chunk_size = 4 * 1024 * 1024;
+        let plan = ChunkPlan::new(size, chunk_size).unwrap();
+        let chunks: Vec<Chunk> = plan.iter().collect();
+        let summary = Blake3Summary::new(chunk_size, plan.chunk_count()).unwrap();
+        hash_skipped_chunks(&file, &chunks, &summary).unwrap();
+
+        assert_eq!(summary.finalize().unwrap(), blake3::hash(&data));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

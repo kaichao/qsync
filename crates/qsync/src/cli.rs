@@ -71,6 +71,10 @@ pub struct SendArgs {
     /// Allow replacing an existing destination or resetting residual state.
     #[arg(long)]
     pub overwrite: bool,
+    /// Compute the source BLAKE3-256 while sending; prints "<hex>  <source>"
+    /// to stdout.
+    #[arg(long)]
+    pub blake3: bool,
     /// v0.1 only accepts off.
     #[arg(long, default_value = "off")]
     pub encrypt: String,

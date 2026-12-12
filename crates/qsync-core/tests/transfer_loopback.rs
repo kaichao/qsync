@@ -97,6 +97,7 @@ fn loopback_transfer_builds_destination_and_removes_state() {
             transfer_id: config.transfer_id,
             token,
             progress: None,
+            blake3: true,
         },
         streams,
     )
@@ -104,6 +105,7 @@ fn loopback_transfer_builds_destination_and_removes_state() {
     assert_eq!(sender_stats.total_chunks, 2);
     assert_eq!(sender_stats.resumed_chunks, 0);
     assert_eq!(sender_stats.bytes_sent, size as u64);
+    assert_eq!(sender_stats.blake3, Some(blake3::hash(&data)));
 
     let (run_stats, finish_stats, finished_path) = rx
         .recv_timeout(Duration::from_secs(30))
@@ -436,6 +438,7 @@ fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
             transfer_id: config.transfer_id,
             token,
             progress: None,
+            blake3: false,
         },
         streams,
     )
