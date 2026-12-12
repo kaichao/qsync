@@ -1,0 +1,189 @@
+{
+  "description": "M8 QUIC vs TCP data-plane comparison matrix. netem is applied on the sender's egress and matches both the qsync TCP port and the QUIC UDP port.",
+  "hosts": {
+    "r01": {
+      "ssh": "root@r01",
+      "ip": "10.255.11.1",
+      "role": "new-kernel sender (UEK 5.4, BBR)"
+    },
+    "r02": {
+      "ssh": "root@r02",
+      "ip": "10.255.11.2",
+      "role": "old-kernel sender (3.10, no BBR)"
+    }
+  },
+  "iface": "eno5",
+  "tcp_port": 41000,
+  "udp_port": 4433,
+  "qsync_bin": "/root/qsync-release-verify/qsync",
+  "m8_bin": "/root/m8/m8-quic",
+  "cert": "/root/m8/cert.pem",
+  "key": "/root/m8/key.pem",
+  "workdir": "/dev/shm/m8",
+  "tcp": {
+    "parallel": 8,
+    "inflight": 2,
+    "chunk_mib": 16
+  },
+  "quic": {
+    "streams": 8
+  },
+  "cases": [
+    {
+      "name": "S0-lan",
+      "sender": "r01",
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": null,
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "10GE, no netem"
+    },
+    {
+      "name": "S1-d0-l0",
+      "sender": "r01",
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "rate-capped, no delay/loss"
+    },
+    {
+      "name": "S1-d100-noloss",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "no-loss control at 100 ms"
+    },
+    {
+      "name": "S1-d100-l0.1",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr", "tcp-cubic"],
+      "note": "parity cell"
+    },
+    {
+      "name": "S1-d200-l0.1",
+      "sender": "r01",
+      "delay_ms": 200,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "high RTT"
+    },
+    {
+      "name": "S1-d100-l1",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "1% uniform loss"
+    },
+    {
+      "name": "S2-d0-l0",
+      "sender": "r02",
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr", "quic-cubic"],
+      "note": "old-kernel transport overhead control"
+    },
+    {
+      "name": "S2-d100-noloss",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 0.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "old-kernel no-loss control at 100 ms"
+    },
+    {
+      "name": "S2-d100-l0.1",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr", "quic-cubic"],
+      "note": "motivation cell"
+    },
+    {
+      "name": "S2-d100-l1",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "old kernel, 1% uniform loss"
+    },
+    {
+      "name": "S3-burst-fwd",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "gemodel": "1% 25% 100% 0%",
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "burst loss, new-kernel sender"
+    },
+    {
+      "name": "S3-burst-rev",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "gemodel": "1% 25% 100% 0%",
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "burst loss, old-kernel sender"
+    },
+    {
+      "name": "S4-fwd-10g",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 10240,
+      "repeat": 1,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "decisive 10 GiB cell"
+    },
+    {
+      "name": "S4-rev-10g",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 10240,
+      "repeat": 1,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "decisive 10 GiB cell, old-kernel sender"
+    }
+  ]
+}

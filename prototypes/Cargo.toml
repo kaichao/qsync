@@ -6,13 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# M8 keeps quiche (and its BoringSSL build) out of default/release builds.
+m8 = ["dep:quiche"]
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
 hex.workspace = true
+libc.workspace = true
 qsync-core = { path = "../crates/qsync-core" }
 serde_json.workspace = true
+
+[dependencies.quiche]
+version = "=0.30.1"
+features = ["internal"]
+optional = true
 
 [[bin]]
 name = "m1-tcp"
@@ -25,3 +35,8 @@ path = "src/bin/m2_chunk.rs"
 [[bin]]
 name = "m3-resume"
 path = "src/bin/m3_resume.rs"
+
+[[bin]]
+name = "m8-quic"
+path = "src/bin/m8_quic.rs"
+required-features = ["m8"]

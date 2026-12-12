@@ -342,7 +342,9 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
   见 [M7 报告](../experiments/reports/m7-wan.md)。
 - WAN 不可信网络需要加密时，用 WireGuard 或 SSH 隧道承载；qsync v0.1
   数据面本身不加密。
-- QUIC 暂不引入：TCP+BBR 已接近链路上限，触发条件见路线图。
+- LAN 场景继续使用 TCP 多流：TCP+BBR 已接近链路上限。M8 评估结论：仅当
+  发送端无法启用内核 BBR 且实测 CUBIC 塌陷时，才考虑用户态 QUIC；目标
+  平台（Rocky Linux 9+）继续 TCP+BBR，v0.1 不实现 QUIC。
 
 ## 10. 命令行参数
 

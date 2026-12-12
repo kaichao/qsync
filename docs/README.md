@@ -1,8 +1,9 @@
 # qsync 文档索引
 
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M6 已完成；v0.1.0
-和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）完成。v0.1.1 增加最小进度行和
-IPv4/IPv6 双栈监听。
+和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）完成；M8 QUIC 评估完成
+（结论：仅老内核 WAN 条件化候选，目标平台继续 TCP+BBR）。v0.1.1 增加最小
+进度行和 IPv4/IPv6 双栈监听。
 
 ## 建议阅读顺序
 
@@ -51,6 +52,7 @@ IPv4/IPv6 双栈监听。
 | M5 | 真实 sshd 容器、物理 10GE、NAT、故障注入 | 完成 |
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
+| M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
 
 ## 实验报告
 
@@ -62,6 +64,7 @@ IPv4/IPv6 双栈监听。
 - [M5 physical 10GE baseline](../experiments/reports/m5-physical.md)
 - [M5 NAT and firewall validation](../experiments/reports/m5-nat.md)
 - [M7 WAN baseline (CUBIC vs BBR)](../experiments/reports/m7-wan.md)
+- [M8 QUIC vs TCP data plane](../experiments/reports/m8-quic.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

@@ -1,7 +1,7 @@
 # qsync 路线图与决策记录
 
 > 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
-> 完成。
+> 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -257,7 +257,7 @@ required > budget => 退出码 2
 | SSH 隧道/`--data-host`/NAT 穿透 | 暂缓 | 当前 DNAT/端口映射已验证；通用穿透复杂度高 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
-| QUIC 数据面 | 暂缓 | M7 实测 TCP+BBR 已达 1 Gbps 上限 93%；QUIC 上限相同，重写成本高 |
+| QUIC 数据面 | 单独立项（老内核 WAN，见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。目标平台继续 TCP+BBR，v0.1.x 不实现 |
 | 目录/多文件/增量/压缩/去重 | 不做 | 需要 manifest 层，超出单文件目标 |
 | 守护进程/Web UI/配置文件 | 不做 | 与一次性 SSH 启动模型冲突 |
 | deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
@@ -293,3 +293,75 @@ required > budget => 退出码 2
   隧道、或需要 UDP 打洞。
 - **2026-12-12**：目标部署平台明确为 Rocky Linux 9+（内核 5.14+/6.x）；
   CentOS 7 仅作历史验证环境，无 BBR。
+- **2026-12-12**：WAN 场景将 QUIC 纳入评估（修订同日“v0.1.x 不引入 QUIC”
+  的结论）。广域网丢包概率更高，拥塞控制是吞吐的决定性因素；发送端内核较老、
+  无法启用 BBR 时，用户态 QUIC 实现可自带 BBR 等新拥塞控制，绕开旧内核的
+  限制。LAN 低丢包场景仍以 TCP 多流为主（已接近线速，QUIC 用户态开销更高）；
+  是否实现取决于目标 WAN 的实测收益，v0.1 不做。
+- **2026-12-12**：M8 QUIC 评估完成（判定门槛见 §8）。G1 成立：老内核发送端
+  100 ms/0.1% 丢包、10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；
+  G2、G3 不成立：新内核 100 ms/0.1% 下 QUIC 65.8 vs TCP+BBR 105.0，LAN
+  10GE 下 QUIC 202 vs TCP 1094。结论：v0.1.x 不实现 QUIC；目标平台保持
+  TCP+BBR；仅当发送端无法启用内核 BBR 且实测 CUBIC 塌陷时，才评估条件化
+  QUIC 数据面。见 `experiments/reports/m8-quic.md`。
+- **2026-12-12**：老内核 WAN 需求确认客观存在。QUIC 数据面集成从
+  “条件化候选”转为单独立项（§9），不随 v0.1.x 发布；目标平台仍以
+  TCP+BBR 为主路径。
+
+## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
+
+- **要回答的问题**：老内核发送端（无内核 BBR）上，用户态 QUIC 自带 BBR 能否
+  把丢包 WAN 的吞吐从 CUBIC 水平救回来；新内核上 QUIC 能否平替 TCP+BBR；
+  LAN 10GE 的用户态开销多大。
+- **判定门槛（预注册，事后不修改）**：
+  - G1：r02→r01、100 ms、0.1% 丢包、10 GiB，QUIC+BBR ≥ 40 MiB/s 且
+    ≥ 4× 同条件 TCP+CUBIC → 老内核 WAN 场景有实际价值。
+  - G2：r01→r02、100 ms、0.1% 丢包，QUIC+BBR ≥ TCP+BBR 的 85% → 用户态
+    开销可接受。
+  - G3：LAN 10GE，QUIC ≥ TCP+BBR 的 50% → 否则 LAN 永久保留 TCP，QUIC
+    只作为 WAN 条件化路径。
+  - G1+G2 成立则 QUIC 数据面可立项实现；G1 成立、G2 不成立则仅老内核 WAN
+    条件化引入；G1 不成立则放弃并记录原因。
+- **方法**：复用 M7 的 r01/r02 与 netem。原型
+  `prototypes/src/bin/m8_quic.rs` 使用 quiche 0.30.1（BBRv2/gcongestion），
+  单连接 × N 个双向 stream，复用 56 B 帧与 BLAKE3 校验，仅评估传输层
+  （无续传/控制面）；netem 同一分带同时匹配 TCP 41000 和 UDP 4433。
+- **用例与编排**：`experiments/configs/m8-quic.json`、
+  `experiments/scripts/run_m8_quic.py`；S0 LAN、S1 新内核、S2 老内核、
+  S3 突发丢包、S4 10 GiB 决定性 cell。
+- **阶段**：M8-0 构建 spike（quiche/BoringSSL 在目标环境可运行）；M8-1 原型；
+  M8-2 编排与 UDP 整形校验；M8-3 pilot 校准；M8-4 正式矩阵；M8-5 报告与
+  决策记录。
+- **结论（2026-12-12）**：G1 成立（老内核发送端 QUIC+BBR 65.5 MiB/s，
+  8.2× CUBIC；1% 丢包与突发丢包下分别 49.8 vs 1.8、41.4 vs 1.2）；G2 不
+  成立（新内核 100 ms/0.1% 丢包：QUIC 64.9 vs TCP+BBR 95.4，约 68%；
+  10 GiB 下 65.8 vs 105.0，约 63%）；G3 不成立（LAN QUIC 202 vs TCP 1094，
+  约 18%）。复查（最终二进制）：QUIC 64.6 vs TCP+BBR 96.7（67%），与矩阵
+  一致；无丢包时 94.4 vs 97.2 基本持平，说明用户态开销本身不是 1 Gbps
+  下的上限，差距来自 quiche BBRv2 的稳态丢包响应（启动丢包计数诊断无
+  改善）。qsync 的决策：v0.1.x 不实现 QUIC，目标平台（Rocky Linux 9+，
+  内核 BBR）保持 TCP+BBR，LAN 保持 TCP；老内核 WAN 需求客观存在，QUIC
+  数据面集成单独立项（见 §9），不随 v0.1.x 发布。证据见
+  [M8 报告](../experiments/reports/m8-quic.md)。
+
+## 9. QUIC 数据面集成（单独立项，未排期）
+
+老内核 WAN 需求客观存在（发送端无法启用内核 BBR）。M8 已证明该场景下
+用户态 QUIC+BBR 相对 CUBIC 有 8～35× 的吞吐收益（0.1%/1%/突发丢包）。
+因此将 QUIC 数据面集成作为独立项目项，不与 v0.1.x 混排。
+
+- **目标**：在无法启用内核 BBR 的发送端提供 BBR 级吞吐；目标平台有 BBR
+  时仍用 TCP+BBR，LAN 仍用 TCP。
+- **待解决**：
+  1. 传输层映射：56 B 帧、chunk ACK/checkpoint 与 QUIC stream/flow control
+     的对应；多连接与单连接多 stream 的选型（M8 只测了后者）。
+  2. 拥塞控制：M8 默认 quiche BBRv2 在 0.1% 丢包下只有 TCP+BBR 的约
+     65～68%，无丢包时持平（94.4 vs 97.2）。需要调优 BBRv2 丢包响应或
+     换用 BBRv1 类实现；目标是在 1 Gbps WAN 上接近内核 TCP+BBR。
+  3. 老内核 UDP 路径：无 GSO/GRO 时的 CPU/吞吐；M8 在 1 Gbps 可用，但
+     发送端 CPU 占单核约 73%。
+  4. 中间盒与真实 WAN：UDP QoS/阻断、NAT 超时、PMTU；M8 只做 netem。
+  5. 控制面：沿用 SSH stdio；QUIC 只替换数据面。未定项：加密由 QUIC 自带，
+     需同步调整安全边界文档。
+- **触发条件**：老内核 WAN 部署需求确认，或目标 WAN 实测 CUBIC 塌陷。
+- **状态**：待排期；前置数据见 `experiments/reports/m8-quic.md`。
