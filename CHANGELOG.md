@@ -3,6 +3,18 @@
 本文件记录 qsync 的用户可见变更。格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [Unreleased]
+
+### 新增
+
+- 传输进度行：百分比、已传/总大小、速率和 ETA；TTY 每秒原地刷新，非 TTY
+  每 10 秒或每 10% 输出一行。
+- 数据面 IPv4/IPv6 双栈监听；远端 IPv6 仍写成 `user@[addr]:path`。
+
+### 变更
+
+- server 默认绑定 `[::]` 并清除 `IPV6_V6ONLY`，IPv6 不可用时回退 `0.0.0.0`。
+
 ## [0.1.0] - 2026-12-12
 
 首个发布版本。

@@ -156,6 +156,54 @@ fn real_binary_transfers_over_loopback_with_fake_ssh() {
 }
 
 #[test]
+fn real_binary_transfers_over_ipv6_loopback_with_fake_ssh() {
+    let probe = match TcpListener::bind("[::1]:0") {
+        Ok(probe) => probe,
+        Err(_) => {
+            eprintln!("skipping: ::1 is unavailable");
+            return;
+        }
+    };
+    drop(probe);
+
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@[::1]:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!dir.join("dest.bin.qsync.part").exists());
+    assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_binary_binds_requested_port_range() {
     let dir = temp_dir();
     let source = dir.join("source.bin");

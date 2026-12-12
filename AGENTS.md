@@ -34,7 +34,8 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 必须保持的边界：
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
-- v0.1 数据面是可信局域网内的明文 TCP（IPv4-only）；不做 TLS、QUIC、加密。
+- 数据面是可信局域网内的明文 TCP（v0.1.1 起 IPv4/IPv6 双栈监听）；不做
+  TLS、QUIC、加密。
 - WAN 部署要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
   不作为 WAN 目标平台。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
@@ -72,6 +73,7 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 
 M6 发布闭环已完成：`v0.1.0` tag 触发 CI 构建并上传 GitHub Release，产物已
 通过 SHA-256 校验和真实跨机传输验证。
+v0.1.1 已完成最小进度行（百分比/速率/ETA）和 IPv4/IPv6 双栈数据监听。
 物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
 Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
@@ -94,6 +96,7 @@ M4/M5 已知限制：
   评估批量 ACK。
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
+- IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
 
 ## 4. 构建与测试
 

@@ -1,5 +1,7 @@
-use std::io::{BufReader, BufWriter, Write};
-use std::net::TcpListener;
+use std::io::{self, BufReader, BufWriter, Write};
+use std::mem;
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -244,24 +246,102 @@ fn send_error(output: &mut impl Write, err: &QsyncError) {
 }
 
 fn bind_listener(port_range: Option<&str>) -> Result<TcpListener> {
-    if let Some(range) = port_range {
-        let (start, end) = parse_port_range(range)?;
-        let mut last_error = None;
-        for port in start..=end {
-            match TcpListener::bind(("0.0.0.0", port)) {
+    let ports: Vec<u16> = match port_range {
+        Some(range) => {
+            let (start, end) = parse_port_range(range)?;
+            (start..=end).collect()
+        }
+        None => vec![0],
+    };
+
+    let mut last_error = None;
+    let mut ipv6_unavailable = false;
+    for &port in &ports {
+        match bind_dual_stack(port) {
+            Ok(listener) => return Ok(listener),
+            Err(err) if is_ipv6_unavailable(&err) => {
+                ipv6_unavailable = true;
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    if ipv6_unavailable {
+        tracing::debug!("IPv6 unavailable, listening on IPv4 only");
+        for &port in &ports {
+            match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
                 Ok(listener) => return Ok(listener),
                 Err(err) => last_error = Some(err),
             }
         }
-        return Err(QsyncError::Ssh(format!(
-            "no free port in range {range}: {}",
-            last_error
-                .map(|err| err.to_string())
-                .unwrap_or_else(|| "empty range".into())
-        )));
     }
-    TcpListener::bind(("0.0.0.0", 0))
-        .map_err(|err| QsyncError::Ssh(format!("bind data listener: {err}")))
+
+    let detail = last_error
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "empty range".into());
+    match port_range {
+        Some(range) => Err(QsyncError::Ssh(format!(
+            "no free port in range {range}: {detail}"
+        ))),
+        None => Err(QsyncError::Ssh(format!("bind data listener: {detail}"))),
+    }
+}
+
+/// Bind an IPv6 wildcard socket with `IPV6_V6ONLY` cleared, so one listener
+/// accepts both IPv4 and IPv6 data connections.
+fn bind_dual_stack(port: u16) -> io::Result<TcpListener> {
+    // SAFETY: the socket is owned by this function until `from_raw_fd`
+    // succeeds; every early return closes it. `sockaddr_in6` and the
+    // `setsockopt` value pointer are valid for their stated lengths.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let v6only: libc::c_int = 0;
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            &v6only as *const libc::c_int as *const libc::c_void,
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let addr = libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr { s6_addr: [0; 16] },
+            sin6_scope_id: 0,
+        };
+        if libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in6 as *const libc::sockaddr,
+            mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::listen(fd, 128) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
+    }
+}
+
+fn is_ipv6_unavailable(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::EADDRNOTAVAIL)
+    )
 }
 
 fn parse_port_range(range: &str) -> Result<(u16, u16)> {
@@ -278,4 +358,33 @@ fn parse_port_range(range: &str) -> Result<(u16, u16)> {
         return Err(QsyncError::Config(format!("invalid port range {range:?}")));
     }
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    #[test]
+    fn parses_port_ranges() {
+        assert_eq!(parse_port_range("41000-41010").unwrap(), (41000, 41010));
+        assert_eq!(parse_port_range("41000-41000").unwrap(), (41000, 41000));
+        assert!(parse_port_range("41010-41000").is_err());
+        assert!(parse_port_range("0-10").is_err());
+        assert!(parse_port_range("41000").is_err());
+        assert!(parse_port_range("a-b").is_err());
+    }
+
+    #[test]
+    fn dual_stack_listener_accepts_ipv4() {
+        let listener = match bind_dual_stack(0) {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
+        let addr = listener.local_addr().unwrap();
+        assert!(addr.is_ipv6(), "{addr}");
+        let client = TcpStream::connect((Ipv4Addr::LOCALHOST, addr.port())).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        drop((client, server));
+    }
 }

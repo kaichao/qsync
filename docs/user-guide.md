@@ -10,7 +10,7 @@
 qsync 用于**两个节点之间传输一个普通文件**，目标大小 10 GB 以上：
 
 - Linux x86_64；
-- 数据面 IPv4-only；
+- 数据面 IPv4/IPv6 双栈；
 - 可信局域网，数据面是明文 TCP；
 - 接收端有可用的 SSH 端点（宿主 sshd 或计算框架的 node-agent 内置 sshd）；
 - 发送端和接收端都使用兼容版本的 `qsync`。
@@ -134,6 +134,18 @@ receiver。qsync 不做 NAT 穿透，也不做反向连接。
 目标是**文件路径**，不能是目录或以 `/` 结尾。目标父目录必须存在且可写，
 qsync 不自动创建目录。目标、`.qsync.part`、`.qsync.meta` 不能是符号链接。
 
+### 3.6 IPv6
+
+数据监听是双栈的，IPv4 和 IPv6 使用同一端口。IPv6 字面量必须加方括号：
+
+```bash
+qsync send /data/source.bin user@[2001:db8::10]:/data/dest.bin
+```
+
+方括号用于区分地址中的冒号和 `host:path` 分隔符。接收端防火墙需要同时放行
+该数据端口的 IPv6 流量（`ip6tables` 或 `nft` 的 `inet` 表）。IPv6 双栈已在
+loopback 自动化测试中验证；跨机 IPv6 路径尚未实测。
+
 ## 4. 快速开始
 
 ### 4.1 容器发送（推荐）
@@ -182,6 +194,24 @@ server 只服务本次传输，完成后退出。计算框架只需要保证：
 2. `qsync` 可执行（或在 `--remote-bin` 指定路径）；
 3. 目标目录可写；
 4. 数据端口段从 sender 可达。
+
+### 4.4 进度输出
+
+传输期间 `qsync send` 每秒在 stderr 刷新一行进度：百分比、已传/总大小、速率
+和 ETA：
+
+```text
+qsync:  42.3% 4.23/10.00 GiB  102.4 MiB/s ETA 0m58s
+```
+
+stderr 不是终端（写入日志或由编排系统捕获）时，改为每 10 秒或每跨过 10%
+输出一行，避免刷屏。传输结束后打印最终统计：
+
+```text
+qsync: sent 10737418240 bytes in 105.612s (96.9 MiB/s), 640 chunks, 0 resumed
+```
+
+进度行只影响显示，不改变协议或重试行为；自动化脚本应解析最终统计行。
 
 ## 5. 多次传输与并发
 
@@ -335,7 +365,8 @@ qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] 
 ### 内部常量
 
 以下值不暴露为参数：帧缓冲 1 MiB、`--parallel` 上限 32、chunk 4～64 MiB、
-`ready`/`config`/`result` 超时、接收端 accept timeout 60 秒、进度刷新 1 秒。
+`ready`/`config`/`result` 超时、接收端 accept timeout 60 秒、TTY 进度刷新
+1 秒、非 TTY 进度输出间隔 10 秒。
 它们是协议约束或安全边界。
 
 ## 11. 安全边界
@@ -357,4 +388,5 @@ qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] 
 - 不支持预先启动一个 server 供多个 send 复用。
 - 不保留源文件 mode/mtime/xattr；目标权限由接收端 umask 决定。
 - 不做默认全文件校验；传输正确性依赖帧/chunk 校验和最终提交语义。
-- IPv6 目标解析存在，但 v0.1 server 数据监听是 IPv4-only；IPv6 数据面未验证。
+- IPv6 双栈监听已在 loopback 自动化测试中验证；跨机 IPv6 路径、防火墙和 NAT
+  场景尚未实测。
