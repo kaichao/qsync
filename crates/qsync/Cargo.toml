@@ -12,8 +12,21 @@ path = "src/main.rs"
 
 [dependencies]
 qsync-core = { path = "../qsync-core" }
+blake3.workspace = true
 clap.workspace = true
 hex.workspace = true
 libc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dependencies.quinn]
+version = "=0.11.12"
+default-features = false
+features = ["runtime-tokio", "rustls-ring"]
+
+[dependencies.rcgen]
+version = "=0.13.2"
+
+[dependencies.tokio]
+version = "1.54"
+features = ["net", "rt", "rt-multi-thread", "time"]

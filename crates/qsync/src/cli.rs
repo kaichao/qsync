@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 const MIN_INFLIGHT_CHUNKS: usize = 1;
 const MAX_INFLIGHT_CHUNKS: usize = 8;
@@ -78,7 +78,7 @@ pub struct SendArgs {
     /// v0.1 only accepts off.
     #[arg(long, default_value = "off")]
     pub encrypt: String,
-    /// v0.1 only accepts tcp.
+    /// Data transport: tcp or quic.
     #[arg(long, default_value = "tcp")]
     pub protocol: String,
     /// Verbose logs to stderr.
@@ -86,11 +86,22 @@ pub struct SendArgs {
     pub verbose: bool,
 }
 
+/// Data-plane transport served by `qsync server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ServerTransport {
+    Tcp,
+    Quic,
+    Both,
+}
+
 #[derive(Debug, clap::Args)]
 pub struct ServerArgs {
     /// Use stdin/stdout as the JSON Lines control channel.
     #[arg(long)]
     pub stdio: bool,
+    /// Data-plane transport to serve.
+    #[arg(long, value_enum, default_value = "tcp")]
+    pub transport: ServerTransport,
     /// Bytes received before forcing a checkpoint commit.
     #[arg(long, default_value = "256MiB", value_parser = parse_positive_size)]
     pub checkpoint_bytes: u64,

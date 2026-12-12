@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::stream::{CloseHook, DataStream};
 use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
@@ -621,7 +622,6 @@ impl Receiver {
             QsyncError::DataConnection(format!("set data listener nonblocking: {err}"))
         })?;
         let mut streams = Vec::with_capacity(self.parallel);
-        let mut cancel_streams = Vec::with_capacity(self.parallel);
         let accept_started = Instant::now();
         while streams.len() < self.parallel {
             if cancel.load(Ordering::Relaxed) {
@@ -630,11 +630,7 @@ impl Receiver {
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).ok();
-                    let cancel_stream = stream.try_clone().map_err(|err| {
-                        QsyncError::DataConnection(format!("clone data stream: {err}"))
-                    })?;
-                    cancel_streams.push(cancel_stream);
-                    streams.push(stream);
+                    streams.push(DataStream::from_tcp(stream)?);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     if accept_started.elapsed() >= self.accept_timeout {
@@ -652,7 +648,36 @@ impl Receiver {
                 }
             }
         }
+        self.run_streams_with_cancel(streams, cancel)
+    }
 
+    /// Run the receiver over already-established blocking streams.
+    pub fn run_streams(&self, streams: Vec<DataStream>) -> Result<ReceiverStats> {
+        self.run_streams_with_cancel(streams, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Like [`run_streams`](Self::run_streams), but stops waiting if `cancel`
+    /// becomes true.
+    pub fn run_streams_with_cancel(
+        &self,
+        streams: Vec<DataStream>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<ReceiverStats> {
+        if self.meta.bitmap.is_complete() {
+            for stream in &streams {
+                stream.shutdown();
+            }
+            return self.state.stats(Duration::ZERO, self.already_committed);
+        }
+        if streams.len() != self.parallel {
+            return Err(QsyncError::DataConnection(format!(
+                "got {} data streams, expected {}",
+                streams.len(),
+                self.parallel
+            )));
+        }
+
+        let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
         let mut handles = Vec::with_capacity(self.parallel);
         for stream in streams {
             let file = Arc::clone(&self.file);
@@ -838,18 +863,14 @@ impl Receiver {
 }
 
 fn handle_connection(
-    stream: TcpStream,
+    stream: DataStream,
     file: Arc<File>,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
 ) -> Result<()> {
-    stream.set_nodelay(true).ok();
-    let mut writer = stream
-        .try_clone()
-        .map_err(|err| QsyncError::DataConnection(format!("clone data stream: {err}")))?;
-    writer.set_nodelay(true).ok();
-    let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, stream));
+    let (reader, mut writer, finish) = stream.into_parts();
+    let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, reader));
 
     let auth = reader
         .next_frame()
@@ -1025,7 +1046,7 @@ fn handle_connection(
         )));
     }
     writer.flush().ok();
-    writer.shutdown(Shutdown::Write).ok();
+    finish();
     Ok(())
 }
 
@@ -1062,7 +1083,7 @@ impl ActiveChunk {
     }
 }
 
-fn send_error(writer: &mut TcpStream, code: ErrorCode, message: &str) {
+fn send_error(writer: &mut impl Write, code: ErrorCode, message: &str) {
     if let Ok(payload) = frame::encode_error(code.as_u32(), message) {
         let _ = frame::write_frame(writer, FrameType::Error, 0, 0, &payload);
         let _ = writer.flush();
@@ -1330,9 +1351,9 @@ fn clean_residuals(paths: ReceiverPaths<'_>) -> Result<()> {
     fsync_parent(paths.dest)
 }
 
-fn shutdown_streams(streams: &[TcpStream]) {
-    for stream in streams {
-        let _ = stream.shutdown(Shutdown::Both);
+fn shutdown_streams(streams: &[CloseHook]) {
+    for shutdown in streams {
+        shutdown();
     }
 }
 

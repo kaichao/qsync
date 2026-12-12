@@ -1,7 +1,9 @@
 # qsync 路线图与决策记录
 
 > 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
-> 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）。
+> 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）；M9 QUIC 数据面
+> 设计完成，Q0 栈验证通过（2026-12-12；Q-G2 10 GiB 82.6% 未达 85%，
+> 非阻塞）；Q1 数据面抽象、Q2 显式 QUIC 完成，待 Q3。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -114,6 +116,7 @@ qsync send
    进度行；TTY 原地刷新，非 TTY 降频输出。
 2. **WAN 部署前提**：高延时/丢包链路要求发送端内核 >= 4.9 并启用 BBR；
    用户指南和 M7 报告已写明，部署时需要确认。CentOS 7（3.10）不满足。
+   M9 设计中的 QUIC 数据面面向该场景；实现前默认仍按 TCP+BBR 部署。
 
 ### 不属于缺口的明确边界
 
@@ -257,7 +260,7 @@ required > budget => 退出码 2
 | SSH 隧道/`--data-host`/NAT 穿透 | 暂缓 | 当前 DNAT/端口映射已验证；通用穿透复杂度高 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
-| QUIC 数据面 | 单独立项（老内核 WAN，见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。目标平台继续 TCP+BBR，v0.1.x 不实现 |
+| QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
 | 目录/多文件/增量/压缩/去重 | 不做 | 需要 manifest 层，超出单文件目标 |
 | 守护进程/Web UI/配置文件 | 不做 | 与一次性 SSH 启动模型冲突 |
 | deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
@@ -307,6 +310,27 @@ required > budget => 退出码 2
 - **2026-12-12**：老内核 WAN 需求确认客观存在。QUIC 数据面集成从
   “条件化候选”转为单独立项（§9），不随 v0.1.x 发布；目标平台仍以
   TCP+BBR 为主路径。
+- **2026-12-12**：M9 QUIC 数据面设计定稿：server 使用
+  `--transport tcp|quic|both`，client 使用 `--protocol tcp|quic|auto`；
+  `auto` 在启动 server 前探测本机 BBR，可用走 TCP，不可用启动 both 并用
+  QUIC 握手 RTT 选择；控制协议升 v2；一条 QUIC 连接 × N 条 stream；
+  quinn 0.11（BBRv1）+ rustls/ring + rcgen。设计见
+  [quic-data-plane.md](quic-data-plane.md)。
+- **2026-12-12**：M9 Q0 栈验证通过。quinn 静态 musl 在 3.10 可运行；
+  老内核 10 GiB、100 ms/0.1% 下 106.3 MiB/s vs TCP+CUBIC 7.5
+  （14.18×）；新内核 10 GiB 下为 TCP+BBR 的 82.6%（1 GiB 86.2%），
+  未达 Q-G2 的 85%，但 Q-G2 非发布阻塞项。发送端 CPU 95%、RSS
+  46 MiB。继续 Q1；1 Gbps 附近 CPU 已接近单核，Q-G6/Q4 复核。见
+  [Q0 报告](../experiments/reports/m9-q0.md)。
+- **2026-12-12**：M9 Q1 数据面抽象完成。`qsync-core` 引入 `DataStream`、
+  `send_streams()`、`run_streams()`；sender/receiver worker 泛化为
+  `Read + Write`，TCP adapter 保持现有行为；CLI、控制协议不变。现有测试
+  全部通过，新增非 TCP 通用传输测试和 TCP 吞吐回归检查。
+- **2026-12-13**：M9 Q2 显式 QUIC 完成。控制协议 v2；server
+  `--transport tcp|quic|both`；client `--protocol tcp|quic`；quinn 0.11
+  数据面、证书 pin、ALPN `qsync/1` 和阻塞适配落地。自动化覆盖
+  IPv4/IPv6 loopback、blake3、交叉续传和证书 pin；手工验证 1 GiB
+  loopback 与 kill -9 续传。`auto` 留到 Q3。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 
@@ -344,24 +368,34 @@ required > budget => 退出码 2
   数据面集成单独立项（见 §9），不随 v0.1.x 发布。证据见
   [M8 报告](../experiments/reports/m8-quic.md)。
 
-## 9. QUIC 数据面集成（单独立项，未排期）
+## 9. M9：QUIC 数据面集成（Q0 通过，Q1/Q2 完成，Q3 待开始）
 
 老内核 WAN 需求客观存在（发送端无法启用内核 BBR）。M8 已证明该场景下
 用户态 QUIC+BBR 相对 CUBIC 有 8～35× 的吞吐收益（0.1%/1%/突发丢包）。
-因此将 QUIC 数据面集成作为独立项目项，不与 v0.1.x 混排。
+M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN 的 TCP+BBR。
 
-- **目标**：在无法启用内核 BBR 的发送端提供 BBR 级吞吐；目标平台有 BBR
-  时仍用 TCP+BBR，LAN 仍用 TCP。
-- **待解决**：
-  1. 传输层映射：56 B 帧、chunk ACK/checkpoint 与 QUIC stream/flow control
-     的对应；多连接与单连接多 stream 的选型（M8 只测了后者）。
-  2. 拥塞控制：M8 默认 quiche BBRv2 在 0.1% 丢包下只有 TCP+BBR 的约
-     65～68%，无丢包时持平（94.4 vs 97.2）。需要调优 BBRv2 丢包响应或
-     换用 BBRv1 类实现；目标是在 1 Gbps WAN 上接近内核 TCP+BBR。
-  3. 老内核 UDP 路径：无 GSO/GRO 时的 CPU/吞吐；M8 在 1 Gbps 可用，但
-     发送端 CPU 占单核约 73%。
-  4. 中间盒与真实 WAN：UDP QoS/阻断、NAT 超时、PMTU；M8 只做 netem。
-  5. 控制面：沿用 SSH stdio；QUIC 只替换数据面。未定项：加密由 QUIC 自带，
-     需同步调整安全边界文档。
-- **触发条件**：老内核 WAN 部署需求确认，或目标 WAN 实测 CUBIC 塌陷。
-- **状态**：待排期；前置数据见 `experiments/reports/m8-quic.md`。
+- **状态**：2026-12-12 设计完成，Q0 栈验证通过；Q1 数据面抽象、Q2
+  显式 QUIC 完成，尚未开始 Q3。
+- **设计文档**：[quic-data-plane.md](quic-data-plane.md)。
+- **Q0 结果**：quinn 0.11.12 静态 musl 在 3.10 运行；老内核 10 GiB、
+  100 ms/0.1% 下 QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；
+  新内核 10 GiB 下 87.5 vs TCP+BBR 105.9（82.6%，1 GiB 筛选 86.2%），
+  未达 Q-G2 的 85%，但不阻塞 M9；发送端 CPU 95%、RSS 46 MiB。见
+  [Q0 报告](../experiments/reports/m9-q0.md)。
+- **已定方案**：
+  - server：`--transport tcp|quic|both`；client：`--protocol tcp|quic|auto`。
+  - `auto` 在启动 server 前探测本机 BBR：可用走 TCP+BBR；不可用启动
+    `both`，再做一次 QUIC 握手，RTT ≥ 10 ms 或握手丢包选 QUIC，否则 TCP；
+    握手超时回退 TCP，证书错误不回退。
+  - 控制协议升 v2：`ready` 报告 `tcp_port` 和 `quic{port,cert_hash}`，
+    `file_info` 带 `transport`；不做旧/新兼容。
+  - 一条 QUIC 连接 × N 条双向 stream，stream 等价原 TCP 连接，整 chunk
+    绑定；56 B 帧、AUTH、ACK_COMMIT、checkpoint 不变。
+  - 临时自签证书 + 经 SSH 下发的 BLAKE3 指纹 pin；ALPN `qsync/1`。
+  - 技术栈：quinn 0.11（BBRv1）+ rustls/ring + rcgen；Q0 硬门槛验证。
+- **阶段**：Q0 完成 → Q1 数据面抽象完成 → Q2 显式 QUIC 完成 → Q3 auto
+  策略 → Q4 WAN 矩阵与发布。
+- **验收**：Q-G1～Q-G6，见设计文档 §10。Q-G1 为硬门槛；Q-G2 不达标不
+  阻塞发布，因为新内核仍选 TCP。
+- **证据**：[M8 报告](../experiments/reports/m8-quic.md)、
+  [Q0 报告](../experiments/reports/m9-q0.md)。

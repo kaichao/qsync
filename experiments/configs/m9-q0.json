@@ -1,0 +1,76 @@
+{
+  "description": "M9 Q0 quinn BBR stack validation. netem is applied on the sender's egress and matches both the qsync TCP port and the QUIC UDP port. Sources are reused from /dev/shm/m8; outputs go to /dev/shm/m9.",
+  "hosts": {
+    "r01": {
+      "ssh": "root@r01",
+      "ip": "10.255.11.1",
+      "role": "new-kernel sender (UEK 5.4, BBR)"
+    },
+    "r02": {
+      "ssh": "root@r02",
+      "ip": "10.255.11.2",
+      "role": "old-kernel sender (3.10, no BBR)"
+    }
+  },
+  "iface": "eno5",
+  "tcp_port": 41000,
+  "udp_port": 4433,
+  "qsync_bin": "/root/qsync-release-verify/qsync",
+  "m9_bin": "/root/m9/m9-quic",
+  "workdir": "/dev/shm/m9",
+  "source_dir": "/dev/shm/m8",
+  "tcp": {
+    "parallel": 8,
+    "inflight": 2,
+    "chunk_mib": 16
+  },
+  "quic": {
+    "streams": 8
+  },
+  "cases": [
+    {
+      "name": "Q0-S2-1g",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "old-kernel 1 GiB screen; Q-G1 threshold applied to the 10 GiB cell"
+    },
+    {
+      "name": "Q0-S1-1g",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 1024,
+      "repeat": 3,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "new-kernel 1 GiB screen; quinn vs kernel BBR for Q-G2 expectation"
+    },
+    {
+      "name": "Q0-S1-10g",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 10240,
+      "repeat": 1,
+      "transports": ["tcp-bbr", "quic-bbr"],
+      "note": "Q-G2 decisive cell: new kernel, 10 GiB, 100 ms, 0.1% loss"
+    },
+    {
+      "name": "Q0-S2-10g",
+      "sender": "r02",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "size_mib": 10240,
+      "repeat": 1,
+      "transports": ["tcp-cubic", "quic-bbr"],
+      "note": "Q-G1 decisive cell: old kernel, 10 GiB, 100 ms, 0.1% loss"
+    }
+  ]
+}

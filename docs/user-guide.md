@@ -268,11 +268,12 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 需要放行两类流量：
 
 1. SSH 端口（通常 22，或容器映射端口）；
-2. qsync 数据端口段，例如 `41000-41010`。
+2. qsync 数据端口段，例如 `41000-41010`。TCP 模式放行 TCP；QUIC 模式
+   （`--protocol quic`）放行同一范围的 UDP。
 
 NAT/容器场景：
 
-- DNAT/端口映射必须覆盖数据端口段；
+- DNAT/端口映射必须覆盖数据端口段；QUIC 还需放行 UDP；
 - 只映射 SSH 端口不够，数据连接会失败；
 - node-agent 不应代理数据面；数据连接应直连 qsync server；
 - 云安全组、物理防火墙和容器网络策略都要放行该范围。
@@ -340,11 +341,12 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 - 实测（1 Gbps、100 ms RTT、0.1% 丢包、10 GiB）：BBR 105.6 MiB/s，CUBIC
   只有 7.4 MiB/s；1% 丢包下差距更大。多流并行无法弥补 CUBIC 的丢包退化。
   见 [M7 报告](../experiments/reports/m7-wan.md)。
-- WAN 不可信网络需要加密时，用 WireGuard 或 SSH 隧道承载；qsync v0.1
-  数据面本身不加密。
+- TCP 数据面不加密；WAN 不可信网络需要加密时，用 WireGuard 或 SSH 隧道
+  承载，或显式使用 `--protocol quic`（QUIC 数据面自带 TLS）。
 - LAN 场景继续使用 TCP 多流：TCP+BBR 已接近链路上限。M8 评估结论：仅当
   发送端无法启用内核 BBR 且实测 CUBIC 塌陷时，才考虑用户态 QUIC；目标
-  平台（Rocky Linux 9+）继续 TCP+BBR，v0.1 不实现 QUIC。
+  平台（Rocky Linux 9+）继续 TCP+BBR。Q2 起可用 `--protocol quic` 显式
+  选择 QUIC；`auto` 选择策略在 Q3 实现。
 
 ## 10. 命令行参数
 
@@ -370,7 +372,7 @@ qsync send <source> <user@host:path> [options]
 | `--overwrite` | 覆盖目标或重建残留状态 | false |
 | `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
-| `--protocol tcp` | v0.1 仅支持 tcp | tcp |
+| `--protocol tcp\|quic` | 数据面传输；`auto` 在 Q3 实现 | tcp |
 | `--verbose` | 详细日志到 stderr | false |
 
 `SIZE` 支持 `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` 等后缀；`DURATION` 支持
@@ -379,13 +381,15 @@ qsync send <source> <user@host:path> [options]
 ### `qsync server`
 
 ```text
-qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] \
-  [--idle-timeout DURATION] [--port-range A-B] [--verbose]
+qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
+  [--checkpoint-interval DURATION] [--idle-timeout DURATION] \
+  [--port-range A-B] [--verbose]
 ```
 
 这是内部接收端命令，通常不需要手工执行；它由 `qsync send` 通过 SSH 启动。
-`--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 由 `qsync send`
-自动传入，手工执行时才需要显式指定。
+`--transport` 由 `qsync send` 根据 `--protocol` 传入；`--checkpoint-bytes`、
+`--checkpoint-interval`、`--idle-timeout` 也由 `qsync send` 自动传入，手工
+执行时才需要显式指定。
 
 ### 内部常量
 
@@ -396,9 +400,12 @@ qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] 
 
 ## 11. 安全边界
 
-- v0.1 数据面是**明文 TCP**，只用于可信局域网。
-- SSH 只保护控制面；数据连接的 token 也以明文传输。
-- 不要把数据端口暴露到不可信网络；需要跨不可信网络时，使用 VPN 或受控隧道。
+- 默认数据面是**明文 TCP**，只用于可信局域网。
+- `--protocol quic` 的 QUIC 数据面使用 TLS（临时自签证书，BLAKE3 指纹经
+  SSH 下发并 pin）；TCP 模式仍是明文。
+- SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
+- 不要把 TCP 数据端口暴露到不可信网络；需要跨不可信网络时，使用 VPN、
+  受控隧道或显式 `--protocol quic`。
 - 接收端使用专用用户和专用 key；多租户环境建议通过 sshd 的 forced command
   或包装脚本限制为 qsync 所需命令。
 - qsync 不实现 node-agent；node-agent 的密钥、配额、路径限制由计算框架负责。
@@ -407,7 +414,7 @@ qsync server --stdio [--checkpoint-bytes SIZE] [--checkpoint-interval DURATION] 
 
 - 只传单个普通文件；不支持目录、多文件、递归同步。
 - 不支持压缩、去重、增量差异。
-- 不支持 TLS/QUIC/加密数据面。
+- TCP 数据面不加密；QUIC 数据面需显式 `--protocol quic`，`auto` 尚未启用。
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透、反向连接或服务发现。
 - 不支持预先启动一个 server 供多个 send 复用。

@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use qsync_core::protocol::control::Transport;
 use qsync_core::{QsyncError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub fn shell_escape(value: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteServerOptions<'a> {
     pub remote_bin: &'a str,
+    pub transport: Transport,
     pub port_range: Option<&'a str>,
     pub verbose: bool,
     pub checkpoint_bytes: u64,
@@ -106,6 +108,8 @@ pub struct RemoteServerOptions<'a> {
 
 pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
     let mut command = format!("{} server --stdio", shell_escape(options.remote_bin));
+    command.push_str(" --transport ");
+    command.push_str(options.transport.as_str());
     if options.verbose {
         command.push_str(" --verbose");
     }
@@ -169,6 +173,7 @@ mod tests {
     fn builds_remote_command_with_escaped_options() {
         let command = remote_command(RemoteServerOptions {
             remote_bin: "/opt/q sync/qsync",
+            transport: Transport::Tcp,
             port_range: Some("41000-41010"),
             verbose: true,
             checkpoint_bytes: 256 * 1024 * 1024,
@@ -177,7 +182,7 @@ mod tests {
         });
         assert_eq!(
             command,
-            "'/opt/q sync/qsync' server --stdio --verbose --port-range '41000-41010' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
+            "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
         );
     }
 
@@ -185,6 +190,7 @@ mod tests {
     fn builds_minimal_remote_command() {
         let command = remote_command(RemoteServerOptions {
             remote_bin: "qsync",
+            transport: Transport::Quic,
             port_range: None,
             verbose: false,
             checkpoint_bytes: 1024,
@@ -193,7 +199,7 @@ mod tests {
         });
         assert_eq!(
             command,
-            "'qsync' server --stdio --checkpoint-bytes '1024B' --checkpoint-interval '250ms' --idle-timeout '60000ms'"
+            "'qsync' server --stdio --transport quic --checkpoint-bytes '1024B' --checkpoint-interval '250ms' --idle-timeout '60000ms'"
         );
     }
 }

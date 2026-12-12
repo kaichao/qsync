@@ -2,8 +2,8 @@
 //! from the shared scheduler and wait for ACK_COMMIT.
 
 use std::fs::File;
-use std::io::{BufReader, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use blake3::hazmat::HasherExt;
 
+use super::stream::{CloseHook, DataStream};
 use crate::buffer::FrameBuffer;
 use crate::checkpoint::{Bitmap, SourceIdentity};
 use crate::checksum;
@@ -70,7 +71,18 @@ pub struct SenderStats {
     pub blake3: Option<blake3::Hash>,
 }
 
+/// TCP entry point: wrap each socket as a [`DataStream`] and run the sender.
 pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderStats> {
+    validate_options(&options, streams.len())?;
+    let streams = streams
+        .into_iter()
+        .map(DataStream::from_tcp)
+        .collect::<Result<Vec<_>>>()?;
+    send_streams(options, streams)
+}
+
+/// Run the sender over pre-wrapped blocking streams.
+pub fn send_streams(options: SenderOptions, streams: Vec<DataStream>) -> Result<SenderStats> {
     validate_options(&options, streams.len())?;
 
     let file = File::open(&options.source).map_err(|err| {
@@ -122,14 +134,7 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
     let scheduler = Arc::new(ChunkScheduler::with_completed(plan, options.resume_bitmap)?);
     let started = Arc::new(OnceLock::new());
 
-    let mut cancel_streams = Vec::with_capacity(streams.len());
-    for stream in &streams {
-        cancel_streams.push(
-            stream
-                .try_clone()
-                .map_err(|err| QsyncError::DataConnection(format!("clone data stream: {err}")))?,
-        );
-    }
+    let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
 
     let skipped_handle = match &summary {
         Some(summary) if !skipped.is_empty() => {
@@ -254,7 +259,7 @@ pub fn send(options: SenderOptions, streams: Vec<TcpStream>) -> Result<SenderSta
 
 #[allow(clippy::too_many_arguments)]
 fn sender_worker(
-    stream: TcpStream,
+    stream: DataStream,
     file: Arc<File>,
     scheduler: Arc<ChunkScheduler>,
     started: Arc<OnceLock<Instant>>,
@@ -265,12 +270,8 @@ fn sender_worker(
     progress: Option<Arc<Progress>>,
     summary: Option<Arc<Blake3Summary>>,
 ) -> Result<u64> {
-    stream.set_nodelay(true).ok();
-    let mut writer = stream
-        .try_clone()
-        .map_err(|err| QsyncError::DataConnection(format!("clone data stream: {err}")))?;
-    writer.set_nodelay(true).ok();
-    let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, stream));
+    let (reader, mut writer, finish) = stream.into_parts();
+    let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, reader));
 
     let mut auth = [0u8; TRANSFER_ID_BYTES + TOKEN_BYTES];
     auth[..TRANSFER_ID_BYTES].copy_from_slice(&transfer_id);
@@ -341,12 +342,12 @@ fn sender_worker(
     }
 
     writer.flush().ok();
-    writer.shutdown(Shutdown::Write).ok();
+    finish();
     Ok(frames)
 }
 
-fn send_chunk(
-    writer: &mut TcpStream,
+fn send_chunk<W: Write>(
+    writer: &mut W,
     file: &File,
     chunk: Chunk,
     buffer: &mut FrameBuffer,
@@ -430,8 +431,8 @@ fn hash_skipped_chunks(file: &File, chunks: &[Chunk], summary: &Blake3Summary) -
     Ok(())
 }
 
-fn read_acks(
-    reader: &mut FrameReader<BufReader<TcpStream>>,
+fn read_acks<R: Read>(
+    reader: &mut FrameReader<BufReader<R>>,
     inflight: &mut Vec<u64>,
     min_acks: usize,
 ) -> Result<()> {
@@ -480,9 +481,9 @@ fn read_acks(
     Ok(())
 }
 
-fn shutdown_streams(streams: &[TcpStream]) {
-    for stream in streams {
-        let _ = stream.shutdown(Shutdown::Both);
+fn shutdown_streams(streams: &[CloseHook]) {
+    for shutdown in streams {
+        shutdown();
     }
 }
 

@@ -12,13 +12,16 @@ AGENTS.md。`CLAUDE.md` 只负责把本文件导入 Claude Code。
 2. `docs/user-guide.md`：用户安装、容器部署、传输、续传和故障排查。
 3. `docs/roadmap.md`：当前缺口、M6 计划、部署边界和功能取舍。
 4. `docs/README.md`：文档索引和阶段状态。
-5. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
-6. `docs/project-layout.md`：目录边界和多阶段原型规则。
-7. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、故障测试、瓶颈和限制。
-8. `experiments/reports/m5-physical.md`：物理 10GE 基线。
-9. `experiments/reports/m5-nat.md`：容器 NAT/防火墙和端口段验证。
-10. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
-11. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
+5. `docs/quic-data-plane.md`：M9 QUIC 数据面的设计、协议和实施方案。
+6. `docs/v0.1-implementation-spec.md`：协议、CLI、meta/checkpoint 和验收标准。
+7. `docs/project-layout.md`：目录边界和多阶段原型规则。
+8. `experiments/reports/m5-baseline.md`：真实 sshd 容器基线、故障测试、瓶颈和限制。
+9. `experiments/reports/m5-physical.md`：物理 10GE 基线。
+10. `experiments/reports/m5-nat.md`：容器 NAT/防火墙和端口段验证。
+11. `experiments/reports/m4-ssh-integration.md`：真实二进制链路、验证和限制。
+12. `experiments/reports/m3-resume.md`：checkpoint/续传的实验依据。
+13. `experiments/reports/m9-q0.md`：quinn 静态 musl、老内核/新内核 WAN
+    验证和 10 GiB 决定性单元；M9 Q1 的输入。
 
 ## 2. 项目目标与边界
 
@@ -34,10 +37,12 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 必须保持的边界：
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
-- 数据面是可信局域网内的明文 TCP（v0.1.1 起 IPv4/IPv6 双栈监听）；不做
-  TLS、QUIC、加密。
-- WAN 部署要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
-  不作为 WAN 目标平台。
+- 默认数据面是可信局域网内的明文 TCP（v0.1.1 起 IPv4/IPv6 双栈监听）；
+  M9 的 QUIC 数据面已可在生产代码中通过 `--protocol quic` 显式启用
+  （Q2），仅用于无法启用内核 BBR 的 WAN 发送端，见
+  `docs/quic-data-plane.md`；CLI 默认仍是 TCP，`auto` 策略在 Q3。
+- WAN 默认要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
+  仅作为 M9 QUIC 条件化路径的评估场景，不作为默认 TCP WAN 目标平台。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
@@ -77,6 +82,17 @@ v0.1.1 已完成最小进度行（百分比/速率/ETA）和 IPv4/IPv6 双栈数
 物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
 Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
+
+M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象
+和 Q2 显式 QUIC 已完成（2026-12-12），尚未开始 Q3。设计见
+`docs/quic-data-plane.md`，Q0 结果见 `experiments/reports/m9-q0.md`。
+Q0 使用 `prototypes` 的 `m9` feature，未改生产代码；老内核 10 GiB、
+100 ms/0.1% 下 quinn 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×），新内核
+10 GiB 下为 TCP+BBR 的 82.6%（1 GiB 86.2%），未达 Q-G2 的 85% 但
+非阻塞。Q1 已在 `qsync-core` 引入 `DataStream`、`send_streams()`、
+`run_streams()`；Q2 已落地控制协议 v2、server
+`--transport tcp|quic|both`、client `--protocol tcp|quic`、quinn 0.11
+数据面、证书 pin 和阻塞适配。`auto` 选择策略是下一步 Q3。
 
 M4/M5 已知限制：
 

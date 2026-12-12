@@ -10,12 +10,14 @@ use std::thread;
 use std::time::Duration;
 
 use qsync_core::protocol::control::{
-    ControlMessage, PROTOCOL_VERSION, ResultStatus, random_token, read_message, write_message,
+    ControlMessage, PROTOCOL_VERSION, QuicInfo, ResultStatus, Transport, random_token,
+    read_message, write_message,
 };
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::ServerArgs;
+use crate::cli::{ServerArgs, ServerTransport};
+use crate::quic::QuicServer;
 
 pub fn run(args: ServerArgs) -> Result<()> {
     if !args.stdio {
@@ -24,29 +26,83 @@ pub fn run(args: ServerArgs) -> Result<()> {
         ));
     }
 
-    let listener = bind_listener(args.port_range.as_deref())?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| QsyncError::Ssh(format!("get data listener address: {err}")))?
-        .port();
     let token = random_token()?;
-
-    let control = ControlReader::spawn()?;
     let mut output = BufWriter::new(std::io::stdout().lock());
 
+    let want_tcp = matches!(args.transport, ServerTransport::Tcp | ServerTransport::Both);
+    let want_quic = matches!(
+        args.transport,
+        ServerTransport::Quic | ServerTransport::Both
+    );
+
+    let listener = if want_tcp {
+        match bind_listener(args.port_range.as_deref()) {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                send_error(&mut output, &err);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let quic = if want_quic {
+        match QuicServer::bind(args.port_range.as_deref(), args.idle_timeout) {
+            Ok(server) => Some(server),
+            Err(err) if matches!(args.transport, ServerTransport::Both) => {
+                tracing::warn!(error = %err, "QUIC setup failed; serving TCP only");
+                None
+            }
+            Err(err) => {
+                send_error(&mut output, &err);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    if listener.is_none() && quic.is_none() {
+        let err = QsyncError::Internal("no data transport available".into());
+        send_error(&mut output, &err);
+        return Err(err);
+    }
+
+    let tcp_port = match &listener {
+        Some(listener) => Some(
+            listener
+                .local_addr()
+                .map_err(|err| QsyncError::Ssh(format!("get data listener address: {err}")))?
+                .port(),
+        ),
+        None => None,
+    };
+    let quic_info = quic.as_ref().map(|server| QuicInfo {
+        port: server.port(),
+        cert_hash: server.cert_hash_hex(),
+    });
+
+    let control = ControlReader::spawn()?;
     write_message(
         &mut output,
         &ControlMessage::Ready {
             protocol: PROTOCOL_VERSION,
-            port,
             token: hex::encode(token),
+            tcp_port,
+            quic: quic_info,
         },
     )
     .map_err(control_io)?;
-    tracing::debug!(port, "sent ready");
+    if let Some(port) = tcp_port {
+        tracing::debug!(port, "sent ready");
+    } else if let Some(quic) = &quic {
+        tracing::debug!(quic_port = quic.port(), "sent ready");
+    }
 
     let file_info = control.recv_or_error(Duration::from_secs(30), &mut output)?;
     let ControlMessage::FileInfo {
+        transport,
         dest_path,
         overwrite,
         file_size,
@@ -60,11 +116,26 @@ pub fn run(args: ServerArgs) -> Result<()> {
         send_error(&mut output, &err);
         return Err(err);
     };
+    let transport = match transport {
+        Transport::Tcp if listener.is_none() => {
+            let err = QsyncError::Protocol("tcp transport was not offered by this server".into());
+            send_error(&mut output, &err);
+            return Err(err);
+        }
+        Transport::Quic if quic.is_none() => {
+            let err = QsyncError::Protocol("quic transport was not offered by this server".into());
+            send_error(&mut output, &err);
+            return Err(err);
+        }
+        other => other,
+    };
+    let parallel = parallel as usize;
     tracing::debug!(
         dest = %dest_path,
         file_size,
         chunk_size,
         parallel,
+        ?transport,
         "received file_info"
     );
 
@@ -74,7 +145,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
         file_size,
         source,
         overwrite,
-        parallel: parallel as usize,
+        parallel,
         checkpoint_bytes: args.checkpoint_bytes,
         checkpoint_interval: args.checkpoint_interval,
         accept_timeout: Duration::from_secs(60),
@@ -106,8 +177,40 @@ pub fn run(args: ServerArgs) -> Result<()> {
     )
     .map_err(control_io)?;
 
-    tracing::debug!("accepting data connections");
-    let run_stats = match receiver.run_with_cancel(listener, control.cancel()) {
+    if transport == Transport::Tcp {
+        if let Some(quic) = &quic {
+            quic.close();
+        }
+    }
+
+    tracing::debug!(?transport, "starting data phase");
+    let mut session = None;
+    let run_stats = match transport {
+        Transport::Tcp => {
+            let listener =
+                listener.ok_or_else(|| QsyncError::Internal("tcp listener missing".into()))?;
+            receiver.run_with_cancel(listener, control.cancel())
+        }
+        Transport::Quic => {
+            drop(listener);
+            if receiver.is_complete() {
+                // The client skips the data plane when the bitmap is complete.
+                receiver.run_streams_with_cancel(Vec::new(), control.cancel())
+            } else {
+                let quic = quic
+                    .as_ref()
+                    .ok_or_else(|| QsyncError::Internal("quic server missing".into()))?;
+                match quic.accept_streams(parallel, &control.cancel(), Duration::from_secs(60)) {
+                    Ok((streams, accepted)) => {
+                        session = Some(accepted);
+                        receiver.run_streams_with_cancel(streams, control.cancel())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    };
+    let run_stats = match run_stats {
         Ok(stats) => stats,
         Err(err) => {
             send_error(&mut output, &err);
@@ -158,6 +261,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
         chunks_received = run_stats.completed_chunks,
         "transfer complete"
     );
+    drop(session);
     Ok(())
 }
 

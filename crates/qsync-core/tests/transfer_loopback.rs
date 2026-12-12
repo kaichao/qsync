@@ -12,8 +12,9 @@ use qsync_core::checkpoint::{SourceIdentity, TransferMeta};
 use qsync_core::checksum::{ChunkHasher, frame_checksum};
 use qsync_core::chunk::ChunkPlan;
 use qsync_core::protocol::frame::MAX_FRAME_PAYLOAD;
+use qsync_core::transfer::DataStream;
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
-use qsync_core::transfer::sender::{SenderOptions, send};
+use qsync_core::transfer::sender::{SenderOptions, send, send_streams};
 
 fn temp_dir() -> PathBuf {
     let nanos = SystemTime::now()
@@ -117,6 +118,190 @@ fn loopback_transfer_builds_destination_and_removes_state() {
     assert_eq!(std::fs::read(&dest_path).unwrap(), data);
     assert!(!dir.join("dest.bin.qsync.part").exists());
     assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+fn unix_data_stream(stream: std::os::unix::net::UnixStream) -> DataStream {
+    use std::net::Shutdown;
+
+    let writer = stream.try_clone().unwrap();
+    let finish_control = stream.try_clone().unwrap();
+    let shutdown_control = stream.try_clone().unwrap();
+    DataStream::with_hooks(
+        Box::new(stream),
+        Box::new(writer),
+        Arc::new(move || {
+            let _ = finish_control.shutdown(Shutdown::Write);
+        }),
+        Arc::new(move || {
+            let _ = shutdown_control.shutdown(Shutdown::Both);
+        }),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn generic_streams_transfer_without_tcp() {
+    use std::os::unix::net::UnixStream;
+
+    let dir = temp_dir();
+    let source_path = dir.join("source.bin");
+    let dest_path = dir.join("dest.bin");
+    let size = 5 * 1024 * 1024 + 1234;
+    let mut data = vec![0u8; size];
+    fill_pattern(&mut data);
+    std::fs::write(&source_path, &data).unwrap();
+
+    let metadata = std::fs::metadata(&source_path).unwrap();
+    let source_identity = SourceIdentity::from_metadata(&metadata).unwrap();
+    let token = [0x91u8; 32];
+    let receiver = Receiver::prepare(ReceiverOptions {
+        dest_path: dest_path.clone(),
+        requested_chunk_size: 4 * 1024 * 1024,
+        file_size: size as u64,
+        source: source_identity,
+        overwrite: false,
+        parallel: 2,
+        checkpoint_bytes: 1024 * 1024,
+        checkpoint_interval: Duration::from_millis(50),
+        accept_timeout: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(30),
+        token,
+    })
+    .unwrap();
+    let config = receiver.config();
+
+    let mut sender_streams = Vec::with_capacity(2);
+    let mut receiver_streams = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let (sender_side, receiver_side) = UnixStream::pair().unwrap();
+        sender_streams.push(unix_data_stream(sender_side));
+        receiver_streams.push(unix_data_stream(receiver_side));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let receiver_handle = thread::spawn(move || {
+        let run_stats = receiver.run_streams(receiver_streams).unwrap();
+        let finish_stats = receiver.finish().unwrap();
+        tx.send((run_stats, finish_stats, receiver.dest_path().to_path_buf()))
+            .unwrap();
+    });
+
+    let sender_stats = send_streams(
+        SenderOptions {
+            source: source_path,
+            expected_source: source_identity,
+            chunk_size: config.chunk_size,
+            parallel: 2,
+            inflight: 2,
+            resume_bitmap: config.bitmap,
+            transfer_id: config.transfer_id,
+            token,
+            progress: None,
+            blake3: true,
+        },
+        sender_streams,
+    )
+    .unwrap();
+    assert_eq!(sender_stats.bytes_sent, size as u64);
+    assert_eq!(sender_stats.blake3, Some(blake3::hash(&data)));
+
+    let (run_stats, finish_stats, finished_path) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("receiver did not finish");
+    receiver_handle.join().unwrap();
+    assert_eq!(run_stats.completed_chunks, 2);
+    assert_eq!(finish_stats.completed_chunks, 2);
+    assert_eq!(finished_path, dest_path);
+    assert_eq!(std::fs::read(&dest_path).unwrap(), data);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tcp_loopback_streams_throughput_regression() {
+    const SIZE: usize = 16 * 1024 * 1024;
+    const MIN_MIB_S: f64 = 5.0;
+
+    let dir = temp_dir();
+    let source_path = dir.join("source.bin");
+    let dest_path = dir.join("dest.bin");
+    let mut data = vec![0u8; SIZE];
+    fill_pattern(&mut data);
+    std::fs::write(&source_path, &data).unwrap();
+
+    let metadata = std::fs::metadata(&source_path).unwrap();
+    let source_identity = SourceIdentity::from_metadata(&metadata).unwrap();
+    let token = [0x92u8; 32];
+    let receiver = Receiver::prepare(ReceiverOptions {
+        dest_path: dest_path.clone(),
+        requested_chunk_size: 4 * 1024 * 1024,
+        file_size: SIZE as u64,
+        source: source_identity,
+        overwrite: false,
+        parallel: 2,
+        checkpoint_bytes: 4 * 1024 * 1024,
+        checkpoint_interval: Duration::from_millis(50),
+        accept_timeout: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(30),
+        token,
+    })
+    .unwrap();
+    let config = receiver.config();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    let receiver_handle = thread::spawn(move || {
+        let mut streams = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            streams.push(DataStream::from_tcp(stream).unwrap());
+        }
+        let run_stats = receiver.run_streams(streams).unwrap();
+        let finish_stats = receiver.finish().unwrap();
+        tx.send((run_stats, finish_stats)).unwrap();
+    });
+
+    let mut streams = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        streams.push(DataStream::from_tcp(stream).unwrap());
+    }
+    let sender_stats = send_streams(
+        SenderOptions {
+            source: source_path,
+            expected_source: source_identity,
+            chunk_size: config.chunk_size,
+            parallel: 2,
+            inflight: 2,
+            resume_bitmap: config.bitmap,
+            transfer_id: config.transfer_id,
+            token,
+            progress: None,
+            blake3: false,
+        },
+        streams,
+    )
+    .unwrap();
+    assert_eq!(sender_stats.bytes_sent, SIZE as u64);
+    let elapsed = sender_stats.elapsed.as_secs_f64();
+    assert!(elapsed > 0.0, "sender elapsed time is zero");
+    let mib_s = SIZE as f64 / (1024.0 * 1024.0) / elapsed;
+    assert!(
+        mib_s >= MIN_MIB_S,
+        "loopback throughput regressed: {mib_s:.1} MiB/s < {MIN_MIB_S} MiB/s"
+    );
+
+    let (run_stats, finish_stats) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("receiver did not finish");
+    receiver_handle.join().unwrap();
+    assert_eq!(run_stats.completed_chunks, 4);
+    assert_eq!(finish_stats.completed_chunks, 4);
+    assert_eq!(std::fs::read(&dest_path).unwrap(), data);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

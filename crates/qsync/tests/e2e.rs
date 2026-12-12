@@ -79,6 +79,22 @@ fn chunk_hash(data: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+fn write_partial_meta(source: &Path, dest: &Path, chunk_size: u32, committed: &[u64]) {
+    let data = fs::read(source).unwrap();
+    let metadata = fs::metadata(source).unwrap();
+    let identity = SourceIdentity::from_metadata(&metadata).unwrap();
+    let plan = ChunkPlan::new(data.len() as u64, chunk_size).unwrap();
+    let mut meta = TransferMeta::new([0x6b; 16], plan, identity).unwrap();
+    for &id in committed {
+        let chunk = plan.chunk(id).unwrap();
+        let start = chunk.offset as usize;
+        let end = start + chunk.length as usize;
+        meta.set_chunk_committed(id, chunk_hash(&data[start..end]))
+            .unwrap();
+    }
+    fs::write(sidecar(dest, ".qsync.meta"), meta.encode().unwrap()).unwrap();
+}
+
 fn write_complete_meta(source: &Path, dest: &Path, chunk_size: u32) {
     let data = fs::read(source).unwrap();
     let metadata = fs::metadata(source).unwrap();
@@ -138,6 +154,148 @@ fn real_binary_transfers_over_loopback_with_fake_ssh() {
             "2",
             "--chunk-size",
             "4MiB",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!dir.join("dest.bin.qsync.part").exists());
+    assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_transfers_over_quic_loopback_with_fake_ssh() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .env("RUST_LOG", "debug")
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--protocol",
+            "quic",
+            "--blake3",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let expected = qsync_core::summary::hash_file(&source).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().expect("missing blake3 line");
+    assert_eq!(line, format!("{expected}  {}", source.display()));
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!dir.join("dest.bin.qsync.part").exists());
+    assert!(!dir.join("dest.bin.qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_resumes_over_quic_from_existing_state() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    let chunk_size = 4 * 1024 * 1024;
+    let size = 9 * 1024 * 1024 + 1234;
+    write_pattern(&source, size);
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_partial_meta(&source, &dest, chunk_size as u32, &[0, 1]);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .env("RUST_LOG", "debug")
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--protocol",
+            "quic",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_transfers_over_quic_ipv6_loopback_with_fake_ssh() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipping: ::1 is unavailable");
+        return;
+    }
+
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@[::1]:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--protocol",
+            "quic",
         ])
         .output()
         .unwrap();
@@ -323,6 +481,51 @@ fn real_binary_finishes_complete_part_left_before_rename() {
     write_complete_meta(&source, &dest, 4 * 1024 * 1024);
 
     let output = run_send(&dir, &source, &dest, &fake_ssh);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_finishes_complete_part_over_quic_without_data() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_complete_meta(&source, &dest, 4 * 1024 * 1024);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "send",
+            source.to_str().unwrap(),
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_qsync"),
+            "--parallel",
+            "2",
+            "--chunk-size",
+            "4MiB",
+            "--protocol",
+            "quic",
+        ])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "status={:?}\nstdout={}\nstderr={}",

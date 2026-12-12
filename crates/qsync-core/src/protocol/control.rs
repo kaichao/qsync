@@ -14,7 +14,7 @@ use crate::config::{
 };
 use crate::error::{ErrorCode, QsyncError, Result};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_DEST_PATH_BYTES: usize = 4096;
 pub const TOKEN_BYTES: usize = 32;
@@ -40,16 +40,43 @@ pub fn random_transfer_id() -> Result<[u8; TRANSFER_ID_BYTES]> {
     random_bytes()
 }
 
+/// Data-plane transport selected for one transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Tcp,
+    Quic,
+}
+
+impl Transport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+/// QUIC endpoint information published in `ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicInfo {
+    pub port: u16,
+    /// BLAKE3-256 of the server certificate DER, lowercase hex.
+    pub cert_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
     Ready {
         protocol: u32,
-        port: u16,
         token: String,
+        tcp_port: Option<u16>,
+        quic: Option<QuicInfo>,
     },
     FileInfo {
         protocol: u32,
+        transport: Transport,
         dest_path: String,
         overwrite: bool,
         file_size: u64,
@@ -87,14 +114,28 @@ impl ControlMessage {
         match self {
             Self::Ready {
                 protocol,
-                port,
                 token,
+                tcp_port,
+                quic,
             } => {
                 validate_protocol(*protocol)?;
-                if *port == 0 {
-                    return Err(protocol_error("ready.port must be non-zero"));
-                }
                 decode_hex_fixed::<TOKEN_BYTES>(token, "ready.token")?;
+                if tcp_port.is_none() && quic.is_none() {
+                    return Err(protocol_error(
+                        "ready must provide tcp_port or quic information",
+                    ));
+                }
+                if let Some(port) = tcp_port {
+                    if *port == 0 {
+                        return Err(protocol_error("ready.tcp_port must be non-zero"));
+                    }
+                }
+                if let Some(quic) = quic {
+                    if quic.port == 0 {
+                        return Err(protocol_error("ready.quic.port must be non-zero"));
+                    }
+                    decode_hex_fixed::<32>(&quic.cert_hash, "ready.quic.cert_hash")?;
+                }
             }
             Self::FileInfo {
                 protocol,
@@ -369,11 +410,16 @@ mod tests {
         vec![
             ControlMessage::Ready {
                 protocol: PROTOCOL_VERSION,
-                port: 41000,
                 token: token(),
+                tcp_port: Some(41000),
+                quic: Some(QuicInfo {
+                    port: 41000,
+                    cert_hash: "ef".repeat(32),
+                }),
             },
             ControlMessage::FileInfo {
                 protocol: PROTOCOL_VERSION,
+                transport: Transport::Tcp,
                 dest_path: "/tmp/out.bin".into(),
                 overwrite: false,
                 file_size: 160 * 1024 * 1024,
@@ -475,9 +521,10 @@ mod tests {
     #[test]
     fn protocol_mismatch_maps_to_incompatible() {
         let message = ControlMessage::Ready {
-            protocol: 2,
-            port: 41000,
+            protocol: PROTOCOL_VERSION + 1,
             token: token(),
+            tcp_port: Some(41000),
+            quic: None,
         };
         assert_eq!(
             message.validate().unwrap_err().code(),
@@ -489,8 +536,9 @@ mod tests {
     fn invalid_token_is_rejected_without_echoing_it() {
         let message = ControlMessage::Ready {
             protocol: PROTOCOL_VERSION,
-            port: 41000,
             token: "AB".repeat(TOKEN_BYTES),
+            tcp_port: Some(41000),
+            quic: None,
         };
         let error = message.validate().unwrap_err();
         assert_eq!(error.code(), ErrorCode::Protocol);
@@ -498,9 +546,59 @@ mod tests {
     }
 
     #[test]
+    fn ready_requires_a_transport_and_valid_quic_info() {
+        let ready = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: Some(41000),
+            quic: None,
+        };
+        assert!(ready.validate().is_ok());
+
+        let no_transport = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: None,
+        };
+        assert!(no_transport.validate().is_err());
+
+        let zero_tcp = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: Some(0),
+            quic: None,
+        };
+        assert!(zero_tcp.validate().is_err());
+
+        let zero_quic = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: Some(QuicInfo {
+                port: 0,
+                cert_hash: "ef".repeat(32),
+            }),
+        };
+        assert!(zero_quic.validate().is_err());
+
+        let bad_hash = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: Some(QuicInfo {
+                port: 4433,
+                cert_hash: "abcd".into(),
+            }),
+        };
+        assert!(bad_hash.validate().is_err());
+    }
+
+    #[test]
     fn file_info_fields_are_validated() {
         let base = ControlMessage::FileInfo {
             protocol: PROTOCOL_VERSION,
+            transport: Transport::Tcp,
             dest_path: "/tmp/out.bin".into(),
             overwrite: false,
             file_size: 160 * 1024 * 1024,

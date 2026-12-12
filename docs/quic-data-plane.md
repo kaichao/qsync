@@ -1,0 +1,475 @@
+# QUIC 数据面设计与实施计划（M9）
+
+> 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12；Q-G2 10 GiB
+> 82.6% 未达 85%，非阻塞）；Q1 数据面抽象完成；Q2 显式 QUIC 完成
+> （2026-12-13），待 Q3。
+> 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
+> `qsync` 二进制，按传输模式选择。  
+> 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
+> [路线图](roadmap.md)、[v0.1 实现规格](v0.1-implementation-spec.md)。
+
+## 1. 定位
+
+QUIC 数据面只用于**发送端无法启用内核 BBR 的 WAN 场景**，不是 TCP 的全面
+替代：
+
+- 新内核（BBR 可用）：继续 TCP+BBR。M8 中 100 ms/0.1% 丢包下 TCP+BBR
+  105.0 MiB/s，QUIC 65.8 MiB/s；1% 丢包 86.7 vs 54.3。
+- 老内核（无 BBR）：QUIC+BBR 相对 CUBIC 有 8～35× 收益；M8 中 10 GiB、
+  100 ms/0.1% 下 65.5 vs 8.0 MiB/s。
+- 10GE LAN：继续 TCP。M8 中 TCP 1094 MiB/s，QUIC 202 MiB/s。
+
+即使后续 quinn 的 BBRv1 实测能接近新内核 TCP+BBR，新内核和 LAN 仍不默认
+切到 QUIC：LAN 用户态开销大，CPU 成本更高，TCP+BBR 已接近线速。
+
+M8 使用 quiche BBRv2；本设计改用 quinn 的 BBRv1，原因是 BBRv2 的稳态丢包
+响应是 M8 中新内核 0.1% 丢包差距的主要来源。该判断必须在 Q0 用实测验证，
+不能直接假定 quinn 与新内核 TCP+BBR 持平。
+
+Q0 已用 quinn 0.11.12 实测（2026-12-12）：老内核 10 GiB、100 ms/0.1%
+下 QUIC+BBR 106.3 MiB/s，TCP+CUBIC 7.5 MiB/s（14.18×）；新内核
+10 GiB 下 QUIC 87.5 MiB/s，TCP+BBR 105.9 MiB/s（82.6%，低于 85%
+目标；1 GiB 筛选为 86.2%）。Q-G2 不阻塞 M9，因为新内核 `auto` 仍选
+TCP+BBR；显式强制 QUIC 的新内核平替需在 Q4 再评估。静态 musl 二进制
+在 3.10 可运行。详见 [Q0 报告](../experiments/reports/m9-q0.md)。
+
+## 2. 目标与非目标
+
+### 2.1 目标
+
+- TCP 和 QUIC 数据面共存于一个二进制，可用参数选择。
+- 老内核 WAN 自动选择 QUIC；新内核自动保持 TCP+BBR。
+- 复用现有 56 B 帧、BLAKE3、AUTH、ACK_COMMIT、checkpoint 和续传语义。
+- QUIC 数据传输加密，证书通过 SSH 控制面分发并 pin，不引入 PKI。
+- 1 Gbps WAN、100～200 ms RTT、0.1%～1% 丢包范围内可用。
+
+### 2.2 非目标
+
+- 不用 QUIC 替代新内核或 LAN 的 TCP。
+- 不做 UDP 打洞、NAT 穿透、中间盒探测或路径自动切换。
+- 不做 0-RTT、会话恢复、连接迁移。
+- 不做传输中途切换、自动重连或常驻 server。
+- 不把 QUIC 加密作为 `--encrypt` 的产品语义；`--encrypt` 仍只接受 `off`。
+- 不承诺 10/25/40/100GE WAN；高带宽用户态 QUIC 需单独评估。
+
+## 3. CLI 与选择策略
+
+### 3.1 参数
+
+| 侧 | 参数 | 取值 | 默认 |
+|---|---|---|---|
+| client | `--protocol` | `tcp` / `quic` / `auto` | `auto`（Q2 暂为 `tcp`） |
+| server | `--transport` | `tcp` / `quic` / `both` | `tcp` |
+
+- Q2 只实现 `tcp`/`quic`，CLI 默认仍为 `tcp`；Q3 实现 `auto` 后切换默认值。
+- `--protocol tcp`：`qsync send` 以 `server --transport tcp` 启动远端。
+- `--protocol quic`：以 `server --transport quic` 启动远端；不提供 TCP 回退。
+- `--protocol auto`：
+  1. 启动 SSH/server 前探测本机 TCP 能否设置 BBR。
+  2. 能设置 BBR → 以 `server --transport tcp` 启动，走 TCP+BBR，不创建 QUIC。
+  3. 不能设置 BBR → 以 `server --transport both` 启动，保留 TCP 回退并探测
+     QUIC。
+- server 的 `--transport` 由 `qsync send` 传入；手工调试时也可直接使用。
+
+### 3.2 BBR 探测
+
+- 创建临时 TCP socket，`setsockopt(TCP_CONGESTION, "bbr")`；成功即认为本机
+  可使用 BBR。
+- `auto` 选择 TCP 时，实际数据 socket 也设置 BBR；只影响 qsync 进程的
+  socket，不修改系统 sysctl。
+- 显式 `--protocol tcp` 不覆盖系统拥塞控制设置。
+- 探测失败但网络是 LAN 时，`auto` 仍可能进入 `both`；由 QUIC 握手 RTT
+  门槛决定最终走 TCP，避免 LAN 误切 QUIC。
+
+### 3.3 QUIC 探测与 RTT 门槛
+
+server 以 `both` 启动后，client 在发送 `file_info` 前完成一次 QUIC 握手：
+
+1. 校验证书指纹。
+2. 读取握手 RTT；握手期间出现丢包重传也视为有丢包。
+3. RTT ≥ 10 ms 或握手有丢包 → 选择 QUIC。
+4. RTT < 10 ms 且无丢包 → 关闭 QUIC，选择 TCP。
+5. 握手超时、UDP 不可达 → 回退 TCP。
+6. 证书指纹不匹配、TLS alert → 直接失败，不回退。
+
+10 ms 是内部常量，先用该值；Q0/Q4 根据实测调整。低 RTT 但高丢包的路径
+可用显式 `--protocol quic` 覆盖。
+
+不在传输前测量丢包率：短探测包无法可靠测出 0.1% 丢包，按 RTT 和握手丢包
+信号判断更稳定。老内核、长 RTT、高丢包正是 M8 中 QUIC 收益最大的区间。
+
+### 3.4 选定后的行为
+
+- client 在 `file_info.transport` 中发送最终选择，只发送 `tcp` 或 `quic`。
+- server 关闭未选中数据面：
+  - `transport=tcp`：关闭 QUIC endpoint/连接，使用 TCP 监听。
+  - `transport=quic`：关闭 TCP 监听，使用已建立的 QUIC 连接。
+- 不支持传输中途切换。
+
+## 4. 控制协议 v2
+
+不考虑旧版本兼容；直接升级 `PROTOCOL_VERSION = 2`，删除按需协商和旧/新
+二进制兼容分支。
+
+### 4.1 ready
+
+```json
+{
+  "type": "ready",
+  "protocol": 2,
+  "token": "<64 hex>",
+  "tcp_port": 41000,
+  "quic": {"port": 41000, "cert_hash": "<64 hex>"}
+}
+```
+
+- `tcp_port` 和 `quic` 至少有一个非空。
+- `tcp` 模式：`tcp_port` 有值，`quic` 为 null。
+- `quic` 模式：`tcp_port` 为 null，`quic` 有值。
+- `both` 模式：两者都有；QUIC 初始化失败时降级为 TCP，`quic` 为 null，
+  并在 stderr 记录原因。
+- `quic` 模式初始化失败（UDP 绑定、证书生成等）：server 在 `ready` 前
+  返回 `error` 并以非零退出；client 报启动失败。
+- `cert_hash` 是证书 DER 的 BLAKE3-256，小写十六进制。
+
+### 4.2 file_info
+
+新增必填字段：
+
+```json
+{"type": "file_info", "transport": "tcp", "...": "..."}
+```
+
+- 只允许 `tcp` 或 `quic`；`auto` 只存在于 CLI，不进入控制协议。
+- server 校验所选传输在本次 `ready` 中可用；不匹配按协议错误处理。
+- `config`、`finish`、`result` 字段不变。
+
+### 4.3 兼容性
+
+- 现有 qsync 尚未部署，不做旧 client/server 组合测试。
+- `PROTOCOL_VERSION` 从 1 升到 2；版本不匹配按退出码 9 处理。
+- 删除 `quic_prepare`、`quic_ready`、能力位和旧/新兼容矩阵。
+
+## 5. 数据面映射
+
+### 5.1 连接与 stream
+
+- 一条 QUIC 连接，N 条双向 stream；N = `--parallel`（1～32，默认 8）。
+- 一条 stream 等价现有的一条 TCP 数据连接：独立发送 `AUTH`、接收
+  `AUTH_OK`、发送 `CHUNK_DATA`、接收 `ACK_COMMIT`。
+- 一个 chunk 整体绑定到一条 stream，按顺序发送该 chunk 的所有 1 MiB 帧；
+  不把一个 chunk 的帧拆到多条 stream。
+- 共享 `ChunkScheduler`、`Bitmap`、`TransferMeta` 和 commit coordinator；
+  每个 stream 的 in-flight chunk 上限仍由 `--inflight-chunks` 控制。
+- QUIC 连接级拥塞控制由 quinn 统一管理，N 条 stream 共享一个 BBR 实例。
+
+M8 原型把 1 MiB 帧轮转分配到 8 条 stream；产品实现必须改为整 chunk 绑定，
+否则接收端“每连接同一时刻只有一个进行中 chunk”的状态机不成立。两种调度
+的性能不能直接等同，Q4 必须按产品语义重测。
+
+### 5.2 帧与 checkpoint
+
+- 56 B 帧头、`CHUNK_DATA`/`AUTH`/`AUTH_OK`/`ACK_COMMIT`/`ERROR` 不变。
+- 接收端仍按绝对 offset `write_at`，按 chunk 计算哈希，按 checkpoint 阈值
+  持久化，ACK_COMMIT 仍在 `fdatasync` 和 meta 持久化之后发送。
+- 已提交 chunk 重传仍幂等；ACK 丢失、kill -9、rename 崩溃残局语义不变。
+- `.meta` 不记录 transport；同一传输可在 TCP 和 QUIC 之间交叉续传。
+
+### 5.3 流控与缓冲
+
+- QUIC 连接接收窗口约 32 MiB，stream 接收窗口 4～8 MiB；按 1 Gbps×RTT
+  的 BDP 调优，不照搬 M8 原型的 256 MiB 窗口。
+- UDP socket `SO_RCVBUF`/`SO_SNDBUF` 设为 8～32 MiB。
+- QUIC 缓冲计入 `--memory-limit` 预算；实现时更新 `resource.rs` 的 required
+  计算。
+- QUIC idle timeout 与 `--idle-timeout` 对齐；不做 keepalive。
+
+## 6. TLS 与认证
+
+- server 每次启动生成一次性 ECDSA P-256 自签证书；私钥只在内存，不落盘。
+- `ready.quic.cert_hash` 是证书 DER 的 BLAKE3-256，经 SSH 控制面下发。
+- client 用 rustls 自定义 `ServerCertVerifier` 做证书指纹 pin；不依赖 CA，
+  不校验主机名；ALPN 固定 `qsync/1`，SNI 使用 `qsync`。
+- 现有 `AUTH(transfer_id, token)` 保留在每条 stream 内，作为传输层认证之外
+  的会话校验。
+- 不使用 0-RTT、会话恢复或连接迁移。
+- 安全边界：QUIC 数据面加密；TCP 数据面仍是可信路径/VPN 内的明文。`auto`
+  回退 TCP 可能把 WAN 传输降为明文，需要强制加密时使用 `--protocol quic`
+  并接受失败即失败。
+- 证书错误不降级，避免主动攻击者通过阻断 UDP 把流量降级到明文 TCP。
+
+## 7. 技术栈
+
+### 7.1 选型
+
+采用 quinn 0.11 + rustls/ring + rcgen：
+
+| 维度 | quinn | quiche 0.30 |
+|---|---|---|
+| 拥塞控制 | BBRv1 移植（Chromium/quiche `bbr_sender.cc`） | BBRv2/gcongestion |
+| 与内核 BBR 关系 | 同属 BBRv1，理论上更接近 | BBRv2 丢包响应是 M8 G2 失败主因 |
+| 构建 | 纯 Rust + ring；musl 需要 `musl-gcc` | BoringSSL C++，需要 cmake/libclang |
+| 证书校验 | rustls 自定义 verifier 简单 | BoringSSL 自定义校验更重 |
+| M8 实测 | 未测 | 0.1% 丢包下为 TCP+BBR 的 65～68% |
+
+- quinn 默认拥塞控制不是 BBR；必须通过 `TransportConfig` 显式设置
+  `BbrConfig`。
+- quinn 的 BBR 文件为 BSD-3-Clause；发布物增加第三方许可证说明。
+- release 静态 musl 构建需要 `musl-gcc`（ring 的 C/asm）；构建镜像和 CI
+  必须安装 `musl-tools` 并设置 `CC_x86_64_unknown_linux_musl`。
+- Q0 测量二进制大小和构建时间；不设硬性上限。
+
+### 7.2 Q0 门槛
+
+Q0 不通过则不进入 Q1：
+
+1. quinn 静态 musl 二进制能在目标老内核（CentOS 7 3.10）运行。
+2. loopback 1 GiB 传输 SHA-256 一致。
+3. 1 Gbps、100 ms、0.1% 丢包下，quinn BBR 相对 TCP+CUBIC 达到
+   ≥ 40 MiB/s 且 ≥ 4×。
+4. CPU 不超过单核，内存可被 `--memory-limit` 覆盖。
+5. quinn BBR 与 kernel BBR 的对比数据足以判断 Q-G2 是否值得继续。
+
+若不通过，重新评估 quiche 或停止 M9；不带着未验证的栈进入产品代码。
+
+Q0 结果（2026-12-12）：第 1～4 项通过，第 5 项数据充分。静态 musl 在
+3.10 运行；loopback 1 GiB SHA-256 一致；老内核 10 GiB、100 ms/0.1%
+下 QUIC 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；客户端 CPU 为单核
+95%、峰值 RSS 46 MiB，服务端 86%、60 MiB。新内核 10 GiB 下 QUIC
+87.5 MiB/s vs TCP+BBR 105.9（82.6%），1 GiB 筛选为 86.2%；10 GiB
+未达 Q-G2 的 85% 目标。Q-G2 不阻塞 M9：新内核 `auto` 仍选 TCP+BBR，
+老内核路径才是 M9 的主目标。CPU 在 1 Gbps 附近已接近单核，Q-G6 需
+实测产品路径；1%/突发丢包、LAN 和产品映射留到 Q4。详见
+[Q0 报告](../experiments/reports/m9-q0.md)。
+
+## 8. 代码结构
+
+### 8.1 qsync-core
+
+保持不依赖 quinn/tokio：
+
+- 新增 `DataStream`：
+  ```rust
+  pub struct DataStream {
+      pub reader: Box<dyn std::io::Read + Send>,
+      pub writer: Box<dyn std::io::Write + Send>,
+      finish: Arc<dyn Fn() + Send + Sync>,
+      shutdown: Arc<dyn Fn() + Send + Sync>,
+  }
+  ```
+  `finish` 半关闭写方向，让对端读到 EOF；`shutdown` 双向中止，用于取消
+  阻塞 worker。
+- `send()` 保留 TCP 入口，内部转为 `send_streams()`。
+- `Receiver::run(listener)` 保留，新增 `run_streams()` 和
+  `run_streams_with_cancel()`。
+- `sender_worker` 和 `handle_connection` 从 `TcpStream` 泛化为
+  `Read + Write`；AUTH、帧、chunk、ACK 逻辑不重写。
+- TCP adapter 负责 clone socket、`finish`/`shutdown` 钩子和 `DataStream`
+  包装，对外行为不变。
+
+### 8.2 qsync
+
+新增 QUIC 传输模块 `crates/qsync/src/quic.rs`，依赖 quinn：
+
+- 模块持有独立的多线程 tokio runtime（1 个 worker）；endpoint、连接和
+  stream 都挂在 runtime 上。
+- 阻塞适配：`QuicReader`/`QuicWriter` 实现 `Read`/`Write`，每次读写用
+  `Handle::block_on` 驱动 quinn 的 `RecvStream::read`/`SendStream::write_all`；
+  quinn 的流控提供背压，不需要额外通道，也不把 async 泄漏进 core。
+- `SendStream::finish()` 对应 TCP 半关闭；取消时关闭整条连接，阻塞读写
+  返回错误。runtime 由 `Arc` 持有，最后一个 stream/session 释放后才退出。
+- server：
+  1. 按 `--transport` 绑定 TCP/UDP，生成一次性证书，发送 v2 `ready`。
+  2. 等待 `file_info.transport`；校验所选传输在本次 `ready` 中可用。
+  3. `Receiver::prepare` 后关闭未选中的数据面。
+  4. TCP 走 `run(listener)`；QUIC 接受 1 条连接 + N 条 stream，走
+     `run_streams(streams)`。
+- client：
+  1. `--protocol tcp|quic` 显式选择远端 `--transport`；`auto` 在 Q3 实现。
+  2. 读取 `ready`，校验证书指纹，建立 N 条 TCP 连接或 1 条 QUIC 连接的
+     N 条 stream。
+  3. 发送 `file_info{transport}`；收到 `config` 后开始数据面。
+
+### 8.3 超时
+
+- `--connect-timeout` 用于 TCP connect 和 QUIC 握手。
+- QUIC idle timeout 与 `--idle-timeout` 一致。
+- 不使用自动重连；失败后按现有退出码和续传模型处理。
+
+## 9. 失败与恢复
+
+- QUIC 连接失败、stream 错误、帧校验失败：按现有模型终止整个传输，退出码
+  4 或 6；重跑按 bitmap 续传。
+- 不支持传输中途切换；重跑可以选择不同 transport。
+- `auto` 回退只发生在 QUIC 握手超时、UDP 不可达或 server 侧 QUIC 初始化
+  失败时；回退后走 TCP。
+- 证书指纹错误、TLS alert 不回退。
+- server 重启后证书和端口变化；client 重新读取 `ready`，续传不依赖旧证书。
+- UDP 被防火墙阻断：`auto` 回退 TCP 并告警；显式 `quic` 返回数据连接错误，
+  提示放行 UDP 或改用 TCP。
+- 容器/NAT 部署需要同时放行 TCP 和 UDP 数据端口；设计文档不记录具体部署
+  环境细节。
+
+## 10. 验收标准
+
+1. **Q-G1（硬门槛）**：老内核发送端，1 Gbps、100 ms、0.1% 丢包、10 GiB，
+   QUIC ≥ 40 MiB/s 且 ≥ 4× TCP+CUBIC。
+2. **Q-G2（目标）**：新内核发送端，100 ms、0.1% 丢包，QUIC ≥ 85%
+   TCP+BBR。不达标不阻塞发布，因为 `auto` 在新内核仍选 TCP；报告实际比例
+   和原因。Q0 10 GiB 实测 82.6%（1 GiB 筛选 86.2%），未达标；Q4 用产品
+   路径复测，并评估是否有必要为显式 QUIC 调优。
+3. **Q-G3（回归）**：现有 TCP 测试全过，吞吐相对 v0.1.1 在噪声范围内；
+   LAN `auto` 必须选 TCP。
+4. **Q-G4（正确性）**：1 MiB/64 MiB/1 GiB loopback SHA-256 一致；
+   10%/50%/90% `kill -9` 续传；QUIC↔TCP 交叉续传；无 `.part`/`.meta`
+   残留。
+5. **Q-G5（选择策略）**：新内核→TCP+BBR；老内核长 RTT WAN→QUIC；老内核
+   LAN→TCP；UDP 被挡→auto 回退、显式 quic 失败；证书错误→失败不降级。
+6. **Q-G6（资源）**：1 Gbps 下 QUIC 发送端不超过单核；峰值内存含 QUIC
+   缓冲后不超过 `--memory-limit`。
+
+### 10.1 测试矩阵
+
+- server `tcp` + client `tcp`。
+- server `quic` + client `quic`。
+- server `both` + client `auto`：
+  - QUIC 握手 RTT 高 → QUIC；
+  - RTT 低 → TCP；
+  - 握手超时 → TCP；
+  - 证书指纹错误 → 失败；
+  - QUIC 初始化失败 → `ready` 无 quic，TCP。
+- `auto` + BBR 可用：server 以 `tcp` 启动，确认未创建 UDP/证书。
+- `server quic` 初始化失败：启动错误，无 TCP 静默降级。
+- QUIC 传输不建立 TCP 数据连接；TCP 传输不建立 UDP/QUIC endpoint。
+- QUIC/TCP 交叉续传、kill -9、SHA-256、无 sidecar 残留。
+- 容器 NAT 环境补 UDP DNAT/防火墙验证。
+
+## 11. 实施阶段
+
+### Q0 栈验证（已完成，2026-12-12）
+
+1. 在 `prototypes` 增加 quinn/rustls/ring/rcgen/tokio 依赖和 `m9`
+   feature；Q0 不动 `crates/qsync`，避免把未验证的栈带入生产。
+2. 用 `musl-gcc` 构建 `x86_64-unknown-linux-musl` 静态二进制。
+3. 在目标老内核上运行 loopback 1 GiB；确认 ring/quinn 兼容 3.10。
+4. 用 netem 复测 1 Gbps、100 ms、0.1% 丢包：quinn BBR vs TCP+CUBIC，
+   记录吞吐、CPU、内存。
+5. 对比 quinn BBR 与 kernel BBR，判断 Q-G2 预期。
+6. 输出 Q0 报告；不通过则停止或重新评估 quiche。
+
+结果：全部通过，进入 Q1。代码位于
+`prototypes/src/bin/m9_quic.rs`（feature `m9`），实验入口为
+`experiments/scripts/run_m9_q0.py`；报告见
+[`experiments/reports/m9-q0.md`](../experiments/reports/m9-q0.md)。
+
+### Q1 数据面抽象
+
+状态：已完成（2026-12-12）。
+
+1. 在 `qsync-core` 引入 `DataStream`、`send_streams`、`run_streams`。
+2. 把 sender/receiver worker 泛化为 `Read + Write`；TCP adapter 保持现有
+   行为。
+3. 保留所有现有测试，补通用传输测试和 TCP 吞吐回归检查。
+4. 本阶段不改变 CLI、控制协议或用户可见行为。
+
+### Q2 显式 QUIC
+
+状态：已完成（2026-12-13）。
+
+1. 控制协议升到 v2：`ready` 的 `tcp_port`/`quic`，`file_info.transport`。
+2. server 实现 `--transport tcp|quic|both` 和三种启动路径。
+3. client 实现 `--protocol quic`：握手、证书 pin、N 条 stream。
+4. 实现 QUIC 连接/stream 的阻塞适配器和取消路径。
+5. loopback、1 GiB、kill -9、交叉续传测试。
+6. 此时 `auto` 尚未启用，只验证显式 QUIC。
+
+实现说明：`quic.rs` 用多线程 tokio runtime + `Handle::block_on` 做阻塞
+适配；证书 pin 失败直接报错。自动化覆盖 IPv4/IPv6 loopback、blake3、
+从已有 meta 交叉续传和证书 pin 单测；手工验证 1 GiB loopback（release
+musl、本机 Docker：4 MiB chunk 174.6 MiB/s，16 MiB chunk 110.2 MiB/s）
+和 kill -9 后 16 个 chunk 续传。loopback 数字只证明功能与大致带宽，Q4
+必须用真实 WAN、产品 chunk 映射和默认参数重测。`--transport both` 的
+自动选择留到 Q3。
+
+### Q3 auto 策略
+
+1. 实现本机 BBR 探测和 server 模式映射。
+2. 实现 `both` 下的 QUIC 握手 RTT 门槛、丢包信号和 TCP 回退。
+3. 实现证书错误不回退、显式 quic 不降级。
+4. 更新 CLI 帮助、用户指南、防火墙说明和安全边界。
+5. 补选择策略和故障测试。
+
+### Q4 WAN 矩阵与发布
+
+1. 用真实产品二进制重跑 M8 矩阵：老内核、新内核、LAN、0.1%/1%/突发丢包、
+   1/10 GiB。
+2. 补容器 NAT/防火墙 UDP 验证。
+3. CI/release 构建加入 `musl-gcc`；确认静态二进制可在目标环境运行。
+4. 记录二进制大小、CPU、内存和第三方许可证。
+5. 完成 M9 报告和路线图决策记录。
+
+## 12. 风险与开放项
+
+- **quinn BBR 性能**：老内核 10 GiB 106.3 MiB/s vs TCP+CUBIC 7.5，
+  满足 Q-G1；新内核 10 GiB 为 TCP+BBR 的 82.6%（1 GiB 86.2%），
+  未达 Q-G2 的 85%。主要风险是 1 Gbps 附近老内核发送端接近单核，
+  以及新内核显式 QUIC 的平替比例不足；Q-G6/Q4 必须复核。
+- **单连接多 stream vs N 条 TCP 连接**：共享拥塞控制可能改变丢包响应；
+  Q4 若 Q-G2 差距明显，再评估 N 条 QUIC 连接或多连接混合。
+- **用户态 CPU**：1 Gbps 下可能接近单核，老内核尤其明显；10 Gbps 不在
+  本设计范围。
+- **async/阻塞桥接**：`Handle::block_on` 逐次驱动读写，取消路径必须避免
+  死锁；需要 stress 测试（Q4）。
+- **中间盒**：UDP QoS/阻断、NAT 超时、PMTU 只做基础回退；真实 WAN 仍需
+  部署验证。
+- **构建与许可证**：ring 的 musl C 工具链、BSD-3-Clause BBR 文件的
+  NOTICE、二进制大小。
+- **RTT 门槛**：10 ms 是初始值；低 RTT 高丢包路径可能误判，保留显式
+  `--protocol quic` 覆盖，Q4 根据数据调整。
+- **流控窗口**：连接/stream 窗口和 socket buffer 需要实测，不能照搬 M8
+  原型的 256 MiB。
+- **协议 v2 破坏性变更**：当前无部署，接受；版本不匹配按退出码 9。
+
+## 13. 决策记录
+
+- **2026-12-12**：QUIC 数据面定位为老内核/无 BBR 发送端的条件化 WAN 路径；
+  新内核和 LAN 继续 TCP+BBR。
+- **2026-12-12**：server 使用 `--transport tcp|quic|both`；client 使用
+  `--protocol tcp|quic|auto`；不做旧/新兼容。
+- **2026-12-12**：`auto` 在启动 server 前探测本机 BBR；可用走 TCP，不可用
+  启动 both；both 下用 QUIC 握手 RTT（≥10 ms 或握手丢包）选择 QUIC。
+- **2026-12-12**：控制协议升 v2；`ready` 报告 `tcp_port`/`quic`，
+  `file_info` 带 `transport`；删除按需协商消息。
+- **2026-12-12**：数据面映射为一条 QUIC 连接 × N 条双向 stream，stream
+  等价原 TCP 连接，整 chunk 绑定，帧/AUTH/ACK/checkpoint 不变。
+- **2026-12-12**：TLS 使用每次启动的临时自签证书，BLAKE3 指纹经 SSH 下发
+  并 pin；ALPN `qsync/1`；不做 0-RTT/迁移。
+- **2026-12-12**：技术栈选 quinn 0.11（BBRv1）+ rustls/ring + rcgen；
+  Q0 验证不通过则停止或重新评估。
+- **2026-12-12**：Q0 通过。静态 musl 在 3.10 运行；老内核 10 GiB
+  QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；新内核 10 GiB
+  QUIC 为 TCP+BBR 的 82.6%（1 GiB 86.2%），未达 Q-G2 的 85% 目标，
+  但不阻塞 M9——新内核 `auto` 仍选 TCP。继续 Q1；CPU 在 1 Gbps 附近
+  接近单核，Q-G6 和 Q4 必须复核。
+- **2026-12-12**：Q1 完成。`qsync-core` 引入 `DataStream`、
+  `send_streams()`、`run_streams()`；sender/receiver worker 泛化为
+  `Read + Write`，TCP adapter 保持现有行为；CLI、控制协议和用户可见
+  行为不变。现有测试全部通过，新增非 TCP 通用传输测试和 TCP 吞吐回归
+  检查。
+- **2026-12-13**：Q2 完成。控制协议 v2；server `--transport
+  tcp|quic|both`；client `--protocol tcp|quic`；`quic.rs` 用 quinn
+  0.11 + 多线程 tokio runtime + `Handle::block_on` 做阻塞适配；证书
+  BLAKE3 pin、ALPN `qsync/1`、显式 BBR。自动化覆盖 IPv4/IPv6
+  loopback、blake3、已有 meta 续传和证书 pin 单测；手工验证 1 GiB
+  loopback 和 kill -9 后 16 chunk 续传。`auto` 与 `both` 自动选择留到
+  Q3。
+
+## 14. 参考
+
+- [M8 QUIC 评估报告](../experiments/reports/m8-quic.md)
+- [M9 Q0 quinn 栈验证报告](../experiments/reports/m9-q0.md)
+- [路线图](roadmap.md) §9
+- [v0.1 实现规格](v0.1-implementation-spec.md)
+- quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>
+- quinn 0.11 features：<https://raw.githubusercontent.com/quinn-rs/quinn/quinn-0.11.12/quinn/Cargo.toml>
+- rcgen 0.13 默认 ring：<https://docs.rs/crate/rcgen/0.13.1/source/Cargo.toml>

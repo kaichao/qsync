@@ -11,13 +11,14 @@ use qsync_core::config::{
     CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
 };
 use qsync_core::protocol::control::{
-    ControlMessage, PROTOCOL_VERSION, TOKEN_BYTES, TRANSFER_ID_BYTES,
+    ControlMessage, PROTOCOL_VERSION, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
 };
 use qsync_core::resource::MemoryBudget;
-use qsync_core::transfer::sender::{Progress, SenderOptions, send};
+use qsync_core::transfer::sender::{Progress, SenderOptions, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{SendArgs, parse_size};
+use crate::quic;
 use crate::session::ControlChannel;
 use crate::ssh::{RemoteServerOptions, parse_destination, remote_command};
 
@@ -26,7 +27,7 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 pub fn run(args: SendArgs) -> Result<()> {
-    validate_args(&args)?;
+    let transport = validate_args(&args)?;
     let remote = parse_destination(&args.destination)?;
 
     let metadata = fs::metadata(&args.source).map_err(|err| {
@@ -43,6 +44,7 @@ pub fn run(args: SendArgs) -> Result<()> {
 
     let command = remote_command(RemoteServerOptions {
         remote_bin: &args.remote_bin,
+        transport,
         port_range: args.port_range.as_deref(),
         verbose: args.verbose,
         checkpoint_bytes: args.checkpoint_bytes,
@@ -55,23 +57,43 @@ pub fn run(args: SendArgs) -> Result<()> {
         QsyncError::DataConnection(message) => QsyncError::Ssh(message),
         other => other,
     })?;
-    let (port, token, protocol) = match ready {
+    let (tcp_port, quic, token) = match ready {
         ControlMessage::Ready {
-            port,
-            token,
             protocol,
-        } => (port, token, protocol),
+            token,
+            tcp_port,
+            quic,
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                return Err(QsyncError::Incompatible(format!(
+                    "server control protocol {protocol}"
+                )));
+            }
+            (tcp_port, quic, token)
+        }
+        ControlMessage::Error { code, message } => {
+            return Err(QsyncError::from_code(code, message));
+        }
         other => return Err(unexpected("ready", &other)),
     };
-    if protocol != PROTOCOL_VERSION {
-        return Err(QsyncError::Incompatible(format!(
-            "server control protocol {protocol}"
-        )));
-    }
     let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
+    match transport {
+        Transport::Tcp if tcp_port.is_none() => {
+            return Err(QsyncError::Protocol(
+                "server did not offer tcp transport".into(),
+            ));
+        }
+        Transport::Quic if quic.is_none() => {
+            return Err(QsyncError::Protocol(
+                "server did not offer quic transport".into(),
+            ));
+        }
+        _ => {}
+    }
 
     channel.send(&ControlMessage::FileInfo {
         protocol: PROTOCOL_VERSION,
+        transport,
         dest_path: remote.path.clone(),
         overwrite: args.overwrite,
         file_size,
@@ -108,38 +130,60 @@ pub fn run(args: SendArgs) -> Result<()> {
         return Ok(());
     }
 
-    let streams = connect_streams(
-        &remote.connect_host,
-        port,
-        args.parallel,
-        args.connect_timeout,
-    )?;
     let progress = Arc::new(Progress::default());
     let resumed_bytes = completed_bytes(&bitmap, chunk_size, file_size);
     let (stop_tx, progress_thread) =
         spawn_progress(Arc::clone(&progress), file_size, resumed_bytes);
 
-    let send_result = send(
-        SenderOptions {
-            source: args.source.clone(),
-            expected_source: source,
-            chunk_size,
-            parallel: args.parallel,
-            inflight: args.inflight_chunks,
-            resume_bitmap: bitmap,
-            transfer_id,
-            token,
-            progress: Some(Arc::clone(&progress)),
-            blake3: args.blake3,
-        },
-        streams,
-    );
+    let options = SenderOptions {
+        source: args.source.clone(),
+        expected_source: source,
+        chunk_size,
+        parallel: args.parallel,
+        inflight: args.inflight_chunks,
+        resume_bitmap: bitmap,
+        transfer_id,
+        token,
+        progress: Some(Arc::clone(&progress)),
+        blake3: args.blake3,
+    };
+    let mut session = None;
+    let send_result = match transport {
+        Transport::Tcp => {
+            let port = tcp_port
+                .ok_or_else(|| QsyncError::Protocol("server did not offer a tcp port".into()))?;
+            let streams = connect_streams(
+                &remote.connect_host,
+                port,
+                args.parallel,
+                args.connect_timeout,
+            )?;
+            send(options, streams)
+        }
+        Transport::Quic => {
+            let info = quic
+                .as_ref()
+                .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
+            let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+            let (streams, accepted) = quic::connect(
+                &remote.connect_host,
+                info.port,
+                cert_hash,
+                args.parallel,
+                args.connect_timeout,
+                args.idle_timeout,
+            )?;
+            session = Some(accepted);
+            send_streams(options, streams)
+        }
+    };
     let _ = stop_tx.send(());
     let _ = progress_thread.join();
     let stats = send_result?;
 
     channel.send(&ControlMessage::Finish)?;
     finish_result(&mut channel)?;
+    drop(session);
     if let Some(hash) = stats.blake3 {
         println!("{hash}  {}", args.source.display());
     }
@@ -291,17 +335,21 @@ fn finish_result(channel: &mut ControlChannel) -> Result<()> {
     channel.finish()
 }
 
-fn validate_args(args: &SendArgs) -> Result<()> {
+fn validate_args(args: &SendArgs) -> Result<Transport> {
     if args.encrypt != "off" {
         return Err(QsyncError::Config(
             "v0.1 only supports --encrypt off".into(),
         ));
     }
-    if args.protocol != "tcp" {
-        return Err(QsyncError::Config(
-            "v0.1 only supports --protocol tcp".into(),
-        ));
-    }
+    let transport = match args.protocol.as_str() {
+        "tcp" => Transport::Tcp,
+        "quic" => Transport::Quic,
+        other => {
+            return Err(QsyncError::Config(format!(
+                "unsupported --protocol {other:?}; expected tcp or quic"
+            )));
+        }
+    };
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -320,14 +368,18 @@ fn validate_args(args: &SendArgs) -> Result<()> {
         ));
     }
     let memory_limit = parse_memory_limit(&args.memory_limit)?;
-    let budget = MemoryBudget::detect(memory_limit, args.parallel)?;
+    let extra = match transport {
+        Transport::Quic => qsync_core::resource::quic_overhead(args.parallel),
+        Transport::Tcp => 0,
+    };
+    let budget = MemoryBudget::detect_with_extra(memory_limit, args.parallel, extra)?;
     tracing::debug!(
         available = budget.available,
         budget = budget.budget,
         required = budget.required,
         "memory budget"
     );
-    Ok(())
+    Ok(transport)
 }
 
 fn parse_memory_limit(value: &str) -> Result<Option<u64>> {

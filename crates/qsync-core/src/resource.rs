@@ -10,8 +10,17 @@ use crate::error::{QsyncError, Result};
 
 /// Fixed process overhead assumed by the budget check.
 pub const FIXED_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
+/// Conservative QUIC connection-level buffer estimate (receive + send windows).
+pub const QUIC_CONNECTION_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Conservative QUIC per-stream receive-window estimate.
+pub const QUIC_STREAM_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
 /// `MemAvailable` is divided by this value to obtain the 20% budget.
 const MEMORY_RATIO_DIVISOR: u64 = 5;
+
+/// Extra process memory assumed for a QUIC data plane.
+pub fn quic_overhead(parallel: usize) -> u64 {
+    QUIC_CONNECTION_OVERHEAD_BYTES + parallel as u64 * QUIC_STREAM_OVERHEAD_BYTES
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryBudget {
@@ -24,8 +33,14 @@ impl MemoryBudget {
     /// Read `MemAvailable`, apply the 20% / 1 GiB cap, and check that the
     /// configured number of parallel connections fits.
     pub fn detect(user_limit: Option<u64>, parallel: usize) -> Result<Self> {
+        Self::detect_with_extra(user_limit, parallel, 0)
+    }
+
+    /// Like [`detect`](Self::detect), with additional fixed bytes reserved for
+    /// transport-specific buffers.
+    pub fn detect_with_extra(user_limit: Option<u64>, parallel: usize, extra: u64) -> Result<Self> {
         let available = read_mem_available()?;
-        Self::from_available(user_limit, parallel, available)
+        Self::from_available_with_extra(user_limit, parallel, available, extra)
     }
 
     /// Pure budget calculation, separated from `/proc/meminfo` for tests.
@@ -34,10 +49,19 @@ impl MemoryBudget {
         parallel: usize,
         available: u64,
     ) -> Result<Self> {
+        Self::from_available_with_extra(user_limit, parallel, available, 0)
+    }
+
+    fn from_available_with_extra(
+        user_limit: Option<u64>,
+        parallel: usize,
+        available: u64,
+        extra: u64,
+    ) -> Result<Self> {
         let automatic = (available / MEMORY_RATIO_DIVISOR).min(DEFAULT_MEMORY_CAP as u64);
         let budget = user_limit.map_or(automatic, |limit| limit.min(automatic));
         let per_worker = (DEFAULT_BUFFER_SIZE + DEFAULT_READ_BUFFER_SIZE) as u64;
-        let required = parallel as u64 * per_worker + FIXED_OVERHEAD_BYTES;
+        let required = parallel as u64 * per_worker + FIXED_OVERHEAD_BYTES + extra;
         if required > budget {
             let hint = if user_limit.is_some_and(|limit| limit < automatic) {
                 "raise --memory-limit"
@@ -96,6 +120,15 @@ fn parse_mem_available(meminfo: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_overhead_scales_with_streams() {
+        assert_eq!(quic_overhead(0), QUIC_CONNECTION_OVERHEAD_BYTES);
+        assert_eq!(
+            quic_overhead(8),
+            QUIC_CONNECTION_OVERHEAD_BYTES + 8 * QUIC_STREAM_OVERHEAD_BYTES
+        );
+    }
 
     #[test]
     fn auto_budget_uses_twenty_percent() {

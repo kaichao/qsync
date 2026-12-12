@@ -2,7 +2,9 @@
 
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M6 已完成；v0.1.0
 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）完成；M8 QUIC 评估完成
-（结论：仅老内核 WAN 条件化候选，目标平台继续 TCP+BBR）。v0.1.1 增加最小
+（结论：仅老内核 WAN 条件化候选，目标平台继续 TCP+BBR）；M9 QUIC 数据面
+设计完成，Q0 栈验证通过（2026-12-12；Q-G2 10 GiB 82.6% 未达 85%，
+非阻塞）；Q1 数据面抽象、Q2 显式 QUIC 完成，待 Q3。v0.1.1 增加最小
 进度行和 IPv4/IPv6 双栈监听。
 
 ## 建议阅读顺序
@@ -25,6 +27,13 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
     MASQUERADE 和端口白名单验证。
 13. [M7 WAN 报告](../experiments/reports/m7-wan.md)：高延时/丢包下 CUBIC 与
     BBR 对比，以及 QUIC 评估。
+14. [M9 Q0 报告](../experiments/reports/m9-q0.md)：quinn 静态 musl、
+    老内核/新内核 WAN 筛选和 10 GiB 决定性单元。
+
+## 设计与计划
+
+- [QUIC 数据面设计与实施计划](quic-data-plane.md)：M9 的 CLI、控制协议
+  v2、传输映射、TLS、阶段和验收标准。
 
 ## 背景
 
@@ -53,6 +62,7 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
+| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0 通过（Q-G2 10G 82.6%），Q1/Q2 完成，待 Q3 |
 
 ## 实验报告
 
@@ -65,6 +75,7 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
 - [M5 NAT and firewall validation](../experiments/reports/m5-nat.md)
 - [M7 WAN baseline (CUBIC vs BBR)](../experiments/reports/m7-wan.md)
 - [M8 QUIC vs TCP data plane](../experiments/reports/m8-quic.md)
+- [M9 Q0 quinn stack validation](../experiments/reports/m9-q0.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

@@ -1,8 +1,9 @@
 //! qsync data-plane core.
 //!
 //! This crate is deliberately transport- and CLI-agnostic. It owns chunk math,
-//! scheduling, framing, checkpoint/meta handling, file I/O and the TCP data
-//! plane. SSH, CLI parsing and process lifecycle live in the `qsync` binary.
+//! scheduling, framing, checkpoint/meta handling, file I/O and the blocking
+//! data plane. SSH, CLI parsing and process lifecycle live in the `qsync`
+//! binary.
 
 pub mod buffer;
 pub mod checkpoint;
@@ -23,6 +24,6 @@ pub use config::TransferConfig;
 pub use error::{ErrorCode, QsyncError, Result};
 pub use summary::Blake3Summary;
 pub use transfer::{
-    Progress, Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats, SenderOptions, SenderStats,
-    send,
+    DataStream, Progress, Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats, SenderOptions,
+    SenderStats, send, send_streams,
 };
