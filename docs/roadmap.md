@@ -1,6 +1,7 @@
 # qsync 路线图与决策记录
 
-> 状态：M1～M6 已完成；v0.1.0 已发布；M7 WAN 实验（CUBIC vs BBR）完成。
+> 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
+> 完成。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -277,6 +278,8 @@ required > budget => 退出码 2
   `IPV6_V6ONLY=0` 的 `[::]` socket，IPv6 不可用时回退 `0.0.0.0`。
 - **2026-12-12**：v0.1.0 发布产物为静态 musl tarball + `SHA256SUMS`；不发布
   registry 镜像。
+- **2026-12-12**：v0.1.1 发布进度行和 IPv4/IPv6 双栈监听；控制协议版本不变，
+  产物仍为静态 musl tarball + `SHA256SUMS`。
 - **2026-12-12**：WAN 高延时/丢包场景要求发送端内核 >= 4.9 并启用 BBR；
   10 GiB、100 ms、0.1% 丢包实测 BBR 105.6 MiB/s（1 Gbps 上限的 93%），
   CUBIC 7.4 MiB/s。见 `experiments/reports/m7-wan.md`。

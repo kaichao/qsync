@@ -56,7 +56,7 @@ sender 容器                                receiver
 从发布 tarball 安装（推荐）：
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"

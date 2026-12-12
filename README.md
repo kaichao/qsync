@@ -3,8 +3,8 @@
 单文件、高吞吐、可断点续传的点对点文件传输工具。目标文件 10 GB 以上，Linux，
 可信局域网明文 TCP。
 
-当前状态：v0.1.0 已发布；静态 musl 产物和 SHA-256 见 GitHub Release。开发分支
-已加入传输进度行和 IPv4/IPv6 双栈监听，计划随 v0.1.1 发布。
+当前状态：v0.1.1 已发布；静态 musl 产物和 SHA-256 见 GitHub Release。本版新增
+传输进度行和 IPv4/IPv6 双栈监听。
 高延时 WAN 要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）。
 物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
@@ -20,7 +20,7 @@ qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行�
 从 GitHub Release 下载静态 musl 二进制：
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"
@@ -30,7 +30,7 @@ install -m 0755 qsync /usr/local/bin/qsync
 ```
 
 发送端和接收端应使用相同版本。产物说明和校验方式见
-[v0.1.0 发布说明](docs/release-notes-v0.1.0.md)。
+[v0.1.1 发布说明](docs/release-notes-v0.1.1.md)。
 
 ## 快速开始（容器优先）
 

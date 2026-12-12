@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "qsync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "hex",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "qsync-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "hex",

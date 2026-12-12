@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./scripts/build-release.sh
-#   QSYNC_VERSION=0.1.0 ./scripts/build-release.sh
+#   QSYNC_VERSION=0.1.1 ./scripts/build-release.sh
 #
 # Requires Rust 1.100.1 and the x86_64-unknown-linux-musl target. In an
 # environment without Rust, run it inside the project builder image:
@@ -39,7 +39,7 @@ rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR/stage/docs"
 install -m 0755 "$BIN" "$DIST_DIR/stage/qsync"
 cp LICENSE-MIT README.md "$DIST_DIR/stage/"
-cp docs/user-guide.md docs/release-notes-v0.1.0.md "$DIST_DIR/stage/docs/"
+cp docs/user-guide.md "docs/release-notes-v${VERSION}.md" "$DIST_DIR/stage/docs/"
 
 tar -C "$DIST_DIR/stage" -czf "$DIST_DIR/${NAME}.tar.gz" \
     qsync LICENSE-MIT README.md docs

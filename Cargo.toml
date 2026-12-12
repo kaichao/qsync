@@ -4,7 +4,7 @@ members = ["crates/qsync-core", "crates/qsync", "prototypes"]
 default-members = ["crates/qsync-core", "crates/qsync"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
