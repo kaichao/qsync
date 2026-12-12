@@ -4,6 +4,7 @@
 可信局域网明文 TCP。
 
 当前状态：v0.1.0 已发布；静态 musl 产物和 SHA-256 见 GitHub Release。
+高延时 WAN 要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）。
 物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。

@@ -274,6 +274,24 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 或 CPU 可能先成为瓶颈。`--memory-limit` 是预算上限，不是缓存大小；实际内存
 主要由 `--parallel` 决定。
 
+高延时 WAN（RTT 50 ms 以上、有随机丢包）：
+
+- 发送端内核必须 >= 4.9 并启用 BBR；Rocky Linux 9+ 默认满足。CentOS 7
+  （3.10）没有 BBR，elrepo 也已停止为 el7 构建新内核。
+- 启用方式：
+
+  ```bash
+  sysctl -w net.ipv4.tcp_congestion_control=bbr
+  # 持久化：写入 /etc/sysctl.d/90-qsync-bbr.conf
+  ```
+
+- 实测（1 Gbps、100 ms RTT、0.1% 丢包、10 GiB）：BBR 105.6 MiB/s，CUBIC
+  只有 7.4 MiB/s；1% 丢包下差距更大。多流并行无法弥补 CUBIC 的丢包退化。
+  见 [M7 报告](../experiments/reports/m7-wan.md)。
+- WAN 不可信网络需要加密时，用 WireGuard 或 SSH 隧道承载；qsync v0.1
+  数据面本身不加密。
+- QUIC 暂不引入：TCP+BBR 已接近链路上限，触发条件见路线图。
+
 ## 10. 命令行参数
 
 ### `qsync send`

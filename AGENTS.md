@@ -35,6 +35,8 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 
 - 只传单个普通文件；不做目录、多文件、递归同步、压缩、去重或增量差异。
 - v0.1 数据面是可信局域网内的明文 TCP（IPv4-only）；不做 TLS、QUIC、加密。
+- WAN 部署要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
+  不作为 WAN 目标平台。
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
@@ -90,6 +92,8 @@ M4/M5 已知限制：
   `libc::renameat2`，否则老 glibc/musl 链接失败。
 - 每 chunk 阻塞 ACK 的提交模型在容器基线上未显示为 10 GiB 瓶颈；物理网卡上再
   评估批量 ACK。
+- 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
+  WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 
 ## 4. 构建与测试
 

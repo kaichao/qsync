@@ -1,7 +1,7 @@
 # qsync 文档索引
 
-qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M5 已完成；M6 发布
-闭环完成，v0.1.0 已发布。
+qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M6 已完成；v0.1.0
+已发布；M7 WAN 实验（CUBIC vs BBR）完成。
 
 ## 建议阅读顺序
 
@@ -21,6 +21,8 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
     对比和静态 musl。
 12. [M5 NAT/防火墙报告](../experiments/reports/m5-nat.md)：三容器 DNAT/
     MASQUERADE 和端口白名单验证。
+13. [M7 WAN 报告](../experiments/reports/m7-wan.md)：高延时/丢包下 CUBIC 与
+    BBR 对比，以及 QUIC 评估。
 
 ## 背景
 
@@ -57,6 +59,7 @@ qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～
 - [M5 real-SSH container baseline](../experiments/reports/m5-baseline.md)
 - [M5 physical 10GE baseline](../experiments/reports/m5-physical.md)
 - [M5 NAT and firewall validation](../experiments/reports/m5-nat.md)
+- [M7 WAN baseline (CUBIC vs BBR)](../experiments/reports/m7-wan.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。
