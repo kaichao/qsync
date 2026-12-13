@@ -231,7 +231,8 @@ stderr，stdout 只有摘要行。
 
 限制：
 
-- 要求 `--chunk-size` 是 2 的幂（4/8/16/32/64 MiB；默认 16MiB），否则退出码 2。
+- 要求 `--chunk-size` 是 2 的幂（4/8/16/32/64 MiB；默认 TCP 16 MiB、
+  QUIC 8 MiB），否则退出码 2。
 - 发送端每个 chunk 会多算一次 BLAKE3；BLAKE3 吞吐远高于数据面带宽，实测未
   观察到明显退化。
 - 续传时已提交的 chunk 不重传，但会由后台线程读取并计入摘要；摘要始终覆盖
@@ -315,10 +316,40 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 默认值适合大多数 10 GE 以内场景：
 
 - `--parallel 8`
-- `--chunk-size 16MiB`
-- `--inflight-chunks 2`
-- `--checkpoint-bytes 256MiB`、`--checkpoint-interval 2s`
+- `--chunk-size`：TCP 默认 16 MiB，QUIC 默认 8 MiB
+- `--inflight-chunks`：TCP 默认 2，QUIC 默认 1
+- `--checkpoint-bytes 16MiB`、`--checkpoint-interval 100ms`
 - `--connect-timeout 10s`、`--idle-timeout 60s`
+
+chunk 和 inflight 的默认值随数据面 transport 变化，只有用户没有显式传参时
+才按 transport 取值。QUIC 的 8 MiB chunk 与 8 MiB stream window 对齐，
+inflight 1 避免每个 stream 堆积未提交 chunk；10 GiB WAN（100 ms/0.1%）
+实测 101.2 MiB/s，为 TCP+BBR 的 91.8%，详见
+[M9 Q5 报告](../experiments/reports/m9-q5.md)。显式传入的
+`--chunk-size`/`--inflight-chunks` 始终优先。
+
+checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
+QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
+提交，吞吐明显下降。TCP 和磁盘目标已实测无回退，见
+[M9 Q5 报告](../experiments/reports/m9-q5.md)。
+
+25GE/40GE/100GE 不能只调大 `--checkpoint-interval`。两个阈值谁先到谁触发：
+10GE TCP 下 16 MiB 约每 15 ms 就触发一次，100 ms 上限根本不会生效；链路
+越快，16 MiB 触发越频繁。高速链路应优先提高 `--checkpoint-bytes`，再按
+`fdatasync` 延迟和崩溃恢复重复量微调：
+
+| 链路 | 起始 `--checkpoint-bytes` | `--checkpoint-interval` |
+|---|---:|---:|
+| 10GE | 16 MiB | 100 ms |
+| 25GE | 64 MiB | 100 ms |
+| 40GE | 128 MiB | 100 ms |
+| 100GE | 512 MiB–1 GiB | 100 ms |
+
+这些只是起点，必须用目标磁盘/NVMe 的 `fdatasync` 延迟和实际吞吐验证。
+100GE 下每 chunk 持久化后再 `ACK_COMMIT` 的模型本身可能成为瓶颈，需要
+批量提交、解耦“已接收/已持久化”两级 ACK 或多连接，单改默认值不够。
+另外单条 QUIC 连接在当前 CPU 上约 210 MiB/s，25GE 以上 LAN 应继续用
+TCP 多连接；`auto` 在 BBR 可用时本来就会选 TCP。
 
 参考结果：
 
@@ -370,11 +401,11 @@ qsync send <source> <user@host:path> [options]
 | 参数 | 说明 | 默认/范围 |
 |---|---|---|
 | `--parallel N` | 并行连接数；QUIC 下为 stream 数 | 8，1～32 |
-| `--chunk-size SIZE` | chunk 大小 | 16 MiB，4～64 MiB，1 MiB 对齐 |
+| `--chunk-size SIZE` | chunk 大小 | TCP 16 MiB / QUIC 8 MiB，4～64 MiB，1 MiB 对齐 |
 | `--memory-limit auto\|SIZE` | 内存预算上限 | auto；auto 为 `min(MemAvailable×20%, 1 GiB)` |
-| `--checkpoint-bytes SIZE` | 接收端 checkpoint 字节阈值 | 256 MiB |
-| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 2 s |
-| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | 2，1～8 |
+| `--checkpoint-bytes SIZE` | 接收端 checkpoint 字节阈值 | 16 MiB |
+| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 100 ms |
+| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 |
 | `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s |
 | `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
 | `--port-range A-B` | 数据端口范围 | 临时端口 |

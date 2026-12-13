@@ -30,12 +30,20 @@
 - release/CI 构建安装 `musl-tools` 并显式使用 `musl-gcc`；CI 增加静态
   musl 构建和 `NEEDED` 检查。发布 tarball 增加
   `THIRD_PARTY_LICENSES.md`，包含 quinn-proto BBR 代码的 BSD 声明。
+- checkpoint 默认值从 256 MiB/2 s 降到 16 MiB/100 ms，缩短
+  `ACK_COMMIT` 等待，修复 QUIC 多 stream 下的组提交屏障。Q5 复测：
+  Q-G1 108.6 vs TCP+CUBIC 7.9 MiB/s（13.7×）。见
+  `experiments/reports/m9-q5.md`。
+- 未显式指定时，QUIC 的 `--chunk-size` 默认 8 MiB、`--inflight-chunks`
+  默认 1；TCP 仍为 16 MiB/2。默认值 10 GiB 复验 QUIC 101.2 vs TCP+BBR
+  110.3 MiB/s（91.8%），Q-G2 通过；LAN 205.7，老内核 WAN 95.0 且
+  正确选 QUIC，无回退。
 
 ### 已知限制
 
-- 显式 QUIC 在新内核和 10GE LAN 上明显低于 TCP（10 GiB 新内核约
-  53.8% TCP+BBR；10GE LAN 约 64.5 vs 1105 MiB/s）。默认 `auto` 在这些
-  场景仍选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端。
+- 显式 QUIC 在新内核和 10GE LAN 上仍低于 TCP（P1 后 10 GiB 新内核约
+  91.8% TCP+BBR；10GE LAN 约 200 vs 1121 MiB/s）。默认 `auto` 在
+  这些场景仍选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端。
 
 ### 安全
 

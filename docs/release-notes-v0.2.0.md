@@ -78,16 +78,22 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
   `--protocol quic`，或用 VPN/受控隧道承载整个连接。
 - SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
 
-## Q4 实测摘要
+## Q4/Q5 实测摘要
 
 完整矩阵、NAT/防火墙和 loopback 结果见
-[M9 Q4 报告](../experiments/reports/m9-q4.md)。
+[M9 Q4 报告](../experiments/reports/m9-q4.md) 和
+[M9 Q5 报告](../experiments/reports/m9-q5.md)。
 
 - 老内核发送端（3.10，无 BBR）1 Gbps/100 ms/0.1% 下 QUIC 明显高于
-  TCP+CUBIC；10 GiB 为 53.4 vs 7.2 MiB/s（7.4×），Q-G1 通过，SHA 一致。
-- 新内核发送端（5.4，BBR）10 GiB 下 QUIC 56.6 MiB/s vs TCP+BBR
-  105.2 MiB/s（53.8%），低于 Q-G2 的 85% 目标；`auto` 保持 TCP+BBR，
-  显式 `--protocol quic` 会得到更低吞吐。
+  TCP+CUBIC；Q5/P1 同二进制 10 GiB 为 108.6 vs 7.9 MiB/s（13.7×），Q-G1
+  通过，SHA 一致。
+- Q5 把 checkpoint 默认改为 16 MiB/100 ms，Q4 的组提交屏障修复后
+  新内核 10 GiB QUIC 从 56.6 提升到 90.7 MiB/s（82.2%）。
+- P1 把 QUIC 默认 chunk/inflight 设为 8 MiB/1（TCP 不变），10 GiB
+  默认值复验 QUIC 101.2 vs TCP+BBR 110.3 MiB/s（91.8%），Q-G2 通过；
+  LAN 205.7，老内核 WAN 95.0 且 CPU 89–92%。
+- 新内核 `auto` 保持 TCP+BBR；显式 `--protocol quic` 现在默认使用
+  8 MiB chunk、inflight 1，显式传参仍优先。
 - 1% 丢包 1 GiB：老内核 QUIC 51.0 vs TCP 1.7 MiB/s（30×）；新内核
   QUIC 52.8 vs TCP 82.2。突发丢包：新内核 QUIC 51.2 vs TCP 70.5；
   老内核 QUIC 47.7 vs TCP 1.2（40×）。
@@ -99,8 +105,9 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 - Linux x86_64，静态 musl 二进制；控制面使用外部 OpenSSH。
 - 只传单个普通文件；不支持目录、多文件、压缩、去重、增量同步。
 - 不支持自动重连、NAT 穿透、常驻 server、多传输复用或 `qsync receive`。
-- 新内核显式 QUIC 尚未达到 TCP+BBR 的 Q-G2 85% 目标；`auto` 不受影响。
-- 10GE LAN 上显式 QUIC 约 64.5 MiB/s，TCP 约 1105 MiB/s；LAN 的 `auto`
+- 新内核显式 QUIC 在 P1 默认参数下达到 TCP+BBR 的 91.8%（10 GiB），
+  通过 Q-G2 85% 目标；绝对吞吐仍低于 TCP，`auto` 保持 TCP+BBR。
+- 10GE LAN 上显式 QUIC 约 200 MiB/s，TCP 约 1121 MiB/s；LAN 的 `auto`
   选择 TCP，不要用显式 QUIC 跑高速 LAN。
 - 老内核 1 Gbps 满速时 QUIC 发送端 CPU 余量不足，目标部署应低于 1 Gbps
   或先做 CPU/窗口调优。

@@ -2,8 +2,11 @@
 
 > 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12）；Q1 数据面
 > 抽象、Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
-> （2026-12-13）。Q-G1 通过；Q-G2 产品路径 53.8%，未达 85% 但非阻塞；
-> 慢因见 §12.1。
+> （2026-12-13）。Q5 把 checkpoint 默认改为 16 MiB/100 ms（2026-12-13）：
+> Q-G1 通过（108.6 vs 7.9 MiB/s，13.7×）；P1 把 QUIC 默认 chunk/inflight
+> 改为 8 MiB/1 后，10 GiB Q-G2 达到 91.8%（101.2 vs TCP+BBR 110.3），
+> 默认参数通过 85% 门槛。剩余问题与 P2+ 方向见 §12.2 和
+> [Q5 报告](../experiments/reports/m9-q5.md)。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -436,15 +439,40 @@ Q-G2 53.8% 未达 85% 但非阻塞，Q-G6 在满 1 Gbps 下仍有风险。见
 quinn-proto BBR 代码的 BSD-3-Clause 声明。产品路径 WAN/NAT/资源结果见
 [Q4 报告](../experiments/reports/m9-q4.md)。
 
+### Q5 checkpoint 优化与剩余问题
+
+状态：完成（2026-12-13）。Q5 只改 checkpoint 默认值（256 MiB/2 s →
+16 MiB/100 ms），没有改协议、窗口或适配器。真实二进制复测 Q4 矩阵：
+Q-G1 通过（老内核 10 GiB QUIC 108.7 vs TCP+CUBIC 7.9 MiB/s，
+13.8×；TCP 为 nohup keepalive 重跑的有效值）；
+Q-G2 同轮 82.2%（QUIC 90.7 vs TCP+BBR 110.3），仍低于 85% 但非阻塞；
+10GE LAN QUIC 180–197 vs TCP 1106–1112；老内核 LAN QUIC 139–145。
+Q-G6 仍是风险：老内核 QUIC 约 100 MiB/s 时 101–107% 单核。
+详见 [Q5 报告](../experiments/reports/m9-q5.md)。
+
+Q4 的主要损失是 checkpoint 组提交屏障：`maybe_commit` 要等所有 worker
+空闲或 256 MiB/2 s，`ACK_COMMIT` 才能发出；8 stream 时很难同步。修复后
+产品已追平 Q0 异步原型（82.6%），剩余 Q-G2 差距主要来自 quinn BBR/
+TLS/帧处理相对内核 BBR，不是 qsync 文件层。
+
+P1（2026-12-13）10 GiB 决定性单元：8 MiB chunk + p8 + inflight1
+中位数 99.8 MiB/s，为 TCP+BBR 的 90.2%，稳定通过 Q-G2；16 MiB/i1
+中位数 94.8 压线，8 MiB/i2 为 90.9。LAN 1 GiB 为 203.9、10 GiB 为
+200.0（TCP 1120.8），老内核 WAN 1 GiB 为 97.6 且 CPU 98–99%
+（低于 16 MiB/i2 的 102–107%），均无回退。已把“未显式指定时 QUIC 默认 8 MiB/inflight1”作为产品默认；
+TCP 默认不变。q6 默认值复验（不传两个参数）：10 GiB QUIC 100.1/102.3
+（中位数 101.2）vs TCP 110.3，**91.8%**，SHA 通过；老内核 10 GiB
+108.6，LAN 1 GiB 205.7、10 GiB 200.0（TCP 1120.8），老内核 WAN
+`auto` 正确选 QUIC 并得到 95.0、CPU 89–92%。P2 的 stream/connection window 不再用于补 Q-G2，
+`worker_threads`/多连接见 §12.2。
+
 ## 12. 风险与开放项
 
-- **quinn BBR 性能**：产品路径 10 GiB 决定性单元中，新内核 QUIC
-  56.6 MiB/s vs TCP+BBR 105.2（53.8%，Q0 原型 82.6%）；老内核 QUIC
-  53.4 MiB/s vs TCP+CUBIC 7.2（7.4×，Q0 原型 QUIC 106.3）。1 GiB
-  筛选新内核 51.2%、老内核
-  为 Q0 原型的 54%。产品路径的 per-chunk ACK/checkpoint、整 chunk 绑
-  stream 和阻塞适配器放大了差距。Q-G2 仍是非阻塞目标；新内核 `auto`
-  保持 TCP+BBR。
+- **quinn BBR 性能**：Q4 产品路径 10 GiB 新内核 QUIC 56.6 vs TCP+BBR
+  105.2（53.8%）；Q5 checkpoint 修复后 82.2%（90.7 vs 110.3）；P1 的
+  QUIC 默认 8 MiB/inflight1 后 101.2 vs 110.3（91.8%，Q-G2 通过）；
+  老内核 108.6 vs TCP+CUBIC 7.9（13.7×）。剩余绝对差距仍来自 quinn
+  栈/BBR，不是 checkpoint。新内核 `auto` 保持 TCP+BBR。P2+ 见 §12.2。
 - **单连接多 stream vs N 条 TCP 连接**：共享拥塞控制可能改变丢包响应；
   Q4 产品数据显示差距明显，后续再评估 N 条 QUIC 连接、stream 窗口或
   批量化 `block_on`。
@@ -476,6 +504,13 @@ quinn-proto BBR 代码的 BSD-3-Clause 声明。产品路径 WAN/NAT/资源结�
 - **协议 v2 破坏性变更**：当前无部署，接受；版本不匹配按退出码 9。
 
 ### 12.1 产品路径 QUIC 吞吐低于 TCP 的待分析项
+
+Q5 结论（2026-12-13）：上述 1–3 项中，checkpoint 屏障已由默认值
+16 MiB/100 ms 修复；产品 LAN 59.6→211.5、WAN 10 GiB 56.6→90.7、
+老内核 53.4→108.7。P1 再把 QUIC 默认改为 8 MiB/inflight1，10 GiB
+WAN 默认复验达到 101.2（TCP 的 91.8%），LAN 205.7，老内核 WAN auto
+95.0 且 CPU 89–92%。剩余
+分层原因主要是第 5/6 项（用户态 QUIC 栈/BBR）和第 4 项（单连接/RSS）。
 
 2026-12-13 Q4 观测：1 GiB、10GE LAN、无 netem，产品 `--protocol quic`
 中位数 64.5 MiB/s（55.2-65.2），TCP 1105.4 MiB/s（1090.1-1111.2）；
@@ -535,6 +570,23 @@ TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
 5. 多 QUIC 连接实验，确认单 flow/RSS 是否是硬限制。
 6. 适配器批量化/多 worker A/B；有 profiling 依据后再改默认值。
 
+### 12.2 Q5 剩余问题与优化优先级
+
+| 优先级 | 方向 | 解决什么 | 预期 | 风险 | 状态 |
+|---|---|---|---|---|---|
+| P0 | checkpoint 默认 16 MiB/100 ms | 组提交屏障 | Q-G1 15×；Q-G2 53.8→82.2；LAN 3× | 已测无回退 | 已采用 |
+| P1 | 8 MiB chunk + p8 + inflight1 | chunk 与 stream window 对齐、减少未提交堆积 | 默认复验 10 GiB 101.2（91.8%，Q-G2 通过）；LAN/WAN-old 无回退 | 仅 CLI，已做 QUIC 专属默认 | 已采用 |
+| P2 | stream window 8→16 MiB、connection window 32→64 MiB | 减少窗口更新往返 | 原预期 +2–5%；P1 已过门槛，收益有限 | 改代码、内存/突发测试 | 暂缓 |
+| P3 | `worker_threads > 1`、批量 `block_on` | 适配器开销 | <2–5% | 单连接状态机仍单任务 | 暂缓 |
+| P4 | 多 QUIC 连接/多五元组/RSS | LAN 单连接 ~210 MiB/s、老内核 CPU | LAN 数倍 | 协议/架构大改 | 独立项目 |
+| P5 | 两级 ACK/批量提交 | 100GE 持久化与 ACK 解耦 | 架构级 | 协议/恢复语义 | 未来 |
+| P6 | quinn BBR 参数 | 缩小与内核 BBR 差距 | 未知 | 上游/回归风险 | P2 失败后再评估 |
+
+P0/P1 已采用。P1 通过后 Q-G2 已在默认 QUIC 参数下达到 91.8%，P2 不再
+用于补门槛，只有明确收益目标时再做 A/B。P3 的数据不支持它能解决 Q-G2；
+P4 是 25GE+ LAN/老内核 CPU 的独立项目；P5 面向 100GE。历史结论仍保留：
+Q-G2 不允许通过调分母或改门槛制造“通过”。
+
 ## 13. 决策记录
 
 - **2026-12-12**：QUIC 数据面定位为老内核/无 BBR 发送端的条件化 WAN 路径；
@@ -584,10 +636,20 @@ TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
   连接超时。v0.2.0 静态 musl 产物已构建。产品 QUIC 慢于 TCP 的专项
   分析见 §12.1，不在 Q4 调优。
 
+- **2026-12-13**：Q5 checkpoint 默认值改为 16 MiB/100 ms。Q-G1 通过
+  （108.7 vs 7.9，13.8×）；Q-G2 同轮 82.2%，仍低于 85%，非阻塞；
+  产品已追平 Q0 原型 82.6%。TCP tmpfs/磁盘和 QUIC 磁盘无回退。
+- **2026-12-13**：采用 P1，把 QUIC 默认 chunk/inflight 设为 8 MiB/1
+  （仅在用户未显式指定且 transport 为 QUIC 时生效，TCP 默认不变）。
+  默认值复验 10 GiB QUIC 101.2 vs TCP+BBR 110.3（91.8%），Q-G2
+  通过；LAN 205.7、老内核 WAN auto 95.0 且 CPU 89–92%，无回退。
+  P2/P3/P4 暂不启动。
+
 ## 14. 参考
 
 - [M8 QUIC 评估报告](../experiments/reports/m8-quic.md)
 - [M9 Q0 quinn 栈验证报告](../experiments/reports/m9-q0.md)
+- [M9 Q5 checkpoint 优化与剩余问题](../experiments/reports/m9-q5.md)
 - [路线图](roadmap.md) §9
 - [v0.1 实现规格](v0.1-implementation-spec.md)
 - quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>

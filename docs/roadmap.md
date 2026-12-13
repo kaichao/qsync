@@ -2,9 +2,10 @@
 
 > 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
 > 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）；M9 QUIC 数据面
-> Q0-Q4 完成（2026-12-13）：Q-G1 通过，Q-G2 产品路径 53.8% 未达 85%
-> 但非阻塞，`auto` 在 LAN/新内核继续选 TCP；v0.2.0 静态 musl 发布
-> 产物已构建，待打 tag。
+> Q0-Q5 完成（2026-12-13）：Q-G1 通过；P1 将 QUIC 默认设为 8 MiB
+> chunk/inflight1 后，10 GiB Q-G2 达 91.8%（101.2 vs TCP+BBR 110.3），
+> 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP；v0.2.0 静态
+> musl 发布产物已构建，待打 tag。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -189,11 +190,11 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | 参数 | 作用 | 默认/范围 | 生效侧 |
 |---|---|---|---|
 | `--parallel N` | 并行连接数；QUIC 下为 stream 数 | 8，1～32 | client → server |
-| `--chunk-size SIZE` | chunk 大小 | 16 MiB，4～64 MiB，1 MiB 对齐 | client → server |
+| `--chunk-size SIZE` | chunk 大小 | TCP 16 MiB / QUIC 8 MiB，4～64 MiB，1 MiB 对齐 | client → server |
 | `--memory-limit auto\|SIZE` | 内存预算上限 | auto；`min(MemAvailable×20%, 1 GiB)` | client |
-| `--checkpoint-bytes SIZE` | checkpoint 字节阈值 | 256 MiB，> 0 | server |
-| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 2 s，> 0 | server |
-| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | 2，1～8 | client |
+| `--checkpoint-bytes SIZE` | checkpoint 字节阈值 | 16 MiB，> 0 | server |
+| `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 100 ms，> 0 | server |
+| `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 | client |
 | `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s，> 0 | client |
 | `--idle-timeout DURATION` | 接收端无有效帧多久后退出 | 60 s，> 0 | server |
 | `--port-range A-B` | 数据端口范围（TCP/UDP） | 临时端口 | server |
@@ -387,7 +388,7 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
 
 - **状态**：2026-12-12 设计完成，Q0 栈验证通过；Q1 数据面抽象、Q2
   显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
-  （2026-12-13）。Q0-Q4 完成；v0.2.0 产物已构建。
+  （2026-12-13）。Q0-Q5 完成；v0.2.0 产物已构建。
 - **设计文档**：[quic-data-plane.md](quic-data-plane.md)。
 - **Q0 结果**：quinn 0.11.12 静态 musl 在 3.10 运行；老内核 10 GiB、
   100 ms/0.1% 下 QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；
@@ -402,6 +403,12 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   容器 NAT/UDP 回退、loopback SHA/续传和 20 次 stress 通过；Q-G6 在
   满 1 Gbps 下仍为风险。v0.2.0 静态 musl 产物已构建。见
   [Q4 报告](../experiments/reports/m9-q4.md)。
+- **Q5/P1 结果**：checkpoint 默认改为 16 MiB/100 ms 后，Q-G1 10 GiB
+  108.6 vs TCP+CUBIC 7.9（13.7×）；Q-G2 默认 82.2%。P1 采用 QUIC
+  专属默认 8 MiB chunk/inflight1 后，默认值复验 10 GiB QUIC 101.2 vs
+  TCP+BBR 110.3（91.8%，Q-G2 通过），LAN 205.7，老内核 WAN 95.0
+  且正确选 QUIC、CPU 89–92%。TCP 默认不变。见
+  [Q5 报告](../experiments/reports/m9-q5.md)。
 - **已定方案**：
   - server：`--transport tcp|quic|both`；client：`--protocol tcp|quic|auto`。
   - `auto` 在启动 server 前探测本机 BBR：可用走 TCP+BBR；不可用启动
@@ -420,10 +427,9 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
 - **证据**：[M8 报告](../experiments/reports/m8-quic.md)、
   [Q0 报告](../experiments/reports/m9-q0.md)、
   [Q4 报告](../experiments/reports/m9-q4.md)。
-- **后续专项（不阻塞 v0.2.0）**：产品路径 QUIC 吞吐分析。Q4 实测 10GE
-  LAN QUIC 64.5 MiB/s vs TCP 1105.4；10 GiB WAN 新内核 56.6 vs 105.2，
-  老内核 53.4 vs Q0 原型 106.3。按嫌疑排序：阻塞适配器/单 runtime
-  worker、16 MiB chunk vs 8 MiB stream window、per-chunk ACK/checkpoint、
-  单 QUIC 连接/单 flow RSS、逐包 TLS/GSO/MTU、BBR pacing。先做
-  chunk/parallel 扫描和 perf，不先改默认值；详见
-  [quic-data-plane.md](quic-data-plane.md) §12.1。
+- **后续专项**：Q5/P1 已处理 per-chunk ACK/checkpoint 和 16 MiB chunk
+  vs 8 MiB stream window：checkpoint 改 16 MiB/100 ms，QUIC 默认改
+  8 MiB chunk/inflight1，10 GiB 默认复验 101.2 vs TCP+BBR 110.3（91.8%）。
+  剩余方向为单连接/单 flow RSS、逐包 TLS/GSO/MTU、BBR pacing、
+  `worker_threads` 和 25GE+ 多连接；详见
+  [quic-data-plane.md](quic-data-plane.md) §12.2。

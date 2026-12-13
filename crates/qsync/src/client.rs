@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use qsync_core::checkpoint::{Bitmap, SourceIdentity};
 use qsync_core::config::{
-    CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
+    CHUNK_SIZE_ALIGNMENT, DEFAULT_CHUNK_SIZE, DEFAULT_QUIC_CHUNK_SIZE,
+    DEFAULT_QUIC_INFLIGHT_CHUNKS, MAX_CHUNK_SIZE, MAX_INFLIGHT_CHUNKS_PER_WORKER, MAX_PARALLEL,
+    MIN_CHUNK_SIZE, MIN_PARALLEL,
 };
 use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
@@ -125,6 +127,8 @@ pub fn run(args: SendArgs) -> Result<()> {
         ?transport,
         "data transport selected"
     );
+    let (chunk_size, inflight) =
+        effective_transfer_knobs(args.chunk_size, args.inflight_chunks, transport);
 
     channel.send(&ControlMessage::FileInfo {
         protocol: PROTOCOL_VERSION,
@@ -132,7 +136,7 @@ pub fn run(args: SendArgs) -> Result<()> {
         dest_path: remote.path.clone(),
         overwrite: args.overwrite,
         file_size,
-        chunk_size: args.chunk_size,
+        chunk_size,
         parallel: args.parallel as u8,
         source,
     })?;
@@ -175,7 +179,7 @@ pub fn run(args: SendArgs) -> Result<()> {
         expected_source: source,
         chunk_size,
         parallel: args.parallel,
-        inflight: args.inflight_chunks,
+        inflight,
         resume_bitmap: bitmap,
         transfer_id,
         token,
@@ -393,19 +397,39 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
         )));
     }
-    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&args.chunk_size)
-        || args.chunk_size % CHUNK_SIZE_ALIGNMENT != 0
-    {
-        return Err(QsyncError::Config(format!(
-            "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
-        )));
-    }
-    if args.blake3 && !args.chunk_size.is_power_of_two() {
-        return Err(QsyncError::Config(
-            "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
-        ));
+    if let Some(chunk_size) = args.chunk_size {
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
+            || chunk_size % CHUNK_SIZE_ALIGNMENT != 0
+        {
+            return Err(QsyncError::Config(format!(
+                "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
+            )));
+        }
+        if args.blake3 && !chunk_size.is_power_of_two() {
+            return Err(QsyncError::Config(
+                "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
+            ));
+        }
     }
     Ok(protocol)
+}
+
+/// Transport-dependent defaults. Explicit CLI values always win; otherwise
+/// TCP keeps the pipelined defaults and QUIC uses one 8 MiB chunk per stream
+/// (Q5 P1 measurements).
+fn effective_transfer_knobs(
+    chunk_size: Option<u32>,
+    inflight: Option<usize>,
+    transport: Transport,
+) -> (u32, usize) {
+    let (default_chunk_size, default_inflight) = match transport {
+        Transport::Tcp => (DEFAULT_CHUNK_SIZE, MAX_INFLIGHT_CHUNKS_PER_WORKER),
+        Transport::Quic => (DEFAULT_QUIC_CHUNK_SIZE, DEFAULT_QUIC_INFLIGHT_CHUNKS),
+    };
+    (
+        chunk_size.unwrap_or(default_chunk_size),
+        inflight.unwrap_or(default_inflight),
+    )
 }
 
 fn parse_protocol(value: &str) -> Result<Protocol> {
@@ -652,6 +676,27 @@ mod tests {
         assert_eq!(parse_memory_limit("auto").unwrap(), None);
         assert_eq!(parse_memory_limit("512M").unwrap(), Some(512 * 1024 * 1024));
         assert!(parse_memory_limit("nope").is_err());
+    }
+
+    #[test]
+    fn transport_defaults_cover_quic_and_tcp() {
+        assert_eq!(qsync_core::config::DEFAULT_QUIC_CHUNK_SIZE, 8 * 1024 * 1024);
+        assert_eq!(qsync_core::config::DEFAULT_QUIC_INFLIGHT_CHUNKS, 1);
+        assert_eq!(
+            effective_transfer_knobs(None, None, Transport::Tcp),
+            (
+                qsync_core::config::DEFAULT_CHUNK_SIZE,
+                qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER
+            )
+        );
+        assert_eq!(
+            effective_transfer_knobs(None, None, Transport::Quic),
+            (8 * 1024 * 1024, 1)
+        );
+        assert_eq!(
+            effective_transfer_knobs(Some(4 * 1024 * 1024), Some(3), Transport::Quic),
+            (4 * 1024 * 1024, 3)
+        );
     }
 
     #[test]

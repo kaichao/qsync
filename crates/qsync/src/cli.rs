@@ -17,6 +17,9 @@ pub struct Cli {
     pub command: Command,
 }
 
+// Parsed once per process and never stored in collections; the size gap
+// between variants does not matter here.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Send one local file to a remote file.
@@ -34,25 +37,23 @@ pub struct SendArgs {
     /// Number of data connections or QUIC streams, 1..=32.
     #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
     pub parallel: usize,
-    /// Chunk size, 4..=64 MiB and 1 MiB aligned.
-    #[arg(long, default_value = "16MiB", value_parser = parse_chunk_size)]
-    pub chunk_size: u32,
+    /// Chunk size, 4..=64 MiB and 1 MiB aligned; default 16 MiB for TCP
+    /// and 8 MiB for QUIC.
+    #[arg(long, value_parser = parse_chunk_size)]
+    pub chunk_size: Option<u32>,
     /// Memory budget: auto or a size such as 512M/2G.
     #[arg(long, default_value = "auto")]
     pub memory_limit: String,
     /// Bytes received before forcing a checkpoint commit.
-    #[arg(long, default_value = "256MiB", value_parser = parse_positive_size)]
+    #[arg(long, default_value = "16MiB", value_parser = parse_positive_size)]
     pub checkpoint_bytes: u64,
     /// Maximum time between checkpoint commits.
-    #[arg(long, default_value = "2s", value_parser = parse_duration)]
+    #[arg(long, default_value = "100ms", value_parser = parse_duration)]
     pub checkpoint_interval: Duration,
-    /// Uncommitted chunks allowed per worker, 1..=8.
-    #[arg(
-        long,
-        default_value_t = qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER,
-        value_parser = parse_inflight
-    )]
-    pub inflight_chunks: usize,
+    /// Uncommitted chunks allowed per worker, 1..=8; default 2 for TCP
+    /// and 1 for QUIC.
+    #[arg(long, value_parser = parse_inflight)]
+    pub inflight_chunks: Option<usize>,
     /// Timeout for TCP connect and QUIC handshake.
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
     pub connect_timeout: Duration,
@@ -103,10 +104,10 @@ pub struct ServerArgs {
     #[arg(long, value_enum, default_value = "tcp")]
     pub transport: ServerTransport,
     /// Bytes received before forcing a checkpoint commit.
-    #[arg(long, default_value = "256MiB", value_parser = parse_positive_size)]
+    #[arg(long, default_value = "16MiB", value_parser = parse_positive_size)]
     pub checkpoint_bytes: u64,
     /// Maximum time between checkpoint commits.
-    #[arg(long, default_value = "2s", value_parser = parse_duration)]
+    #[arg(long, default_value = "100ms", value_parser = parse_duration)]
     pub checkpoint_interval: Duration,
     /// Exit after this long without a valid frame.
     #[arg(long, default_value = "60s", value_parser = parse_duration)]
@@ -320,10 +321,8 @@ mod tests {
         assert_eq!(send.checkpoint_interval, server.checkpoint_interval);
         assert_eq!(send.idle_timeout, server.idle_timeout);
         assert_eq!(send.protocol, "auto");
-        assert_eq!(
-            send.inflight_chunks,
-            qsync_core::config::MAX_INFLIGHT_CHUNKS_PER_WORKER
-        );
+        assert_eq!(send.chunk_size, None);
+        assert_eq!(send.inflight_chunks, None);
         assert_eq!(send.connect_timeout, Duration::from_secs(10));
     }
 
@@ -338,6 +337,8 @@ mod tests {
             "128MiB",
             "--checkpoint-interval",
             "500ms",
+            "--chunk-size",
+            "8MiB",
             "--inflight-chunks",
             "4",
             "--connect-timeout",
@@ -351,7 +352,8 @@ mod tests {
         };
         assert_eq!(args.checkpoint_bytes, 128 * 1024 * 1024);
         assert_eq!(args.checkpoint_interval, Duration::from_millis(500));
-        assert_eq!(args.inflight_chunks, 4);
+        assert_eq!(args.chunk_size, Some(8 * 1024 * 1024));
+        assert_eq!(args.inflight_chunks, Some(4));
         assert_eq!(args.connect_timeout, Duration::from_secs(3));
         assert_eq!(args.idle_timeout, Duration::from_secs(60));
     }

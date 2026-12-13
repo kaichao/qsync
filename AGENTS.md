@@ -106,6 +106,16 @@ Q-G1 通过）；容器 NAT/UDP、loopback SHA/续传和 stress 通过；Q-G6 �
 慢速长传输的空闲控制连接被 NAT/防火墙丢弃。v0.2.0 静态 musl 产物已
 构建。
 
+Q5（2026-12-13）把 checkpoint 默认值改为 16 MiB/100 ms，真实二进制
+复测：Q-G1 108.6 vs TCP+CUBIC 7.9（13.7×）；Q-G2 同轮 82.2%
+（QUIC 90.7 vs TCP+BBR 110.3）。P1 随后把 QUIC 默认 chunk/inflight
+改为 8 MiB/1（TCP 默认不变），默认值复验 10 GiB QUIC 101.2 vs
+TCP+BBR 110.3（91.8%），Q-G2 通过；LAN 205.7，老内核 WAN 95.0
+且正确选 QUIC、CPU 89–92%。
+Q4 的 checkpoint 组提交屏障是主要损失；修复后产品追平 Q0 原型
+82.6%。Q-G6 仍是风险。P2/P3/P4 暂不启动。详见
+`experiments/reports/m9-q5.md`。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
@@ -125,11 +135,12 @@ M4/M5 已知限制：
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 - IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
-- QUIC 产品路径在 10GE LAN 约 64.5 MiB/s vs TCP 1105.4（`auto` 仍选
-  TCP）；10 GiB WAN 新内核 56.6 vs TCP+BBR 105.2，老内核 53.4 vs Q0
-  原型 106.3。慢因待专项分析：阻塞适配器/单 runtime worker、16 MiB
-  chunk vs 8 MiB stream window、per-chunk ACK/checkpoint、单 QUIC
-  连接/单 flow、逐包 TLS；见 `docs/quic-data-plane.md` §12.1。
+- QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1，10GE LAN 约 200–206
+  （老内核 LAN 139–145）vs TCP 约 1121（`auto` 仍选 TCP）；10 GiB WAN
+  新内核 101.2 vs TCP+BBR 110.3（91.8%，Q-G2 通过），老内核 108.6 vs
+  CUBIC 7.9（13.7×）。剩余慢因主要是单连接约 210 MiB/s、quinn
+  BBR/TLS 和 4+ stream 的 UDP 接收缓冲；checkpoint 屏障已修复。见
+  `docs/quic-data-plane.md` §12.2。
 
 ## 4. 构建与测试
 
@@ -176,11 +187,12 @@ python3 -I experiments/scripts/run_m3_resume.py \
 
 ## 5. 协议与 checkpoint 不变量
 
-- 数据帧头固定 56 B；最大 payload 1 MiB；默认 chunk 16 MiB。
+- 数据帧头固定 56 B；最大 payload 1 MiB；未显式指定时 chunk 默认 TCP
+  16 MiB、QUIC 8 MiB。
 - 帧 checksum 是 `BLAKE3-256(payload)`；chunk 哈希由该 chunk 各帧的 32 B checksum
   顺序增量计算，不要对同一份 payload 做第二次全量哈希。
-- 默认每连接最多 2 个未 commit chunk（CLI 可配 1～8）；不要无界预读或整
-  chunk 缓冲。
+- 默认每连接最多 2 个未 commit chunk（TCP；QUIC 默认 1，CLI 可配 1～8）；
+  不要无界预读或整 chunk 缓冲。
 - 接收端只有在 `fdatasync(.part)` 和 meta 原子持久化都完成后，才能发送
   `ACK_COMMIT`。顺序必须是：数据同步 → bitmap/hash 更新 → meta 写入 → ACK。
 - 最终提交：强制提交全部 pending → fsync `.part` → rename → fsync 目录 →

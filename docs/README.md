@@ -3,9 +3,10 @@
 qsync 是单文件、高吞吐、可断点续传的点对点传输工具。M1～M6 已完成；v0.1.0
 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）完成；M8 QUIC 评估完成
 （结论：仅老内核 WAN 条件化候选，目标平台继续 TCP+BBR）；M9 QUIC 数据面
-Q0-Q4 完成（2026-12-13）：产品路径新内核 10 GiB QUIC 为 TCP+BBR 的
-53.8%，未达 Q-G2 的 85%，但非阻塞；`auto` 在 LAN/新内核继续选 TCP。
-v0.2.0 静态 musl 发布产物已构建，待打 tag。
+Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
+通过；P1 把 QUIC 默认设为 8 MiB chunk/inflight1，10 GiB Q-G2 达到
+91.8%（101.2 vs TCP+BBR 110.3），默认参数通过 85% 门槛；`auto` 在
+LAN/新内核继续选 TCP。v0.2.0 静态 musl 发布产物已构建，待打 tag。
 
 ## 建议阅读顺序
 
@@ -31,6 +32,8 @@ v0.2.0 静态 musl 发布产物已构建，待打 tag。
     老内核/新内核 WAN 筛选和 10 GiB 决定性单元。
 15. [M9 Q4 报告](../experiments/reports/m9-q4.md)：产品路径 WAN 矩阵、
     容器 NAT/UDP、loopback 续传和 v0.2.0 发布验证。
+16. [M9 Q5 报告](../experiments/reports/m9-q5.md)：checkpoint 默认值优化、
+    Q4 矩阵复测、P1 QUIC 默认值和剩余优化方向。
 
 ## 设计与计划
 
@@ -64,7 +67,7 @@ v0.2.0 静态 musl 发布产物已构建，待打 tag。
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
-| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q4 完成（Q-G2 产品路径 53.8%，非阻塞）；v0.2.0 待发布 |
+| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（P1 后 Q-G2 91.8%）；P2+ 暂缓；v0.2.0 待发布 |
 
 ## 实验报告
 
@@ -78,6 +81,8 @@ v0.2.0 静态 musl 发布产物已构建，待打 tag。
 - [M7 WAN baseline (CUBIC vs BBR)](../experiments/reports/m7-wan.md)
 - [M8 QUIC vs TCP data plane](../experiments/reports/m8-quic.md)
 - [M9 Q0 quinn stack validation](../experiments/reports/m9-q0.md)
+- [M9 Q4 product-path WAN matrix](../experiments/reports/m9-q4.md)
+- [M9 Q5 checkpoint optimization](../experiments/reports/m9-q5.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

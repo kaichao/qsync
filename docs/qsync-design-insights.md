@@ -430,7 +430,7 @@ ACK_COMMIT
 
 - 只有数据和 metadata 都达到所需持久性，才能返回 `ACK_COMMIT`。
 - metadata 更新用「临时文件 + 原子 rename」，必要时同步目录。
-- v0.1 采用批量检查点：每完成 256 MiB 或距上次提交 2 秒触发一次（有 pending 才执行）；先到先做。
+- v0.1 采用批量检查点：每完成 16 MiB 或距上次提交 100 毫秒触发一次（有 pending 才执行）；先到先做。
 - 目录同步可以合并到每个 checkpoint 批次执行，不必每块都做。
 
 ### 7.3 崩溃语义
@@ -920,7 +920,7 @@ v0.1 已决定（详见 `docs/v0.1-implementation-spec.md`）：
 - chunk 默认 16 MiB，可配 4～64 MiB；不为省 meta 加大 chunk。
 - buffered I/O；不做 O_DIRECT/io_uring。
 - 默认 8 个 worker，固定并行度，手动可调；不做自动探测。
-- checkpoint 每 256 MiB 或 2 秒；meta 紧凑二进制，末尾 BLAKE3 校验。
+- checkpoint 每 16 MiB 或 100 毫秒；meta 紧凑二进制，末尾 BLAKE3 校验。
 - SSH 控制消息用 JSON Lines；finish/result 走 SSH。
 - 连接失败不自动重连，重跑命令续传。
 
@@ -928,7 +928,7 @@ v0.1 已决定（详见 `docs/v0.1-implementation-spec.md`）：
 
 1. 目标 LAN（1/10/25/40/100GbE）上多 TCP 连接的实际吞吐上限；是否已达到磁盘或网络瓶颈。
 2. 最佳连接数、chunk 大小、buffer 数量的实际取值；SSD 与 HDD 是否需要不同默认值。
-3. 256 MiB / 2 秒 checkpoint 对吞吐与恢复重复量的实际影响。
+3. 16 MiB / 100 毫秒 checkpoint 对吞吐与恢复重复量的实际影响（M9 Q5 已实测）。
 4. 源文件 inode 在 NFS/overlayfs 等文件系统上的稳定性。
 5. 数据端口防火墙策略的常见部署形态；`--port-range` 默认值。
 6. 10 TiB 以上 meta 重写放大的实际影响；是否需要 64 MiB chunk 或独立哈希文件。
