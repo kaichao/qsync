@@ -161,7 +161,7 @@ impl<R: Read> FrameReader<R> {
 
 /// Write one frame, computing its checksum. Returns the checksum so callers can
 /// feed it into a [`checksum::ChunkHasher`] if needed.
-pub fn write_frame<W: Write>(
+pub fn write_frame<W: Write + ?Sized>(
     writer: &mut W,
     frame_type: FrameType,
     chunk_id: u64,

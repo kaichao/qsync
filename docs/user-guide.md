@@ -324,9 +324,21 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 chunk 和 inflight 的默认值随数据面 transport 变化，只有用户没有显式传参时
 才按 transport 取值。QUIC 的 8 MiB chunk 与 8 MiB stream window 对齐，
 inflight 1 避免每个 stream 堆积未提交 chunk；10 GiB WAN（100 ms/0.1%）
-实测 101.2 MiB/s，为 TCP+BBR 的 91.8%，详见
+实测 103.3 MiB/s，为 TCP+BBR 的 93.9%，详见
 [M9 Q5 报告](../experiments/reports/m9-q5.md)。显式传入的
 `--chunk-size`/`--inflight-chunks` 始终优先。
+
+QUIC 还会把 UDP socket 缓冲请求为 64 MiB（内核翻倍为 128 MiB）。要真正
+生效，两端需要把上限提高到至少 64 MiB，推荐 128 MiB：
+
+```bash
+sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+```
+
+10GE LAN、p8、10 GiB 实测：默认 32 MiB 上限时约 205 MiB/s，且每 10 GiB
+有约 82 万 `RcvbufErrors`；提高上限并启用零拷贝写路径后为 227 MiB/s，
+丢包为 0。未提高
+上限时 qsync 只记录告警，行为与旧版一致，不会回退。
 
 checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
 QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才

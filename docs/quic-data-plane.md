@@ -4,8 +4,9 @@
 > 抽象、Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
 > （2026-12-13）。Q5 把 checkpoint 默认改为 16 MiB/100 ms（2026-12-13）：
 > Q-G1 通过（108.6 vs 7.9 MiB/s，13.7×）；P1 把 QUIC 默认 chunk/inflight
-> 改为 8 MiB/1 后，10 GiB Q-G2 达到 91.8%（101.2 vs TCP+BBR 110.3），
-> 默认参数通过 85% 门槛。剩余问题与 P2+ 方向见 §12.2 和
+> 改为 8 MiB/1 后，UDP 缓冲和零拷贝写路径优化，10 GiB Q-G2 达到
+> 93.9%（交替 103.3 vs TCP+BBR 110.0），10GE LAN 达到 227 MiB/s。
+> 剩余问题与 P2+ 方向见 §12.2 和
 > [Q5 报告](../experiments/reports/m9-q5.md)。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
@@ -183,7 +184,10 @@ M8 原型把 1 MiB 帧轮转分配到 8 条 stream；产品实现必须改为整
 
 - QUIC 连接接收窗口约 32 MiB，stream 接收窗口 4～8 MiB；按 1 Gbps×RTT
   的 BDP 调优，不照搬 M8 原型的 256 MiB 窗口。
-- UDP socket `SO_RCVBUF`/`SO_SNDBUF` 设为 8～32 MiB。
+- UDP socket `SO_RCVBUF`/`SO_SNDBUF` 请求 64 MiB（内核翻倍为 128 MiB）；
+  需要 `net.core.rmem_max`/`wmem_max` ≥ 64 MiB，否则被截断并告警。10GE
+  LAN 实测 64 MiB 缓冲使 p8 QUIC 从 205 提升到 218–222 MiB/s，
+  `RcvbufErrors` 从每 10 GiB 约 82 万降到 0。
 - QUIC 缓冲计入 `--memory-limit` 预算；实现时更新 `resource.rs` 的 required
   计算。
 - QUIC idle timeout 与 `--idle-timeout` 对齐；不做 keepalive。
@@ -463,7 +467,20 @@ P1（2026-12-13）10 GiB 决定性单元：8 MiB chunk + p8 + inflight1
 TCP 默认不变。q6 默认值复验（不传两个参数）：10 GiB QUIC 100.1/102.3
 （中位数 101.2）vs TCP 110.3，**91.8%**，SHA 通过；老内核 10 GiB
 108.6，LAN 1 GiB 205.7、10 GiB 200.0（TCP 1120.8），老内核 WAN
-`auto` 正确选 QUIC 并得到 95.0、CPU 89–92%。P2 的 stream/connection window 不再用于补 Q-G2，
+`auto` 正确选 QUIC 并得到 95.0、CPU 89–92%。T1 把 UDP socket buffer
+请求提高到 64 MiB（rmem_max 128 MiB）后，LAN 10 GiB 为 218–222，
+`RcvbufErrors` 从约 82 万/10 GiB 降到 0，线上开销从 18.4% 降到 6.5%；
+WAN 10 GiB 101.3（91.6%）持平。
+
+T2（2026-12-13）消除 quinn 对 slice 写入的 `to_owned` 复制：QUIC 数据帧
+通过 `StreamWrite::send_frame` 以 `Bytes::from_owner` 交出池化缓冲，
+sender 直接在池化缓冲中构建帧，quinn 发送完成后归还。10 GiB LAN
+227.3（两轮 227.6/227.0），minor fault 从 281 万降到 21 万，发送端
+0.91 核；线上开销 3.6%。WAN 10 GiB 交替 A/B：q8 101.3/101.5 vs
+q9 103.9/102.6，中位数 **103.3 vs 110.0（93.9%）**；老内核 110.4
+（13.9× CUBIC），SHA 均通过。TCP 仍走默认复制。
+
+P2 的 stream/connection window 不再用于补 Q-G2，
 `worker_threads`/多连接见 §12.2。
 
 ## 12. 风险与开放项
@@ -576,13 +593,15 @@ TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
 |---|---|---|---|---|---|
 | P0 | checkpoint 默认 16 MiB/100 ms | 组提交屏障 | Q-G1 15×；Q-G2 53.8→82.2；LAN 3× | 已测无回退 | 已采用 |
 | P1 | 8 MiB chunk + p8 + inflight1 | chunk 与 stream window 对齐、减少未提交堆积 | 默认复验 10 GiB 101.2（91.8%，Q-G2 通过）；LAN/WAN-old 无回退 | 仅 CLI，已做 QUIC 专属默认 | 已采用 |
+| P1b | UDP buffer 32→64 MiB + rmem_max 128 MiB | 接收缓冲溢出与重传 | LAN 10 GiB 205→220；丢包 0；WAN 持平 | 需 sysctl；未设置时截断并告警 | 已采用 |
+| P1c | 零拷贝 QUIC 写路径 | 每帧复制与首次触页 | 缺页 -93%，LAN 220→227，WAN 91.6→93.9% | 缓冲生命周期、池上限 | 已采用 |
 | P2 | stream window 8→16 MiB、connection window 32→64 MiB | 减少窗口更新往返 | 原预期 +2–5%；P1 已过门槛，收益有限 | 改代码、内存/突发测试 | 暂缓 |
 | P3 | `worker_threads > 1`、批量 `block_on` | 适配器开销 | <2–5% | 单连接状态机仍单任务 | 暂缓 |
 | P4 | 多 QUIC 连接/多五元组/RSS | LAN 单连接 ~210 MiB/s、老内核 CPU | LAN 数倍 | 协议/架构大改 | 独立项目 |
 | P5 | 两级 ACK/批量提交 | 100GE 持久化与 ACK 解耦 | 架构级 | 协议/恢复语义 | 未来 |
 | P6 | quinn BBR 参数 | 缩小与内核 BBR 差距 | 未知 | 上游/回归风险 | P2 失败后再评估 |
 
-P0/P1 已采用。P1 通过后 Q-G2 已在默认 QUIC 参数下达到 91.8%，P2 不再
+P0/P1 已采用。T1/T2 后 Q-G2 在默认 QUIC 参数下达到 93.9%，P2 不再
 用于补门槛，只有明确收益目标时再做 A/B。P3 的数据不支持它能解决 Q-G2；
 P4 是 25GE+ LAN/老内核 CPU 的独立项目；P5 面向 100GE。历史结论仍保留：
 Q-G2 不允许通过调分母或改门槛制造“通过”。
@@ -643,6 +662,13 @@ Q-G2 不允许通过调分母或改门槛制造“通过”。
   （仅在用户未显式指定且 transport 为 QUIC 时生效，TCP 默认不变）。
   默认值复验 10 GiB QUIC 101.2 vs TCP+BBR 110.3（91.8%），Q-G2
   通过；LAN 205.7、老内核 WAN auto 95.0 且 CPU 89–92%，无回退。
+- **2026-12-13**：采用 T1，QUIC UDP socket buffer 请求 32→64 MiB
+  （内核翻倍 128 MiB），部署建议 rmem_max/wmem_max ≥64 MiB。10GE LAN
+  10 GiB 218–222、`RcvbufErrors` 归零；WAN 10 GiB 101.3（91.6%）
+  持平。
+- **2026-12-13**：采用 T2，QUIC 数据帧零拷贝写路径（`write_chunk` +
+  `Bytes::from_owner` 池化缓冲）。10GE LAN 227.3、缺页 -93%；WAN
+  10 GiB 交替 103.3 vs TCP 110.0（93.9%）；老内核 110.4。TCP 不变。
   P2/P3/P4 暂不启动。
 
 ## 14. 参考

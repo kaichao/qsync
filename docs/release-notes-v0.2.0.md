@@ -92,6 +92,13 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 - P1 把 QUIC 默认 chunk/inflight 设为 8 MiB/1（TCP 不变），10 GiB
   默认值复验 QUIC 101.2 vs TCP+BBR 110.3 MiB/s（91.8%），Q-G2 通过；
   LAN 205.7，老内核 WAN 95.0 且 CPU 89–92%。
+- T1 把 QUIC UDP socket buffer 请求提高到 64 MiB（内核翻倍为
+  128 MiB）。两端 `net.core.rmem_max`/`wmem_max` 提到 128 MiB 后，
+  10GE LAN 10 GiB 为 218–222 MiB/s、`RcvbufErrors` 归零；WAN 10 GiB
+  101.3 MiB/s（91.6%），无回退。
+- T2 把 QUIC 数据帧改为零拷贝写路径（池化 `Bytes` + `write_chunk`）。
+  10 GiB 首次触页从 281 万降到 21 万，10GE LAN 227.3 MiB/s；WAN
+  交替 103.3 vs TCP+BBR 110.0 MiB/s（93.9%）。TCP 路径不变。
 - 新内核 `auto` 保持 TCP+BBR；显式 `--protocol quic` 现在默认使用
   8 MiB chunk、inflight 1，显式传参仍优先。
 - 1% 丢包 1 GiB：老内核 QUIC 51.0 vs TCP 1.7 MiB/s（30×）；新内核
@@ -105,9 +112,9 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 - Linux x86_64，静态 musl 二进制；控制面使用外部 OpenSSH。
 - 只传单个普通文件；不支持目录、多文件、压缩、去重、增量同步。
 - 不支持自动重连、NAT 穿透、常驻 server、多传输复用或 `qsync receive`。
-- 新内核显式 QUIC 在 P1 默认参数下达到 TCP+BBR 的 91.8%（10 GiB），
+- 新内核显式 QUIC 在 T1/T2 后达到 TCP+BBR 的 93.9%（10 GiB），
   通过 Q-G2 85% 目标；绝对吞吐仍低于 TCP，`auto` 保持 TCP+BBR。
-- 10GE LAN 上显式 QUIC 约 200 MiB/s，TCP 约 1121 MiB/s；LAN 的 `auto`
+- 10GE LAN 上显式 QUIC 约 227 MiB/s，TCP 约 1121 MiB/s；LAN 的 `auto`
   选择 TCP，不要用显式 QUIC 跑高速 LAN。
 - 老内核 1 Gbps 满速时 QUIC 发送端 CPU 余量不足，目标部署应低于 1 Gbps
   或先做 CPU/窗口调优。

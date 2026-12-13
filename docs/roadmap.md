@@ -3,7 +3,8 @@
 > 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
 > 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）；M9 QUIC 数据面
 > Q0-Q5 完成（2026-12-13）：Q-G1 通过；P1 将 QUIC 默认设为 8 MiB
-> chunk/inflight1 后，10 GiB Q-G2 达 91.8%（101.2 vs TCP+BBR 110.3），
+> chunk/inflight1，并用 UDP 缓冲与零拷贝写路径优化后，10 GiB Q-G2 达
+> 93.9%（103.3 vs TCP+BBR 110.0），
 > 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP；v0.2.0 静态
 > musl 发布产物已构建，待打 tag。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
@@ -407,8 +408,9 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   108.6 vs TCP+CUBIC 7.9（13.7×）；Q-G2 默认 82.2%。P1 采用 QUIC
   专属默认 8 MiB chunk/inflight1 后，默认值复验 10 GiB QUIC 101.2 vs
   TCP+BBR 110.3（91.8%，Q-G2 通过），LAN 205.7，老内核 WAN 95.0
-  且正确选 QUIC、CPU 89–92%。TCP 默认不变。见
-  [Q5 报告](../experiments/reports/m9-q5.md)。
+  且正确选 QUIC、CPU 89–92%。T1（UDP 缓冲 64 MiB）和 T2（零拷贝写
+  路径）后，10 GiB QUIC 交替 103.3 vs 110.0（93.9%），LAN 227.3，
+  缺页 -93%。TCP 默认不变。见 [Q5 报告](../experiments/reports/m9-q5.md)。
 - **已定方案**：
   - server：`--transport tcp|quic|both`；client：`--protocol tcp|quic|auto`。
   - `auto` 在启动 server 前探测本机 BBR：可用走 TCP+BBR；不可用启动
@@ -429,7 +431,8 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   [Q4 报告](../experiments/reports/m9-q4.md)。
 - **后续专项**：Q5/P1 已处理 per-chunk ACK/checkpoint 和 16 MiB chunk
   vs 8 MiB stream window：checkpoint 改 16 MiB/100 ms，QUIC 默认改
-  8 MiB chunk/inflight1，10 GiB 默认复验 101.2 vs TCP+BBR 110.3（91.8%）。
+  8 MiB chunk/inflight1，10 GiB 默认复验 101.2 vs TCP+BBR 110.3（91.8%）；
+  T1/T2 后为 103.3 vs 110.0（93.9%）。
   剩余方向为单连接/单 flow RSS、逐包 TLS/GSO/MTU、BBR pacing、
   `worker_threads` 和 25GE+ 多连接；详见
   [quic-data-plane.md](quic-data-plane.md) §12.2。

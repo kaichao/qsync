@@ -10,8 +10,9 @@ use crate::error::{QsyncError, Result};
 
 /// Fixed process overhead assumed by the budget check.
 pub const FIXED_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
-/// Conservative QUIC connection-level buffer estimate (receive + send windows).
-pub const QUIC_CONNECTION_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Conservative QUIC connection-level buffer estimate. The 64 MiB socket
+/// option is doubled by the kernel, so one direction can reserve 128 MiB.
+pub const QUIC_CONNECTION_OVERHEAD_BYTES: u64 = 128 * 1024 * 1024;
 /// Conservative QUIC per-stream receive-window estimate.
 pub const QUIC_STREAM_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
 /// `MemAvailable` is divided by this value to obtain the 20% budget.

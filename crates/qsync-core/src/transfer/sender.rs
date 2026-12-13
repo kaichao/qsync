@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use blake3::hazmat::HasherExt;
 
-use super::stream::{CloseHook, DataStream};
+use super::stream::{CloseHook, DataStream, StreamWrite};
 use crate::buffer::FrameBuffer;
 use crate::checkpoint::{Bitmap, SourceIdentity};
 use crate::checksum;
@@ -276,7 +276,7 @@ fn sender_worker(
     let mut auth = [0u8; TRANSFER_ID_BYTES + TOKEN_BYTES];
     auth[..TRANSFER_ID_BYTES].copy_from_slice(&transfer_id);
     auth[TRANSFER_ID_BYTES..].copy_from_slice(&token);
-    frame::write_frame(&mut writer, FrameType::Auth, 0, 0, &auth).map_err(connection_io)?;
+    frame::write_frame(&mut *writer, FrameType::Auth, 0, 0, &auth).map_err(connection_io)?;
 
     let response = reader
         .next_frame()
@@ -314,7 +314,7 @@ fn sender_worker(
 
     while let Some(chunk) = scheduler.next_chunk() {
         frames += send_chunk(
-            &mut writer,
+            writer.as_mut(),
             &file,
             chunk,
             &mut buffer,
@@ -346,8 +346,8 @@ fn sender_worker(
     Ok(frames)
 }
 
-fn send_chunk<W: Write>(
-    writer: &mut W,
+fn send_chunk(
+    writer: &mut dyn StreamWrite,
     file: &File,
     chunk: Chunk,
     buffer: &mut FrameBuffer,
@@ -390,7 +390,7 @@ fn send_chunk<W: Write>(
 
         started.get_or_init(Instant::now);
         writer
-            .write_all(buffer.as_wire())
+            .send_frame(buffer)
             .map_err(|err| QsyncError::DataConnection(format!("write chunk frame: {err}")))?;
         if let Some(progress) = progress {
             progress.add(length as u64);

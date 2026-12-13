@@ -10,4 +10,4 @@ pub mod stream;
 
 pub use receiver::{Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats};
 pub use sender::{Progress, SenderOptions, SenderStats, send, send_streams};
-pub use stream::DataStream;
+pub use stream::{DataStream, StreamWrite};

@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use qsync_core::transfer::DataStream;
+use bytes::Bytes;
+use qsync_core::buffer::FrameBuffer;
+use qsync_core::protocol::frame::{FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
+use qsync_core::transfer::{DataStream, StreamWrite};
 use qsync_core::{QsyncError, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls;
@@ -23,12 +26,74 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 
 const ALPN: &[u8] = b"qsync/1";
 const SERVER_NAME: &str = "qsync";
-const UDP_BUFFER: libc::c_int = 32 * 1024 * 1024;
+const UDP_BUFFER: libc::c_int = 64 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const MAX_BIDI_STREAMS: u32 = 64;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const FRAME_STORAGE_LEN: usize = FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD;
+/// Bounded frame pool; in-flight frames are limited by the 32 MiB
+/// connection window, so 64 buffers cover the steady state.
+const FRAME_POOL_CAP: usize = 64;
+
+/// Recycles frame storages after quinn drops the owned `Bytes`.
+struct FramePool {
+    storage_len: usize,
+    cap: usize,
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl FramePool {
+    fn new(storage_len: usize, cap: usize) -> Self {
+        Self {
+            storage_len,
+            cap,
+            free: Mutex::new(Vec::with_capacity(cap)),
+        }
+    }
+
+    fn checkout(&self) -> Vec<u8> {
+        self.free
+            .lock()
+            .ok()
+            .and_then(|mut free| free.pop())
+            .unwrap_or_else(|| vec![0u8; self.storage_len])
+    }
+
+    fn recycle(&self, storage: Vec<u8>) {
+        if storage.len() != self.storage_len {
+            return;
+        }
+        if let Ok(mut free) = self.free.lock() {
+            if free.len() < self.cap {
+                free.push(storage);
+            }
+        }
+    }
+}
+
+/// Owned frame storage handed to quinn without copying.
+struct PooledFrame {
+    storage: Option<Vec<u8>>,
+    wire_len: usize,
+    pool: Arc<FramePool>,
+}
+
+impl AsRef<[u8]> for PooledFrame {
+    fn as_ref(&self) -> &[u8] {
+        let storage = self.storage.as_deref().unwrap_or(&[]);
+        &storage[..self.wire_len.min(storage.len())]
+    }
+}
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        if let Some(storage) = self.storage.take() {
+            self.pool.recycle(storage);
+        }
+    }
+}
 
 /// A running QUIC server endpoint.
 #[derive(Clone)]
@@ -108,6 +173,7 @@ impl QuicServer {
             _endpoint: self.endpoint.clone(),
             connection,
             runtime: Arc::clone(&self.runtime),
+            pool: Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP)),
         })
     }
 }
@@ -119,6 +185,7 @@ pub struct QuicSession {
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     runtime: Arc<QuicRuntime>,
+    pool: Arc<FramePool>,
 }
 
 impl QuicSession {
@@ -148,7 +215,15 @@ impl QuicSession {
         }
         Ok(pairs
             .into_iter()
-            .map(|(send, recv)| build_data_stream(&self.runtime, &self.connection, send, recv))
+            .map(|(send, recv)| {
+                build_data_stream(
+                    &self.runtime,
+                    &self.connection,
+                    send,
+                    recv,
+                    Arc::clone(&self.pool),
+                )
+            })
             .collect())
     }
 
@@ -190,7 +265,15 @@ impl QuicSession {
         }
         Ok(pairs
             .into_iter()
-            .map(|(send, recv)| build_data_stream(&self.runtime, &self.connection, send, recv))
+            .map(|(send, recv)| {
+                build_data_stream(
+                    &self.runtime,
+                    &self.connection,
+                    send,
+                    recv,
+                    Arc::clone(&self.pool),
+                )
+            })
             .collect())
     }
 }
@@ -297,6 +380,7 @@ pub fn probe(
                     _endpoint: endpoint,
                     connection,
                     runtime: Arc::clone(&runtime),
+                    pool: Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP)),
                 });
             }
             Ok(Err(err)) => {
@@ -410,6 +494,35 @@ impl Read for QuicReader {
 struct QuicWriter {
     send: Arc<Mutex<Option<quinn::SendStream>>>,
     runtime: Arc<QuicRuntime>,
+    pool: Arc<FramePool>,
+}
+
+impl StreamWrite for QuicWriter {
+    fn send_frame(&mut self, frame: &mut FrameBuffer) -> io::Result<()> {
+        let (storage, wire_len) = frame.take_wire_storage();
+        let replacement = self.pool.checkout();
+        frame
+            .replace_storage(replacement)
+            .map_err(|err| io::Error::other(format!("QUIC frame storage: {err}")))?;
+
+        let bytes = Bytes::from_owner(PooledFrame {
+            storage: Some(storage),
+            wire_len,
+            pool: Arc::clone(&self.pool),
+        });
+        let mut guard = self
+            .send
+            .lock()
+            .map_err(|_| io::Error::other("QUIC send stream lock poisoned"))?;
+        let send = guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("QUIC stream already finished"))?;
+        let handle = self.runtime.handle();
+        handle
+            .block_on(send.write_chunk(bytes))
+            .map_err(|err| io::Error::other(format!("QUIC stream write: {err}")))?;
+        Ok(())
+    }
 }
 
 impl Write for QuicWriter {
@@ -448,12 +561,13 @@ fn build_data_stream(
     connection: &quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    pool: Arc<FramePool>,
 ) -> DataStream {
     let send = Arc::new(Mutex::new(Some(send)));
     let writer_send = Arc::clone(&send);
     let finish_send = Arc::clone(&send);
     let shutdown_connection = connection.clone();
-    DataStream::with_hooks(
+    DataStream::with_boxed_writer(
         Box::new(QuicReader {
             runtime: Arc::clone(runtime),
             recv,
@@ -461,6 +575,7 @@ fn build_data_stream(
         Box::new(QuicWriter {
             runtime: Arc::clone(runtime),
             send: writer_send,
+            pool,
         }),
         Arc::new(move || {
             if let Ok(mut guard) = finish_send.lock() {
@@ -681,6 +796,28 @@ fn set_udp_buffers(socket: &UdpSocket) {
             );
         }
     }
+
+    let mut effective: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `socket` owns a valid fd; `effective` and `len` are valid
+    // out-parameters for getsockopt.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &mut effective as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    let expected = UDP_BUFFER * 2;
+    if rc == 0 && effective < expected {
+        tracing::warn!(
+            effective,
+            expected,
+            "UDP receive buffer capped by net.core.rmem_max; QUIC throughput may suffer"
+        );
+    }
 }
 
 fn parse_port_range(range: &str) -> Result<(u16, u16)> {
@@ -807,6 +944,22 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
 mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
+
+    #[test]
+    fn frame_pool_recycles_storage_after_bytes_drop() {
+        let pool = Arc::new(FramePool::new(64, 2));
+        let storage = pool.checkout();
+        assert_eq!(storage.len(), 64);
+        let bytes = Bytes::from_owner(PooledFrame {
+            storage: Some(storage),
+            wire_len: 10,
+            pool: Arc::clone(&pool),
+        });
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(pool.free.lock().unwrap().len(), 0);
+        drop(bytes);
+        assert_eq!(pool.free.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn probe_errors_only_fall_back_for_timeouts_and_resets() {

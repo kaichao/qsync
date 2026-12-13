@@ -26,6 +26,11 @@ impl FrameBuffer {
 
     /// Set the current payload length and return a mutable payload slice.
     pub fn payload_mut(&mut self, len: usize) -> Result<&mut [u8]> {
+        if self.storage.len() < FRAME_HEADER_LEN {
+            return Err(QsyncError::Config(
+                "frame buffer storage was taken; replace it before reuse".into(),
+            ));
+        }
         if len > self.storage.len() - FRAME_HEADER_LEN {
             return Err(QsyncError::Config(format!(
                 "frame payload {len} exceeds buffer capacity"
@@ -53,6 +58,30 @@ impl FrameBuffer {
     /// Header plus payload, ready for a single write.
     pub fn as_wire(&self) -> &[u8] {
         &self.storage[..FRAME_HEADER_LEN + self.payload_len]
+    }
+
+    /// Take the wire storage without copying it.
+    ///
+    /// The returned length is the number of valid wire bytes (header plus
+    /// payload). The caller must call [`Self::replace_storage`] before using
+    /// the buffer again.
+    pub fn take_wire_storage(&mut self) -> (Vec<u8>, usize) {
+        let storage = std::mem::take(&mut self.storage);
+        let wire_len = FRAME_HEADER_LEN + self.payload_len;
+        self.payload_len = 0;
+        (storage, wire_len)
+    }
+
+    /// Install a storage buffer after [`Self::take_wire_storage`].
+    pub fn replace_storage(&mut self, storage: Vec<u8>) -> Result<()> {
+        if storage.len() < FRAME_HEADER_LEN + 1 {
+            return Err(QsyncError::Config(
+                "frame storage must hold a header and at least one payload byte".into(),
+            ));
+        }
+        self.storage = storage;
+        self.payload_len = 0;
+        Ok(())
     }
 }
 
@@ -88,6 +117,23 @@ mod tests {
     fn rejects_oversized_payload() {
         let mut buffer = FrameBuffer::new(4).unwrap();
         assert!(buffer.payload_mut(5).is_err());
+    }
+
+    #[test]
+    fn takes_and_replaces_wire_storage() {
+        let mut buffer = FrameBuffer::new(4).unwrap();
+        buffer.payload_mut(2).unwrap().copy_from_slice(b"hi");
+        let (storage, wire_len) = buffer.take_wire_storage();
+        assert_eq!(wire_len, FRAME_HEADER_LEN + 2);
+        assert_eq!(&storage[FRAME_HEADER_LEN..wire_len], b"hi");
+        assert!(buffer.payload_mut(1).is_err());
+
+        buffer
+            .replace_storage(vec![0u8; FRAME_HEADER_LEN + 4])
+            .unwrap();
+        buffer.payload_mut(1).unwrap()[0] = b'x';
+        assert_eq!(buffer.as_wire().len(), FRAME_HEADER_LEN + 1);
+        assert!(buffer.replace_storage(vec![0u8; 4]).is_err());
     }
 
     #[test]

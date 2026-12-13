@@ -4,12 +4,47 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 
+use crate::buffer::FrameBuffer;
 use crate::error::{QsyncError, Result};
 
 /// Blocking reader half of a [`DataStream`].
 pub type StreamReader = Box<dyn Read + Send>;
+
 /// Blocking writer half of a [`DataStream`].
-pub type StreamWriter = Box<dyn Write + Send>;
+///
+/// The default frame path copies the wire bytes into the transport. QUIC
+/// overrides [`StreamWrite::send_frame`] to take ownership of the frame
+/// storage and avoid the copy.
+pub trait StreamWrite: Write + Send {
+    fn send_frame(&mut self, frame: &mut FrameBuffer) -> std::io::Result<()> {
+        self.write_all(frame.as_wire())
+    }
+}
+
+/// Adapter for transports that only implement [`Write`].
+pub struct PlainWriter<W>(pub W);
+
+impl<W: Write> Write for PlainWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.0.write_vectored(bufs)
+    }
+}
+
+impl<W: Write + Send + 'static> StreamWrite for PlainWriter<W> {}
+
+pub type StreamWriter = Box<dyn StreamWrite>;
 /// Transport close hook shared between a stream and its cancellation handle.
 pub type CloseHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -26,8 +61,26 @@ pub struct DataStream {
 }
 
 impl DataStream {
-    /// Wrap a transport with explicit graceful-finish and abort hooks.
-    pub fn with_hooks(
+    /// Wrap a plain writer with explicit graceful-finish and abort hooks.
+    pub fn with_hooks<W>(
+        reader: StreamReader,
+        writer: W,
+        finish: CloseHook,
+        shutdown: CloseHook,
+    ) -> Self
+    where
+        W: Write + Send + 'static,
+    {
+        Self {
+            reader,
+            writer: Box::new(PlainWriter(writer)),
+            finish,
+            shutdown,
+        }
+    }
+
+    /// Wrap a transport that implements [`StreamWrite`] directly.
+    pub fn with_boxed_writer(
         reader: StreamReader,
         writer: StreamWriter,
         finish: CloseHook,
@@ -58,7 +111,7 @@ impl DataStream {
         let shutdown_control = Arc::clone(&control);
         Ok(Self {
             reader: Box::new(stream),
-            writer: Box::new(writer),
+            writer: Box::new(PlainWriter(writer)),
             finish: Arc::new(move || {
                 let _ = finish_control.shutdown(Shutdown::Write);
             }),

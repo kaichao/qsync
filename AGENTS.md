@@ -111,7 +111,10 @@ Q5（2026-12-13）把 checkpoint 默认值改为 16 MiB/100 ms，真实二进制
 （QUIC 90.7 vs TCP+BBR 110.3）。P1 随后把 QUIC 默认 chunk/inflight
 改为 8 MiB/1（TCP 默认不变），默认值复验 10 GiB QUIC 101.2 vs
 TCP+BBR 110.3（91.8%），Q-G2 通过；LAN 205.7，老内核 WAN 95.0
-且正确选 QUIC、CPU 89–92%。
+且正确选 QUIC、CPU 89–92%。T1 把 QUIC UDP 缓冲请求提高到 64 MiB，
+配合 rmem_max 128 MiB 后 LAN 10 GiB 218–222、丢包归零；WAN 101.3
+（91.6%）持平。T2 零拷贝写路径后 LAN 227.3、缺页 -93%，WAN 交替
+103.3（93.9%），老内核 110.4。
 Q4 的 checkpoint 组提交屏障是主要损失；修复后产品追平 Q0 原型
 82.6%。Q-G6 仍是风险。P2/P3/P4 暂不启动。详见
 `experiments/reports/m9-q5.md`。
@@ -135,11 +138,12 @@ M4/M5 已知限制：
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 - IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
-- QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1，10GE LAN 约 200–206
-  （老内核 LAN 139–145）vs TCP 约 1121（`auto` 仍选 TCP）；10 GiB WAN
-  新内核 101.2 vs TCP+BBR 110.3（91.8%，Q-G2 通过），老内核 108.6 vs
-  CUBIC 7.9（13.7×）。剩余慢因主要是单连接约 210 MiB/s、quinn
-  BBR/TLS 和 4+ stream 的 UDP 接收缓冲；checkpoint 屏障已修复。见
+- QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
+  约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
+  约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
+  110.0（93.9%，Q-G2 通过），老内核 110.4 vs CUBIC 7.9（14.0×）。
+  剩余慢因主要是单连接约 227 MiB/s、quinn BBR/TLS 和 4+ stream 的
+  UDP 接收缓冲；checkpoint 屏障和每帧复制已修复。见
   `docs/quic-data-plane.md` §12.2。
 
 ## 4. 构建与测试

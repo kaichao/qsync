@@ -38,12 +38,20 @@
   默认 1；TCP 仍为 16 MiB/2。默认值 10 GiB 复验 QUIC 101.2 vs TCP+BBR
   110.3 MiB/s（91.8%），Q-G2 通过；LAN 205.7，老内核 WAN 95.0 且
   正确选 QUIC，无回退。
+- QUIC UDP socket buffer 请求从 32 MiB 提高到 64 MiB（内核翻倍为
+  128 MiB）。把两端 `net.core.rmem_max`/`wmem_max` 提到 128 MiB 后，
+  10GE LAN 10 GiB 从约 205 提升到 218–222 MiB/s，`RcvbufErrors`
+  归零；WAN 10 GiB 保持 101.3（91.6%），无回退。
+- QUIC 数据帧改为零拷贝写路径：sender 直接在池化缓冲中构建帧，
+  由 `Bytes::from_owner` 交给 quinn `write_chunk`。10 GiB 首次触页从
+  281 万降到 21 万，10GE LAN 227.3 MiB/s；WAN 交替 103.3 vs TCP+BBR
+  110.0（93.9%）。TCP 路径不变。
 
 ### 已知限制
 
-- 显式 QUIC 在新内核和 10GE LAN 上仍低于 TCP（P1 后 10 GiB 新内核约
-  91.8% TCP+BBR；10GE LAN 约 200 vs 1121 MiB/s）。默认 `auto` 在
-  这些场景仍选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端。
+- 显式 QUIC 在新内核和 10GE LAN 上仍低于 TCP（T2 后 10 GiB 新内核约
+  93.9% TCP+BBR；10GE LAN 约 227 vs 1121 MiB/s）。默认 `auto` 在这些
+  场景仍选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端。
 
 ### 安全
 
