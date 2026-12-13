@@ -6,9 +6,10 @@
 `--protocol tcp` 或 `--protocol quic` 显式指定（QUIC 面向无法启用内核 BBR
 的 WAN 发送端）。
 
-当前状态：v0.2.0 发布产物已构建（QUIC 数据面，见
+当前状态：v0.2.0 已于 2026-12-13 发布（QUIC 数据面，见
 [docs/release-notes-v0.2.0.md](docs/release-notes-v0.2.0.md)）；上一发布为
-v0.1.1。静态 musl 产物和 SHA-256 见 GitHub Release。
+v0.1.1。静态 musl 产物和 SHA-256 见
+[GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.2.0)。
 高延时 WAN 默认要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）；
 无法启用 BBR 的老内核由 `auto` 选 QUIC，也可用 `--protocol quic` 显式指定。
 物理 10GE 的 tmpfs 目标约

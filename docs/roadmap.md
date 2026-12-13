@@ -5,8 +5,8 @@
 > Q0-Q5 完成（2026-12-13）：Q-G1 通过；P1 将 QUIC 默认设为 8 MiB
 > chunk/inflight1，并用 UDP 缓冲与零拷贝写路径优化后，10 GiB Q-G2 达
 > 93.9%（103.3 vs TCP+BBR 110.0），
-> 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP；v0.2.0 静态
-> musl 发布产物已构建，待打 tag。
+> 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP；v0.2.0 已于
+> 2026-12-13 发布。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -388,8 +388,8 @@ required > budget => 退出码 2
 M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN 的 TCP+BBR。
 
 - **状态**：2026-12-12 设计完成，Q0 栈验证通过；Q1 数据面抽象、Q2
-  显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
-  （2026-12-13）。Q0-Q5 完成；v0.2.0 产物已构建。
+  显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布完成
+  （2026-12-13）。Q0-Q5 完成；v0.2.0 已发布。
 - **设计文档**：[quic-data-plane.md](quic-data-plane.md)。
 - **Q0 结果**：quinn 0.11.12 静态 musl 在 3.10 运行；老内核 10 GiB、
   100 ms/0.1% 下 QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；
@@ -402,7 +402,7 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   Q-G1 通过）；老内核 1% 丢包 QUIC 51.0 vs TCP 1.7，突发丢包 QUIC
   47.7 vs TCP 1.2。
   容器 NAT/UDP 回退、loopback SHA/续传和 20 次 stress 通过；Q-G6 在
-  满 1 Gbps 下仍为风险。v0.2.0 静态 musl 产物已构建。见
+  满 1 Gbps 下仍为风险。v0.2.0 随后于 2026-12-13 发布。见
   [Q4 报告](../experiments/reports/m9-q4.md)。
 - **Q5/P1 结果**：checkpoint 默认改为 16 MiB/100 ms 后，Q-G1 10 GiB
   108.6 vs TCP+CUBIC 7.9（13.7×）；Q-G2 默认 82.2%。P1 采用 QUIC
@@ -423,7 +423,7 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   - 临时自签证书 + 经 SSH 下发的 BLAKE3 指纹 pin；ALPN `qsync/1`。
   - 技术栈：quinn 0.11（BBRv1）+ rustls/ring + rcgen；Q0 硬门槛验证。
 - **阶段**：Q0 完成 → Q1 数据面抽象完成 → Q2 显式 QUIC 完成 → Q3
-  `auto` 策略完成 → Q4 产品路径矩阵与 v0.2.0 发布准备完成。
+  `auto` 策略完成 → Q4 产品路径矩阵完成 → v0.2.0 已发布（2026-12-13）。
 - **验收**：Q-G1～Q-G6，见设计文档 §10。Q-G1 为硬门槛；Q-G2 不达标不
   阻塞发布，因为新内核仍选 TCP。
 - **证据**：[M8 报告](../experiments/reports/m8-quic.md)、

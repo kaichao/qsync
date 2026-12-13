@@ -1,8 +1,8 @@
 # QUIC 数据面设计与实施计划（M9）
 
 > 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12）；Q1 数据面
-> 抽象、Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
-> （2026-12-13）。Q5 把 checkpoint 默认改为 16 MiB/100 ms（2026-12-13）：
+> 抽象、Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵完成（2026-12-13）；
+> v0.2.0 已发布（2026-12-13）。Q5 把 checkpoint 默认改为 16 MiB/100 ms：
 > Q-G1 通过（108.6 vs 7.9 MiB/s，13.7×）；P1 把 QUIC 默认 chunk/inflight
 > 改为 8 MiB/1 后，UDP 缓冲和零拷贝写路径优化，10 GiB Q-G2 达到
 > 93.9%（交替 103.3 vs TCP+BBR 110.0），10GE LAN 达到 227 MiB/s。
@@ -425,8 +425,8 @@ quic 失败。测试内核没有 BBR，auto+BBR 路径留 Q4 在目标内核验�
 
 ### Q4 WAN 矩阵与发布
 
-状态：完成（2026-12-13）。产品路径矩阵、容器 NAT/UDP、loopback 和
-v0.2.0 构建完成；Q-G1 通过（10 GiB 53.4 vs 7.2 MiB/s，7.4×），
+状态：完成（2026-12-13）。产品路径矩阵、容器 NAT/UDP 和 loopback
+验证完成；v0.2.0 已发布；Q-G1 通过（10 GiB 53.4 vs 7.2 MiB/s，7.4×），
 Q-G2 53.8% 未达 85% 但非阻塞，Q-G6 在满 1 Gbps 下仍有风险。见
 [Q4 报告](../experiments/reports/m9-q4.md)。
 
@@ -652,7 +652,7 @@ Q-G2 不允许通过调分母或改门槛制造“通过”。
   105.2（53.8%，Q-G2 未达 85%，非阻塞）；10GE LAN 两端 `auto` 选
   TCP；容器 NAT/UDP 回退和 loopback SHA/续传通过；Q-G6 满 1 Gbps 仍
   有风险。控制 SSH 增加 keepalive，修复慢速 10 GiB CUBIC 传输的空闲
-  连接超时。v0.2.0 静态 musl 产物已构建。产品 QUIC 慢于 TCP 的专项
+  连接超时。v0.2.0 已于 2026-12-13 发布。产品 QUIC 慢于 TCP 的专项
   分析见 §12.1，不在 Q4 调优。
 
 - **2026-12-13**：Q5 checkpoint 默认值改为 16 MiB/100 ms。Q-G1 通过

@@ -86,7 +86,7 @@ Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
 
 M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象、
-Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
+Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布完成
 （2026-12-13）。设计见 `docs/quic-data-plane.md`，Q0/Q4 结果见
 `experiments/reports/m9-q0.md`、`experiments/reports/m9-q4.md`。
 Q0 使用 `prototypes` 的 `m9` feature，未改生产代码；老内核 10 GiB、
@@ -103,8 +103,8 @@ TCP 1105.4；10 GiB 新内核 QUIC 56.6 vs TCP+BBR 105.2（53.8%，Q-G2
 未达 85% 但非阻塞），老内核 QUIC 53.4 vs TCP+CUBIC 7.2（7.4×，
 Q-G1 通过）；容器 NAT/UDP、loopback SHA/续传和 stress 通过；Q-G6 在
 满 1 Gbps 下仍是风险。控制 SSH 已加 `ServerAliveInterval=15`，避免
-慢速长传输的空闲控制连接被 NAT/防火墙丢弃。v0.2.0 静态 musl 产物已
-构建。
+慢速长传输的空闲控制连接被 NAT/防火墙丢弃。v0.2.0 已于 2026-12-13
+发布。
 
 Q5（2026-12-13）把 checkpoint 默认值改为 16 MiB/100 ms，真实二进制
 复测：Q-G1 108.6 vs TCP+CUBIC 7.9（13.7×）；Q-G2 同轮 82.2%
