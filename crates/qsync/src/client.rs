@@ -118,6 +118,13 @@ pub fn run(args: SendArgs) -> Result<()> {
             &mut probed,
         )?,
     };
+    tracing::info!(
+        ?protocol,
+        ?server_transport,
+        auto_bbr,
+        ?transport,
+        "data transport selected"
+    );
 
     channel.send(&ControlMessage::FileInfo {
         protocol: PROTOCOL_VERSION,

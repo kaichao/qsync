@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""M9 Q4: product-path WAN matrix for the TCP and QUIC data planes.
+
+The real qsync binary runs on the sender host and starts `qsync server` over
+SSH. netem is attached to the sender's eno5 egress and matches both TCP and
+UDP data port 41000, so both transports see the same delay/loss/rate. The
+sender's tmpfs source and the receiver's tmpfs destination are used for every
+cell; no disk or /data path is involved.
+
+Typical use:
+  python3 -I experiments/scripts/run_m9_q4.py --dry-run
+  python3 -I experiments/scripts/run_m9_q4.py --cases G1,G2 --skip-prepare
+  python3 -I experiments/scripts/run_m9_q4.py --cases LAN --repeat 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = ROOT / "experiments" / "configs" / "m9-q4.json"
+RESULTS = ROOT / "experiments" / "results" / "m9-q4"
+
+SUMMARY_RE = re.compile(
+    r"qsync: sent (\d+) bytes in ([\d.]+)s \(([\d.]+) MiB/s\), "
+    r"(\d+) chunks, (\d+) resumed"
+)
+TIMING_RE = re.compile(r"real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys\s+([\d.]+)")
+SELECTED_RE = re.compile(
+    r"data transport selected.*?protocol=(\w+).*?server_transport=(\w+)"
+    r".*?auto_bbr=(true|false).*?transport=(\w+)"
+)
+AUTO_RE = re.compile(
+    r"auto selected data transport.*?rtt_ms=([\d.]+)"
+    r".*?handshake_lost_packets=(\d+).*?transport=(\w+)"
+)
+PEAK_RE = re.compile(r"Q4_PEAK_RSS_KIB=(\d+)")
+RC_RE = re.compile(r"Q4_RC=(\d+)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+FIELDS = [
+    "case",
+    "run",
+    "sender",
+    "receiver",
+    "protocol",
+    "selected",
+    "server_transport",
+    "auto_bbr",
+    "rtt_ms",
+    "handshake_lost_packets",
+    "size_mib",
+    "delay_ms",
+    "loss_pct",
+    "gemodel",
+    "rate",
+    "tcp_cc",
+    "rc",
+    "wall_s",
+    "mib_s",
+    "cpu_user_s",
+    "cpu_sys_s",
+    "cpu_pct",
+    "peak_rss_kib",
+    "size_ok",
+    "sha_ok",
+    "note",
+]
+
+CFG: dict = {}
+ORIG_CC: dict[str, str] = {}
+SOURCE_HASH: dict[tuple[str, int], str] = {}
+
+
+def run(command, timeout, check=False):
+    try:
+        result = subprocess.run(
+            command,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or ""
+        stderr = error.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode(errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        result = subprocess.CompletedProcess(command, 124, stdout, stderr)
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(command)}\n"
+            f"{result.stderr[-2000:]}"
+        )
+    return result
+
+
+SSH_OPTS = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
+]
+
+
+def ssh(host, command, timeout=120.0, check=False):
+    target = CFG["hosts"][host]["ssh"]
+    if host == "r02":
+        inner = f"ssh {' '.join(SSH_OPTS)} {target} {shlex.quote(command)}"
+        argv = ["ssh", *SSH_OPTS, CFG["hosts"]["r01"]["ssh"], inner]
+    else:
+        argv = ["ssh", *SSH_OPTS, target, command]
+    return run(argv, timeout, check)
+
+
+def other_host(host):
+    return "r02" if host == "r01" else "r01"
+
+
+def workdir(host):
+    return CFG["hosts"][host]["workdir"]
+
+
+def source_path(size_mib):
+    return f"{CFG['source_dir']}/source-{size_mib}mib.bin"
+
+
+def dest_path(case, receiver, protocol, run_index):
+    return f"{workdir(receiver)}/q4-{case['name']}-{protocol}-{run_index}.bin"
+
+
+def ensure_source(host, size_mib, timeout):
+    path = source_path(size_mib)
+    seed = f"{CFG['source_dir']}/seed-64mib.bin"
+    copies = size_mib // 64
+    command = (
+        f"mkdir -p {CFG['source_dir']} {workdir(host)}; "
+        f"if [ ! -f {path} ] || [ \"$(stat -c %s {path} 2>/dev/null)\" != "
+        f"\"{size_mib * 1024 * 1024}\" ]; then "
+        f"[ -f {seed} ] || dd if=/dev/urandom of={seed} bs=1M count=64 2>/dev/null; "
+        f"rm -f {path}; "
+        f"for i in $(seq 1 {copies}); do cat {seed}; done > {path}; "
+        f"fi; stat -c %s {path}"
+    )
+    result = ssh(host, command, timeout=timeout, check=True)
+    actual = int(result.stdout.strip())
+    expected = size_mib * 1024 * 1024
+    if actual != expected:
+        raise RuntimeError(f"{host}:{path} has {actual} bytes, expected {expected}")
+
+
+def record_cc():
+    for host in ("r01", "r02"):
+        ORIG_CC[host] = ssh(
+            host, "sysctl -n net.ipv4.tcp_congestion_control"
+        ).stdout.strip()
+
+
+def restore_cc():
+    for host, cc in ORIG_CC.items():
+        ssh(
+            host,
+            f"sysctl -w net.ipv4.tcp_congestion_control={cc} >/dev/null 2>&1; true",
+        )
+
+
+def set_tcp_cc(host, cc):
+    available = ssh(
+        host, "sysctl -n net.ipv4.tcp_available_congestion_control"
+    ).stdout
+    if cc not in available.split():
+        raise RuntimeError(f"{host} has no {cc}: {available.strip()}")
+    ssh(host, f"sysctl -w net.ipv4.tcp_congestion_control={cc} >/dev/null", check=True)
+
+
+def clear_netem(host):
+    ssh(host, f"tc qdisc del dev {CFG['iface']} root 2>/dev/null; true")
+
+
+def apply_netem(host, case):
+    clear_netem(host)
+    if (
+        not case.get("delay_ms")
+        and not case.get("loss_pct")
+        and not case.get("rate")
+    ):
+        return
+    if case.get("gemodel"):
+        loss = f"loss gemodel {case['gemodel']}"
+    else:
+        loss = f"loss {case['loss_pct']:g}%"
+    netem = f"netem delay {case['delay_ms']}ms {loss} limit 100000"
+    if case.get("rate"):
+        netem += f" rate {case['rate']}"
+    port = CFG["data_port"]
+    commands = [
+        f"tc qdisc add dev {CFG['iface']} root handle 1: prio bands 3",
+        f"tc qdisc add dev {CFG['iface']} parent 1:3 handle 30: {netem}",
+        f"tc filter add dev {CFG['iface']} parent 1: protocol ip prio 1 "
+        f"u32 match ip protocol 6 0xff match ip dport {port} 0xffff flowid 1:3",
+        f"tc filter add dev {CFG['iface']} parent 1: protocol ip prio 1 "
+        f"u32 match ip protocol 17 0xff match ip dport {port} 0xffff flowid 1:3",
+    ]
+    for command in commands:
+        ssh(host, command, timeout=30, check=True)
+
+
+def qsync_command(case, protocol, src, dst, overwrite=True):
+    sender = case["sender"]
+    receiver = other_host(sender)
+    target = f"{CFG['hosts'][receiver]['ssh']}:{dst}"
+    port = CFG["data_port"]
+    values = [
+        CFG["qsync_bin"],
+        "send",
+        src,
+        target,
+        "--remote-bin",
+        CFG["qsync_bin"],
+        "--port-range",
+        f"{port}-{port}",
+        "--parallel",
+        str(CFG["tcp"]["parallel"]),
+        "--inflight-chunks",
+        str(CFG["tcp"]["inflight"]),
+        "--chunk-size",
+        f"{CFG['tcp']['chunk_mib']}MiB",
+        "--protocol",
+        protocol,
+    ]
+    if overwrite:
+        values.append("--overwrite")
+    return " ".join(shlex.quote(value) for value in values)
+
+
+def timed_wrapper(command):
+    script = (
+        'TIMEFORMAT="real %3R user %3U sys %3S"; '
+        'out=$(mktemp); err=$(mktemp); '
+        '{ time ' + command + '; } >"$out" 2>"$err" & pid=$!; '
+        'peak=0; '
+        'while kill -0 "$pid" 2>/dev/null; do '
+        '  for p in $(pgrep -x qsync-q4 2>/dev/null); do '
+        '    r=$(awk \'/^VmHWM:/ {print $2}\' /proc/$p/status 2>/dev/null); '
+        '    if [ -n "$r" ] && [ "$r" -gt "$peak" ]; then peak=$r; fi; '
+        '  done; '
+        '  sleep 0.5; '
+        'done; '
+        'wait "$pid"; rc=$?; '
+        'echo "Q4_RC=$rc"; echo "Q4_PEAK_RSS_KIB=$peak"; '
+        'cat "$err"; cat "$out"; rm -f "$out" "$err"; exit "$rc"'
+    )
+    return "bash -c " + shlex.quote(script)
+
+
+def base_row(case, run_index, protocol):
+    sender = case["sender"]
+    return {
+        "case": case["name"],
+        "run": run_index,
+        "sender": sender,
+        "receiver": other_host(sender),
+        "protocol": protocol,
+        "selected": "",
+        "server_transport": "",
+        "auto_bbr": "",
+        "rtt_ms": "",
+        "handshake_lost_packets": "",
+        "size_mib": case["size_mib"],
+        "delay_ms": case["delay_ms"],
+        "loss_pct": case["loss_pct"],
+        "gemodel": case.get("gemodel", ""),
+        "rate": case.get("rate") or "unlimited",
+        "tcp_cc": "",
+        "rc": 1,
+        "wall_s": "",
+        "mib_s": "",
+        "cpu_user_s": "",
+        "cpu_sys_s": "",
+        "cpu_pct": "",
+        "peak_rss_kib": "",
+        "size_ok": False,
+        "sha_ok": "",
+        "note": case.get("note", ""),
+    }
+
+
+def finish_row(row, text, result, case):
+    text = ANSI_RE.sub("", text)
+    match = RC_RE.search(text)
+    row["rc"] = int(match.group(1)) if match else result.returncode
+    summary = SUMMARY_RE.search(text)
+    if summary:
+        row["mib_s"] = round(float(summary.group(3)), 2)
+        row["wall_s"] = round(float(summary.group(2)), 3)
+    timing = TIMING_RE.search(text)
+    if timing:
+        wall = float(timing.group(1))
+        user = float(timing.group(2))
+        sys_ = float(timing.group(3))
+        if not row["wall_s"]:
+            row["wall_s"] = round(wall, 3)
+        row["cpu_user_s"] = round(user, 3)
+        row["cpu_sys_s"] = round(sys_, 3)
+        row["cpu_pct"] = round((user + sys_) / wall * 100.0, 1) if wall > 0 else ""
+    peak = PEAK_RE.search(text)
+    if peak:
+        row["peak_rss_kib"] = int(peak.group(1))
+    selected = SELECTED_RE.search(text)
+    if selected:
+        row["server_transport"] = selected.group(2)
+        row["auto_bbr"] = selected.group(3) == "true"
+        row["selected"] = selected.group(4)
+    auto = AUTO_RE.search(text)
+    if auto:
+        row["rtt_ms"] = round(float(auto.group(1)), 3)
+        row["handshake_lost_packets"] = int(auto.group(2))
+        row["selected"] = auto.group(3)
+    if not row["selected"]:
+        row["selected"] = {"tcp": "Tcp", "quic": "Quic"}.get(row["protocol"], "")
+    return row
+
+
+def sha256(host, path, timeout):
+    result = ssh(host, f"sha256sum {shlex.quote(path)} 2>/dev/null || true", timeout)
+    fields = result.stdout.split()
+    return fields[0] if fields else ""
+
+
+def run_case(case, protocol, run_index, args):
+    sender = case["sender"]
+    receiver = other_host(sender)
+    size_mib = case["size_mib"]
+    size_bytes = size_mib * 1024 * 1024
+    src = source_path(size_mib)
+    dst = dest_path(case, receiver, protocol, run_index)
+    row = base_row(case, run_index, protocol)
+
+    ssh(
+        receiver,
+        f"rm -f {shlex.quote(dst)} {shlex.quote(dst)}.qsync.part "
+        f"{shlex.quote(dst)}.qsync.meta",
+        timeout=120,
+        check=True,
+    )
+    if protocol == "tcp":
+        cc = "bbr" if CFG["hosts"][sender].get("bbr") else "cubic"
+        set_tcp_cc(sender, cc)
+        row["tcp_cc"] = cc
+
+    apply_netem(sender, case)
+    try:
+        command = timed_wrapper(qsync_command(case, protocol, src, dst))
+        result = ssh(sender, command, timeout=case.get("timeout_s", args.timeout))
+        text = result.stdout + "\n" + result.stderr
+        if result.returncode == 124:
+            ssh(sender, "pkill -f 'qsync-q4 send' 2>/dev/null; true", timeout=15)
+        finish_row(row, text, result, case)
+
+        stat = ssh(
+            receiver, f"stat -c %s {shlex.quote(dst)} 2>/dev/null || echo 0", timeout=60
+        ).stdout.strip()
+        row["size_ok"] = stat.isdigit() and int(stat) == size_bytes
+        if case.get("verify"):
+            key = (sender, size_mib)
+            if not SOURCE_HASH.get(key):
+                SOURCE_HASH[key] = sha256(sender, src, 300.0)
+            source_hash = SOURCE_HASH[key]
+            dest_hash = sha256(receiver, dst, 300.0)
+            row["sha_ok"] = bool(source_hash) and source_hash == dest_hash
+            if not row["sha_ok"]:
+                row["note"] = (row["note"] + " sha256 mismatch").strip()
+    finally:
+        clear_netem(sender)
+
+    if not args.keep_outputs:
+        ssh(
+            receiver,
+            f"rm -f {shlex.quote(dst)} {shlex.quote(dst)}.qsync.part "
+            f"{shlex.quote(dst)}.qsync.meta",
+            timeout=120,
+        )
+    return row
+
+
+def write_csv(rows, path):
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def summarize(rows):
+    print("\ncase              protocol  selected  median MiB/s    min      max  runs")
+    keys = list(dict.fromkeys((row["case"], row["protocol"]) for row in rows))
+    for case_name, protocol in keys:
+        selected = [row for row in rows if row["case"] == case_name and row["protocol"] == protocol]
+        values = [
+            float(row["mib_s"])
+            for row in selected
+            if row["rc"] == 0 and row["mib_s"] != "" and row["size_ok"]
+        ]
+        choices = sorted({row["selected"] for row in selected if row["selected"]})
+        if not values:
+            print(f"{case_name:16s} {protocol:8s} {','.join(choices):9s} {'failed':>12s}")
+            continue
+        print(
+            f"{case_name:16s} {protocol:8s} {','.join(choices):9s} "
+            f"{statistics.median(values):12.1f} {min(values):8.1f} "
+            f"{max(values):8.1f}  {len(values)}"
+        )
+    print("\nselection details:")
+    for row in rows:
+        if row["protocol"] == "auto":
+            print(
+                f"  {row['case']} run {row['run']}: selected={row['selected']} "
+                f"server_transport={row['server_transport']} "
+                f"auto_bbr={row['auto_bbr']} rtt_ms={row['rtt_ms']} "
+                f"lost={row['handshake_lost_packets']} rc={row['rc']}"
+            )
+
+
+def prepare(cases, timeout):
+    sizes = sorted({case["size_mib"] for case in cases})
+    for host in ("r01", "r02"):
+        ssh(host, f"mkdir -p {workdir(host)}", check=True)
+        ssh(
+            host,
+            "sysctl -w net.core.rmem_max=33554432 "
+            "net.core.wmem_max=33554432 >/dev/null",
+            check=True,
+        )
+        result = ssh(host, f"test -x {CFG['qsync_bin']} && echo ok || echo missing")
+        if result.stdout.strip() != "ok":
+            raise RuntimeError(f"{CFG['qsync_bin']} missing on {host}")
+        ssh(host, "command -v tc >/dev/null", check=True)
+    record_cc()
+    for host in ("r01", "r02"):
+        for size_mib in sizes:
+            ensure_source(host, size_mib, timeout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument(
+        "--cases", default="", help="comma-separated name prefixes, e.g. G1,LAN"
+    )
+    parser.add_argument("--repeat", type=int, default=0)
+    parser.add_argument(
+        "--protocols", default="", help="comma-separated protocol filter, e.g. tcp"
+    )
+    parser.add_argument("--timeout", type=float, default=2400.0)
+    parser.add_argument("--out", default="")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-prepare", action="store_true")
+    parser.add_argument("--keep-outputs", action="store_true")
+    args = parser.parse_args()
+
+    global CFG
+    with open(args.config) as handle:
+        CFG = json.load(handle)
+
+    prefixes = [prefix.strip() for prefix in args.cases.split(",") if prefix.strip()]
+    cases = [
+        dict(case)
+        for case in CFG["cases"]
+        if not prefixes or any(case["name"].startswith(p) for p in prefixes)
+    ]
+    if not cases:
+        print("no matching cases", file=sys.stderr)
+        return 2
+    if args.repeat:
+        for case in cases:
+            case["repeat"] = args.repeat
+    protocols = [p.strip() for p in args.protocols.split(",") if p.strip()]
+    if protocols:
+        for case in cases:
+            case["protocols"] = [p for p in case["protocols"] if p in protocols]
+
+    if args.dry_run:
+        for case in cases:
+            for protocol in case["protocols"]:
+                for run_index in range(1, case["repeat"] + 1):
+                    print(
+                        f"{case['name']}: sender={case['sender']} "
+                        f"size={case['size_mib']}mib delay={case['delay_ms']}ms "
+                        f"loss={case['loss_pct']:g}% gemodel={case.get('gemodel', '')!r} "
+                        f"rate={case.get('rate')} protocol={protocol} run={run_index}"
+                    )
+        return 0
+
+    if not args.skip_prepare:
+        prepare(cases, args.timeout)
+    else:
+        record_cc()
+
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    out_path = (
+        Path(args.out)
+        if args.out
+        else RESULTS
+        / f"results-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.csv"
+    )
+
+    rows = []
+    try:
+        for case in cases:
+            for protocol in case["protocols"]:
+                for run_index in range(1, case["repeat"] + 1):
+                    try:
+                        row = run_case(case, protocol, run_index, args)
+                    except RuntimeError as error:
+                        print(f"{case['name']} {protocol} run {run_index}: {error}")
+                        row = base_row(case, run_index, protocol)
+                        row["note"] = (row["note"] + f" {error}").strip()
+                    rows.append(row)
+                    write_csv(rows, out_path)
+                    print(
+                        f"{row['case']} {row['protocol']} run {row['run']}: "
+                        f"{row['selected'] or '-'} {row['mib_s'] or '-'} MiB/s "
+                        f"rc={row['rc']} size_ok={row['size_ok']} "
+                        f"sha_ok={row['sha_ok']}",
+                        flush=True,
+                    )
+    finally:
+        for host in ("r01", "r02"):
+            clear_netem(host)
+        restore_cc()
+
+    write_csv(rows, out_path)
+    print(f"\nwrote {out_path}")
+    summarize(rows)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

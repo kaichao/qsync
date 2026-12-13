@@ -24,6 +24,12 @@ impl ControlChannel {
         let mut child = Command::new(ssh)
             .arg("-o")
             .arg("BatchMode=yes")
+            // Keep the idle control channel alive during slow data phases;
+            // NAT/firewall idle timeouts otherwise close it before finish.
+            .arg("-o")
+            .arg("ServerAliveInterval=15")
+            .arg("-o")
+            .arg("ServerAliveCountMax=4")
             .arg("--")
             .arg(target)
             .arg(remote_command)

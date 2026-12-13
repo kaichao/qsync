@@ -25,6 +25,15 @@ if [[ -z "$VERSION" ]]; then
     exit 1
 fi
 
+if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
+    if ! command -v musl-gcc >/dev/null; then
+        echo "musl-gcc is required for $TARGET (install musl-tools)" >&2
+        exit 1
+    fi
+    export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-musl-gcc}"
+fi
+
 rustup target add "$TARGET"
 
 cargo build --release --locked -p qsync --target "$TARGET"
@@ -38,11 +47,11 @@ fi
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR/stage/docs"
 install -m 0755 "$BIN" "$DIST_DIR/stage/qsync"
-cp LICENSE-MIT README.md "$DIST_DIR/stage/"
+cp LICENSE-MIT THIRD_PARTY_LICENSES.md README.md "$DIST_DIR/stage/"
 cp docs/user-guide.md "docs/release-notes-v${VERSION}.md" "$DIST_DIR/stage/docs/"
 
 tar -C "$DIST_DIR/stage" -czf "$DIST_DIR/${NAME}.tar.gz" \
-    qsync LICENSE-MIT README.md docs
+    qsync LICENSE-MIT THIRD_PARTY_LICENSES.md README.md docs
 (
     cd "$DIST_DIR"
     sha256sum "${NAME}.tar.gz" > SHA256SUMS

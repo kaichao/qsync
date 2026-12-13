@@ -1,0 +1,109 @@
+# qsync v0.2.0 发布说明
+
+qsync v0.2.0 在 v0.1.1 基础上引入 M9 QUIC 数据面，并把默认数据面改为
+`--protocol auto`。发送端能用内核 BBR 时继续走 TCP+BBR；不能启用 BBR 的
+WAN 发送端可以选择或自动切换到 QUIC+BBR。
+
+## 产物
+
+| 文件 | 说明 |
+|---|---|
+| `qsync-v0.2.0-x86_64-unknown-linux-musl.tar.gz` | 静态链接二进制、许可证、第三方声明和文档 |
+| `SHA256SUMS` | tarball 的 SHA-256 校验和 |
+
+tarball 包含 `qsync`、`LICENSE-MIT`、`THIRD_PARTY_LICENSES.md`、`README.md`、
+`docs/user-guide.md` 和本发布说明。静态二进制约 31.5 MB，压缩 tarball
+约 7.5 MiB。
+
+## 本版变更
+
+- **QUIC 数据面**：quinn 0.11（BBR）、TLS 1.3、ALPN `qsync/1`、每次启动的
+  临时自签证书和经 SSH 下发的 BLAKE3 指纹 pin。一条 QUIC 连接承载 N 条双向
+  stream，复用现有 56 B 帧、AUTH、ACK 和续传语义。
+- **控制协议 v2**：`ready` 报告 `tcp_port` 和 `quic{port,cert_hash}`，
+  `file_info` 带 `transport`。发送端和接收端必须同时升级到 v0.2.0；旧版本
+  无法互操作。
+- **server `--transport tcp|quic|both`**：默认 `tcp`；`both` 同时提供 TCP 和
+  QUIC，供 `auto` 探测。
+- **client `--protocol auto|tcp|quic`**：默认 `auto`。发送端 BBR 探测成功时
+  以 `--transport tcp` 启动并只在本进程数据 socket 设置 BBR；失败时启动
+  `both`，在 `file_info` 前完成 QUIC 握手，RTT ≥ 10 ms 或握手丢包选 QUIC，
+  否则 TCP。UDP 不可达或握手超时回退 TCP；证书/TLS 错误不降级。
+- **诊断日志**：client 在 info 级别输出 `data transport selected`，记录请求
+  协议、server transport、BBR 探测结果和最终数据面。
+- **SSH keepalive**：控制 SSH 设置 `ServerAliveInterval=15` 和
+  `ServerAliveCountMax=4`，避免慢速长传输（例如老内核 CUBIC 10 GiB）中
+  空闲控制连接被 NAT/防火墙丢弃，导致数据完成后 `finish` 失败。
+- **构建与许可证**：release/CI 安装 `musl-tools` 并显式使用 `musl-gcc`；
+  CI 增加静态 musl 构建和 `NEEDED` 检查；发布包增加
+  `THIRD_PARTY_LICENSES.md`，包含 quinn-proto BBR 代码的 BSD 声明。
+
+## 安装
+
+```bash
+VERSION=v0.2.0
+BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
+curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+curl -LO "$BASE/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+install -m 0755 qsync /usr/local/bin/qsync
+```
+
+发送端和接收端必须使用同一版本。接收端无法写入 `/usr/local/bin` 时，把
+二进制放到用户目录，并通过 `--remote-bin` 指定绝对路径。
+
+## 快速开始
+
+```bash
+# 默认 auto：新内核走 TCP+BBR，无 BBR 的 WAN 发送端探测后选 QUIC 或 TCP
+qsync send /data/source.bin user@node01:/data/dest.bin \
+  --port-range 41000-41010 \
+  --remote-bin /usr/local/bin/qsync
+
+# 强制 QUIC（失败即失败，不回退 TCP）
+qsync send /data/source.bin user@node01:/data/dest.bin \
+  --protocol quic \
+  --remote-bin /usr/local/bin/qsync
+```
+
+防火墙或 NAT 需要放行同一数据端口段的 TCP 和 UDP；显式 `--protocol tcp`
+只需要 TCP，显式 `--protocol quic` 只需要 UDP。`auto` 在 UDP 被挡时会等待
+握手超时（默认 10 秒）再回退 TCP；需要快速失败时使用显式 `--protocol tcp`。
+
+## 安全边界
+
+- QUIC 数据面使用 TLS 1.3 加密；证书指纹经 SSH 控制面下发并 pin。
+- `auto` 可能选择或回退到明文 TCP。不可信网络需要强制加密时使用
+  `--protocol quic`，或用 VPN/受控隧道承载整个连接。
+- SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
+
+## Q4 实测摘要
+
+完整矩阵、NAT/防火墙和 loopback 结果见
+[M9 Q4 报告](../experiments/reports/m9-q4.md)。
+
+- 老内核发送端（3.10，无 BBR）1 Gbps/100 ms/0.1% 下 QUIC 明显高于
+  TCP+CUBIC；10 GiB 为 53.4 vs 7.2 MiB/s（7.4×），Q-G1 通过，SHA 一致。
+- 新内核发送端（5.4，BBR）10 GiB 下 QUIC 56.6 MiB/s vs TCP+BBR
+  105.2 MiB/s（53.8%），低于 Q-G2 的 85% 目标；`auto` 保持 TCP+BBR，
+  显式 `--protocol quic` 会得到更低吞吐。
+- 1% 丢包 1 GiB：老内核 QUIC 51.0 vs TCP 1.7 MiB/s（30×）；新内核
+  QUIC 52.8 vs TCP 82.2。突发丢包：新内核 QUIC 51.2 vs TCP 70.5；
+  老内核 QUIC 47.7 vs TCP 1.2（40×）。
+- LAN `auto` 在两端都选择 TCP；UDP 被防火墙阻断时 `auto` 回退 TCP，
+  显式 QUIC 以退出码 4 失败。
+
+## 支持平台与已知限制
+
+- Linux x86_64，静态 musl 二进制；控制面使用外部 OpenSSH。
+- 只传单个普通文件；不支持目录、多文件、压缩、去重、增量同步。
+- 不支持自动重连、NAT 穿透、常驻 server、多传输复用或 `qsync receive`。
+- 新内核显式 QUIC 尚未达到 TCP+BBR 的 Q-G2 85% 目标；`auto` 不受影响。
+- 10GE LAN 上显式 QUIC 约 64.5 MiB/s，TCP 约 1105 MiB/s；LAN 的 `auto`
+  选择 TCP，不要用显式 QUIC 跑高速 LAN。
+- 老内核 1 Gbps 满速时 QUIC 发送端 CPU 余量不足，目标部署应低于 1 Gbps
+  或先做 CPU/窗口调优。
+- IPv6 双栈只在 loopback 自动化测试中验证；跨机 IPv6 路径、防火墙和 NAT
+  场景尚未实测。
+- 不做默认全文件校验；正确性依赖帧/chunk 校验和最终提交语义。

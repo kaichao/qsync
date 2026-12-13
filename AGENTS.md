@@ -86,9 +86,9 @@ Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
 
 M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象、
-Q2 显式 QUIC 和 Q3 `auto` 策略已完成（2026-12-13），下一步 Q4 WAN 矩阵
-与发布。设计见 `docs/quic-data-plane.md`，Q0 结果见
-`experiments/reports/m9-q0.md`。
+Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
+（2026-12-13）。设计见 `docs/quic-data-plane.md`，Q0/Q4 结果见
+`experiments/reports/m9-q0.md`、`experiments/reports/m9-q4.md`。
 Q0 使用 `prototypes` 的 `m9` feature，未改生产代码；老内核 10 GiB、
 100 ms/0.1% 下 quinn 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×），新内核
 10 GiB 下为 TCP+BBR 的 82.6%（1 GiB 86.2%），未达 Q-G2 的 85% 但
@@ -98,7 +98,13 @@ Q0 使用 `prototypes` 的 `m9` feature，未改生产代码；老内核 10 GiB�
 数据面、证书 pin 和阻塞适配。Q3 已将默认改为 `--protocol auto`：本机
 BBR 探测决定启动 `tcp` 还是 `both`，`both` 下用 QUIC 握手 RTT/丢包
 选择，超时回退 TCP，证书错误不降级；选择规则、证书分类和
-loopback/netem 路径已测。下一步 Q4 WAN 矩阵与发布。
+loopback/netem 路径已测。Q4 产品路径：10GE LAN QUIC 64.5 MiB/s vs
+TCP 1105.4；10 GiB 新内核 QUIC 56.6 vs TCP+BBR 105.2（53.8%，Q-G2
+未达 85% 但非阻塞），老内核 QUIC 53.4 vs TCP+CUBIC 7.2（7.4×，
+Q-G1 通过）；容器 NAT/UDP、loopback SHA/续传和 stress 通过；Q-G6 在
+满 1 Gbps 下仍是风险。控制 SSH 已加 `ServerAliveInterval=15`，避免
+慢速长传输的空闲控制连接被 NAT/防火墙丢弃。v0.2.0 静态 musl 产物已
+构建。
 
 M4/M5 已知限制：
 
@@ -119,6 +125,11 @@ M4/M5 已知限制：
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 - IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
+- QUIC 产品路径在 10GE LAN 约 64.5 MiB/s vs TCP 1105.4（`auto` 仍选
+  TCP）；10 GiB WAN 新内核 56.6 vs TCP+BBR 105.2，老内核 53.4 vs Q0
+  原型 106.3。慢因待专项分析：阻塞适配器/单 runtime worker、16 MiB
+  chunk vs 8 MiB stream window、per-chunk ACK/checkpoint、单 QUIC
+  连接/单 flow、逐包 TLS；见 `docs/quic-data-plane.md` §12.1。
 
 ## 4. 构建与测试
 

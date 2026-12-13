@@ -2,9 +2,9 @@
 
 > 状态：M1～M6 已完成；v0.1.0 和 v0.1.1 已发布；M7 WAN 实验（CUBIC vs BBR）
 > 完成；M8 QUIC 评估完成（仅老内核 WAN 条件化候选）；M9 QUIC 数据面
-> 设计完成，Q0 栈验证通过（2026-12-12；Q-G2 10 GiB 82.6% 未达 85%，
-> 非阻塞）；Q1 数据面抽象、Q2 显式 QUIC、Q3 `auto` 策略完成
-> （2026-12-13），下一步 Q4 WAN 矩阵与发布。
+> Q0-Q4 完成（2026-12-13）：Q-G1 通过，Q-G2 产品路径 53.8% 未达 85%
+> 但非阻塞，`auto` 在 LAN/新内核继续选 TCP；v0.2.0 静态 musl 发布
+> 产物已构建，待打 tag。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -379,21 +379,29 @@ required > budget => 退出码 2
   数据面集成单独立项（见 §9），不随 v0.1.x 发布。证据见
   [M8 报告](../experiments/reports/m8-quic.md)。
 
-## 9. M9：QUIC 数据面集成（Q0-Q3 完成，Q4 待开始）
+## 9. M9：QUIC 数据面集成（Q0-Q4 完成）
 
 老内核 WAN 需求客观存在（发送端无法启用内核 BBR）。M8 已证明该场景下
 用户态 QUIC+BBR 相对 CUBIC 有 8～35× 的吞吐收益（0.1%/1%/突发丢包）。
 M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN 的 TCP+BBR。
 
 - **状态**：2026-12-12 设计完成，Q0 栈验证通过；Q1 数据面抽象、Q2
-  显式 QUIC、Q3 `auto` 策略完成（2026-12-13）。下一步 Q4 WAN 矩阵与
-  发布。
+  显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
+  （2026-12-13）。Q0-Q4 完成；v0.2.0 产物已构建。
 - **设计文档**：[quic-data-plane.md](quic-data-plane.md)。
 - **Q0 结果**：quinn 0.11.12 静态 musl 在 3.10 运行；老内核 10 GiB、
   100 ms/0.1% 下 QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；
   新内核 10 GiB 下 87.5 vs TCP+BBR 105.9（82.6%，1 GiB 筛选 86.2%），
   未达 Q-G2 的 85%，但不阻塞 M9；发送端 CPU 95%、RSS 46 MiB。见
   [Q0 报告](../experiments/reports/m9-q0.md)。
+- **Q4 结果**：10GE LAN 产品 QUIC 64.5 MiB/s vs TCP 1105.4（两端
+  `auto` 选 TCP）；10 GiB 新内核 QUIC 56.6 vs TCP+BBR 105.2（53.8%，
+  Q-G2 未达 85%，非阻塞），老内核 QUIC 53.4 vs TCP+CUBIC 7.2（7.4×，
+  Q-G1 通过）；老内核 1% 丢包 QUIC 51.0 vs TCP 1.7，突发丢包 QUIC
+  47.7 vs TCP 1.2。
+  容器 NAT/UDP 回退、loopback SHA/续传和 20 次 stress 通过；Q-G6 在
+  满 1 Gbps 下仍为风险。v0.2.0 静态 musl 产物已构建。见
+  [Q4 报告](../experiments/reports/m9-q4.md)。
 - **已定方案**：
   - server：`--transport tcp|quic|both`；client：`--protocol tcp|quic|auto`。
   - `auto` 在启动 server 前探测本机 BBR：可用走 TCP+BBR；不可用启动
@@ -406,8 +414,16 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   - 临时自签证书 + 经 SSH 下发的 BLAKE3 指纹 pin；ALPN `qsync/1`。
   - 技术栈：quinn 0.11（BBRv1）+ rustls/ring + rcgen；Q0 硬门槛验证。
 - **阶段**：Q0 完成 → Q1 数据面抽象完成 → Q2 显式 QUIC 完成 → Q3
-  `auto` 策略完成 → Q4 WAN 矩阵与发布。
+  `auto` 策略完成 → Q4 产品路径矩阵与 v0.2.0 发布准备完成。
 - **验收**：Q-G1～Q-G6，见设计文档 §10。Q-G1 为硬门槛；Q-G2 不达标不
   阻塞发布，因为新内核仍选 TCP。
 - **证据**：[M8 报告](../experiments/reports/m8-quic.md)、
-  [Q0 报告](../experiments/reports/m9-q0.md)。
+  [Q0 报告](../experiments/reports/m9-q0.md)、
+  [Q4 报告](../experiments/reports/m9-q4.md)。
+- **后续专项（不阻塞 v0.2.0）**：产品路径 QUIC 吞吐分析。Q4 实测 10GE
+  LAN QUIC 64.5 MiB/s vs TCP 1105.4；10 GiB WAN 新内核 56.6 vs 105.2，
+  老内核 53.4 vs Q0 原型 106.3。按嫌疑排序：阻塞适配器/单 runtime
+  worker、16 MiB chunk vs 8 MiB stream window、per-chunk ACK/checkpoint、
+  单 QUIC 连接/单 flow RSS、逐包 TLS/GSO/MTU、BBR pacing。先做
+  chunk/parallel 扫描和 perf，不先改默认值；详见
+  [quic-data-plane.md](quic-data-plane.md) §12.1。

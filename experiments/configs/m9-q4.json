@@ -1,0 +1,144 @@
+{
+  "description": "M9 Q4 product-path WAN matrix. Uses the real qsync binary over SSH; netem is applied on the sender's eno5 egress and matches TCP and UDP data port 41000. tc netem is removed after every run.",
+  "hosts": {
+    "r01": {
+      "ssh": "root@r01",
+      "ip": "10.255.11.1",
+      "role": "new-kernel sender (UEK 5.4, BBR)",
+      "bbr": true,
+      "workdir": "/dev/shm/m9-q4"
+    },
+    "r02": {
+      "ssh": "root@r02",
+      "ip": "10.255.11.2",
+      "role": "old-kernel sender (3.10, CUBIC only)",
+      "bbr": false,
+      "workdir": "/dev/shm/m9-q4"
+    }
+  },
+  "iface": "eno5",
+  "data_port": 41000,
+  "qsync_bin": "/root/m9/qsync-q4",
+  "source_dir": "/dev/shm/m8",
+  "tcp": {
+    "parallel": 8,
+    "inflight": 2,
+    "chunk_mib": 16
+  },
+  "cases": [
+    {
+      "name": "G1-old-10g",
+      "sender": "r02",
+      "size_mib": 10240,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "verify": true,
+      "note": "Q-G1 decisive: old kernel 3.10, TCP+CUBIC vs QUIC+BBR"
+    },
+    {
+      "name": "G2-new-10g",
+      "sender": "r01",
+      "size_mib": 10240,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "verify": true,
+      "note": "Q-G2 decisive: new kernel 5.4, TCP+BBR vs QUIC+BBR"
+    },
+    {
+      "name": "LAN-new",
+      "sender": "r01",
+      "size_mib": 1024,
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": null,
+      "protocols": ["auto", "tcp", "quic"],
+      "repeat": 3,
+      "note": "10GE LAN; auto must select TCP; explicit arms for reference"
+    },
+    {
+      "name": "LAN-old",
+      "sender": "r02",
+      "size_mib": 1024,
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": null,
+      "protocols": ["auto", "tcp", "quic"],
+      "repeat": 3,
+      "note": "old-kernel LAN; auto must select TCP"
+    },
+    {
+      "name": "WAN-new-1g",
+      "sender": "r01",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "note": "Q-G2 1 GiB screen; auto must use TCP+BBR"
+    },
+    {
+      "name": "WAN-old-1g",
+      "sender": "r02",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "note": "Q-G1 1 GiB screen; auto must use QUIC"
+    },
+    {
+      "name": "LOSS1-new",
+      "sender": "r01",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "note": "1% uniform loss, new-kernel sender"
+    },
+    {
+      "name": "LOSS1-old",
+      "sender": "r02",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "note": "1% uniform loss, old-kernel sender"
+    },
+    {
+      "name": "BURST-new",
+      "sender": "r01",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "gemodel": "1% 25% 100% 0%",
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "note": "burst loss, new-kernel sender"
+    },
+    {
+      "name": "BURST-old",
+      "sender": "r02",
+      "size_mib": 1024,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "gemodel": "1% 25% 100% 0%",
+      "rate": "1gbit",
+      "protocols": ["tcp", "quic"],
+      "repeat": 1,
+      "note": "burst loss, old-kernel sender"
+    }
+  ]
+}

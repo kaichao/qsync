@@ -1,0 +1,13 @@
+{
+  "image": "qsync-m5-q4:dev",
+  "size": "256MiB",
+  "parallel": 4,
+  "chunk_size": "4MiB",
+  "tmpfs_size_mb": 1024,
+  "ssh_port": 2223,
+  "port_base": 40200,
+  "port_count": 11,
+  "client_subnet": "172.32.0.0/24",
+  "server_subnet": "172.33.0.0/24",
+  "timeout_seconds": 180
+}

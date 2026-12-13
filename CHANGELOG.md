@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### 新增
 
 - `qsync send --blake3`：传输中计算源文件 BLAKE3-256，结束后向 stdout 输出
@@ -20,6 +22,20 @@
 - 默认数据面改为 `--protocol auto`：发送端可用 BBR 时走 TCP+BBR；
   不可用时探测 QUIC，RTT ≥ 10 ms 或握手丢包选 QUIC，否则 TCP。UDP
   不可达或握手超时回退 TCP；证书/TLS 错误不回退。
+- client 在 info 级别输出 `data transport selected`，记录请求协议、
+  server transport、BBR 探测结果和最终数据面，便于诊断 `auto` 选择。
+- SSH 控制通道设置 `ServerAliveInterval=15`/`ServerAliveCountMax=4`，
+  避免老内核 CUBIC 10 GiB 等慢速长传输中，空闲控制连接被 NAT/防火墙
+  丢弃导致传输完成后 `finish` 失败。
+- release/CI 构建安装 `musl-tools` 并显式使用 `musl-gcc`；CI 增加静态
+  musl 构建和 `NEEDED` 检查。发布 tarball 增加
+  `THIRD_PARTY_LICENSES.md`，包含 quinn-proto BBR 代码的 BSD 声明。
+
+### 已知限制
+
+- 显式 QUIC 在新内核和 10GE LAN 上明显低于 TCP（10 GiB 新内核约
+  53.8% TCP+BBR；10GE LAN 约 64.5 vs 1105 MiB/s）。默认 `auto` 在这些
+  场景仍选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端。
 
 ### 安全
 

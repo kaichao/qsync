@@ -1,8 +1,9 @@
 # QUIC 数据面设计与实施计划（M9）
 
-> 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12；Q-G2 10 GiB
-> 82.6% 未达 85%，非阻塞）；Q1 数据面抽象完成；Q2 显式 QUIC 完成
-> （2026-12-13）；Q3 `auto` 策略完成（2026-12-13），下一步 Q4。
+> 状态：设计完成（2026-12-12）；Q0 栈验证通过（2026-12-12）；Q1 数据面
+> 抽象、Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布准备完成
+> （2026-12-13）。Q-G1 通过；Q-G2 产品路径 53.8%，未达 85% 但非阻塞；
+> 慢因见 §12.1。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -417,6 +418,11 @@ quic 失败。测试内核没有 BBR，auto+BBR 路径留 Q4 在目标内核验�
 
 ### Q4 WAN 矩阵与发布
 
+状态：完成（2026-12-13）。产品路径矩阵、容器 NAT/UDP、loopback 和
+v0.2.0 构建完成；Q-G1 通过（10 GiB 53.4 vs 7.2 MiB/s，7.4×），
+Q-G2 53.8% 未达 85% 但非阻塞，Q-G6 在满 1 Gbps 下仍有风险。见
+[Q4 报告](../experiments/reports/m9-q4.md)。
+
 1. 用真实产品二进制重跑 M8 矩阵：老内核、新内核、LAN、0.1%/1%/突发丢包、
    1/10 GiB。
 2. 补容器 NAT/防火墙 UDP 验证。
@@ -424,35 +430,110 @@ quic 失败。测试内核没有 BBR，auto+BBR 路径留 Q4 在目标内核验�
 4. 记录二进制大小、CPU、内存和第三方许可证。
 5. 完成 M9 报告和路线图决策记录。
 
+构建与许可证（2026-12-13）：release/CI 安装 `musl-tools` 并显式设置
+`musl-gcc`/linker；CI 增加静态 musl 构建和 `NEEDED` 检查；发布 tarball
+增加 `THIRD_PARTY_LICENSES.md`，记录 quinn/rustls/ring 等依赖许可证和
+quinn-proto BBR 代码的 BSD-3-Clause 声明。产品路径 WAN/NAT/资源结果见
+[Q4 报告](../experiments/reports/m9-q4.md)。
+
 ## 12. 风险与开放项
 
-- **quinn BBR 性能**：老内核 10 GiB 106.3 MiB/s vs TCP+CUBIC 7.5，
-  满足 Q-G1；新内核 10 GiB 为 TCP+BBR 的 82.6%（1 GiB 86.2%），
-  未达 Q-G2 的 85%。主要风险是 1 Gbps 附近老内核发送端接近单核，
-  以及新内核显式 QUIC 的平替比例不足；Q-G6/Q4 必须复核。
+- **quinn BBR 性能**：产品路径 10 GiB 决定性单元中，新内核 QUIC
+  56.6 MiB/s vs TCP+BBR 105.2（53.8%，Q0 原型 82.6%）；老内核 QUIC
+  53.4 MiB/s vs TCP+CUBIC 7.2（7.4×，Q0 原型 QUIC 106.3）。1 GiB
+  筛选新内核 51.2%、老内核
+  为 Q0 原型的 54%。产品路径的 per-chunk ACK/checkpoint、整 chunk 绑
+  stream 和阻塞适配器放大了差距。Q-G2 仍是非阻塞目标；新内核 `auto`
+  保持 TCP+BBR。
 - **单连接多 stream vs N 条 TCP 连接**：共享拥塞控制可能改变丢包响应；
-  Q4 若 Q-G2 差距明显，再评估 N 条 QUIC 连接或多连接混合。
-- **用户态 CPU**：1 Gbps 下可能接近单核，老内核尤其明显；10 Gbps 不在
-  本设计范围。
+  Q4 产品数据显示差距明显，后续再评估 N 条 QUIC 连接、stream 窗口或
+  批量化 `block_on`。
+- **用户态 CPU**：1 Gbps 下可能接近单核，老内核尤其明显；Q4 老内核
+  1 GiB 58.2 MiB/s（0.49 Gbps）时约 62%，10 GiB 53.4 MiB/s 时 59.2%，
+  线性外推到 1 Gbps 约 127-132%，Q-G6 未在满 1 Gbps 下通过。10 Gbps
+  不在本设计范围。
 - **async/阻塞桥接**：`Handle::block_on` 逐次驱动读写，取消路径必须避免
-  死锁；需要 stress 测试（Q4）。
-- **中间盒**：UDP QoS/阻断、NAT 超时、PMTU 只做基础回退；真实 WAN 仍需
-  部署验证。
-- **构建与许可证**：ring 的 musl C 工具链、BSD-3-Clause BBR 文件的
-  NOTICE、二进制大小。
-- **RTT 门槛**：10 ms 是初始值；低 RTT 高丢包路径可能误判，保留显式
-  `--protocol quic` 覆盖，Q4 根据数据调整。Q3 并发 e2e 负载下 loopback
-  握手 RTT 偶尔达到 11.4 ms，`auto` 会选 QUIC；门槛包含调度抖动，Q4
-  需在真实 LAN 的空闲和负载条件下校准。
-- **auto+BBR 路径**：Q3 的自动化测试内核没有 BBR，`auto` 成功设置 BBR
-  后走 TCP 的分支只有模式映射单测；Q4 必须在目标内核验证探测、数据
-  socket 设置和吞吐没有回归。
-- **UDP 防火墙**：auto 在 UDP 被挡时要等 QUIC 握手超时（默认 10 s）
-  才回退 TCP；需要快速失败时用显式 `--protocol tcp`。Q4 补容器 NAT/
-  防火墙 UDP 验证。
+  死锁；Q4 连续 20 次 64 MiB QUIC loopback 传输无死锁，接收端 pidstat
+  峰值约 128% 单核，仍需 profiling。
+- **中间盒**：UDP QoS/阻断、NAT 超时、PMTU 只做基础回退；Q4 容器
+  DNAT/MASQUERADE 已验证 QUIC、UDP 阻断回退和显式 QUIC 失败；硬件
+  防火墙和真实 WAN 仍需部署验证。
+- **构建与许可证**：已处理。release/CI 安装 `musl-tools` 并显式设置
+  `musl-gcc`/linker；CI 增加静态 musl 构建和 `NEEDED` 检查；发布 tarball
+  增加 `THIRD_PARTY_LICENSES.md`，记录 quinn/rustls/ring 等依赖许可证和
+  quinn-proto BBR 代码的 BSD-3-Clause 声明。Q4 记录二进制大小。
+- **RTT 门槛**：10 ms 保留。Q4 真实 LAN 握手 RTT 为 1.8-2.6 ms（选 TCP），
+  WAN 为 102.5 ms（选 QUIC），没有误判；Q3 并发 e2e 负载下 loopback
+  RTT 偶尔到 11.4 ms 的抖动仍记录为已知边界，真实 LAN 未复现。
+- **auto+BBR 路径**：Q4 在 r01（5.4，BBR）验证 `auto` 以
+  `server_transport=Tcp auto_bbr=true` 运行，1 GiB WAN 95.5 MiB/s，
+  与显式 TCP+BBR 的 98.9 在噪声范围内；探测和数据 socket BBR 设置无回归。
+- **UDP 防火墙**：Q4 容器 NAT 验证：UDP 放行时显式 QUIC 192.4 MiB/s；
+  UDP 阻断时 `auto` 10.5 s 后回退 TCP 并成功，显式 QUIC 10.3 s 后以
+  退出码 4 失败、不回退。需要快速失败时仍建议显式 `--protocol tcp`。
 - **流控窗口**：连接/stream 窗口和 socket buffer 需要实测，不能照搬 M8
   原型的 256 MiB。
 - **协议 v2 破坏性变更**：当前无部署，接受；版本不匹配按退出码 9。
+
+### 12.1 产品路径 QUIC 吞吐低于 TCP 的待分析项
+
+2026-12-13 Q4 观测：1 GiB、10GE LAN、无 netem，产品 `--protocol quic`
+中位数 64.5 MiB/s（55.2-65.2），TCP 1105.4 MiB/s（1090.1-1111.2）；
+10 GiB WAN 新内核 QUIC 56.6 vs TCP+BBR 105.2，老内核 QUIC 53.4 vs
+TCP+CUBIC 7.2（7.4×；Q0 原型 QUIC 106.3）。LAN `auto` 两端仍选 TCP。
+该差距不是内核版本问题，而是
+用户态 QUIC 路径与内核 TCP 路径的差异；Q4 不做调优，单列为后续专项。
+
+分层原因（按当前证据排序）：
+
+1. **阻塞适配器 + 单 runtime worker**：`quic.rs` 的 runtime 为
+   `worker_threads(1)`，8 个 worker 每次 read/write 调用
+   `Handle::block_on`；UDP 收发、ACK、定时器和窗口更新集中在一个
+   runtime worker。实测 1 GiB LAN QUIC 客户端 CPU 仅 27%，loopback
+   接收端 `pidstat` 峰值约 128% 单核，瓶颈更像接收端适配器/包处理。
+   M8 的异步 quiche 原型 LAN 可达 202 MiB/s；Q0 的异步 quinn 原型
+   loopback 156 MiB/s，均没有产品的 per-chunk ACK 和阻塞适配。
+2. **16 MiB chunk > 8 MiB stream window**：每个 chunk 发送过程中必须
+   等待窗口更新；Q2 loopback 的 4 MiB chunk 174.6 vs 16 MiB 110.2
+   是直接线索。后续专项需要补 4/8/16 MiB 扫描。
+3. **per-chunk ACK/checkpoint 屏障**：发送端每个 chunk 等接收端
+   `fdatasync` + bitmap/meta 更新 + `ACK_COMMIT` 才释放 in-flight；
+   相比 Q0 原型的无应用层 ACK，每秒只有 2/chunk in-flight 的节奏更
+   容易被接收端 commit 抖动放大。
+4. **单 QUIC 连接/单 UDP 五元组 vs 8 条 TCP 连接**：8 条 TCP 连接可
+   分散到多个 RSS 队列/CPU；8 条 QUIC stream 共享一个 UDP socket、
+   一套拥塞控制和一条 flow 的 RSS 归属，聚合吞吐不能按 stream 线性扩展。
+5. **用户态逐包 TLS/包率/GSO/MTU**：TCP 数据面明文且可用 TSO/GSO/GRO；
+   QUIC 每包 AEAD/头部保护。10GE 1 GiB/s 约需 90 万包/s，用户态每包
+   开销、UDP GSO/GRO 是否启用、MTU 大小都会放大差距。
+6. **QUIC BBR pacing/定时器**：quinn BBRv1 在用户态 pacing，低 RTT LAN
+   下的定时器粒度和唤醒会影响利用率；但 Q0 同样用 quinn BBR，说明它
+   不是 60 MiB/s 的主因，更多是 1-4 把效果吃掉。
+
+固有层：内核 TCP 有 TSO/GSO/GRO、校验和/分段卸载、NAPI 批量收包和
+多 socket 并行；M8 的 quiche 原型在同样 10GE LAN 上也只有 202 vs
+TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
+仍有约 5 倍固有差距。产品 64.5 只有 M8 原型的约 32%，额外约 3 倍损失
+来自产品路径。
+
+补充：Q4 发送端 CPU 为 27-59%（LAN 27%，10 GiB 新内核 33.5%，老内核
+59.2%），远未饱和，单纯增加核数不会线性提升带宽。多核只有在多 QUIC
+连接/多 endpoint、`worker_threads > 1`、批量 `block_on`、UDP GSO/GRO
+或 RPS 等并行化后才有收益；单 flow 的 RSS 归属和单 runtime worker 是
+串行部分，Amdahl 限制明显。
+
+后续专项验证顺序（不在 Q4 内改默认值）：
+
+1. 4/8/16 MiB chunk × `--parallel` 1/8/16/32 扫描；若 4 MiB 明显提升，
+   指向 stream window/chunk 绑定；若 parallel 无变化，指向单 flow/
+   runtime worker。
+2. 接收端 `perf record -g`/`perf stat`：`ring`、`quinn`、`memcpy`、
+   `futex`、context-switch；对比 TCP。
+3. `strace -c`/`perf trace` 统计 sendmsg/recvmsg 包率；`ethtool -k`
+   看 GSO/GRO；`ss -u -m`、`nstat -az Udp*` 看丢包/缓冲；确认 MTU。
+4. 同一 10GE 链路跑 Q0 `m9-quic` 异步原型作对照，量化产品层损失。
+5. 多 QUIC 连接实验，确认单 flow/RSS 是否是硬限制。
+6. 适配器批量化/多 worker A/B；有 profiling 依据后再改默认值。
 
 ## 13. 决策记录
 
@@ -495,6 +576,13 @@ quic 失败。测试内核没有 BBR，auto+BBR 路径留 Q4 在目标内核验�
   和 loopback 低 RTT 选 TCP 已自动化；netem 60 ms 手工验证选 QUIC 并
   完成传输，UDP 阻断验证回退和显式 quic 失败。测试内核无 BBR，
   auto+BBR 路径留 Q4。
+- **2026-12-13**：Q4 完成。产品路径矩阵：老内核 10 GiB QUIC 53.4 vs
+  TCP+CUBIC 7.2（7.4×，Q-G1 通过）；新内核 QUIC 56.6 vs TCP+BBR
+  105.2（53.8%，Q-G2 未达 85%，非阻塞）；10GE LAN 两端 `auto` 选
+  TCP；容器 NAT/UDP 回退和 loopback SHA/续传通过；Q-G6 满 1 Gbps 仍
+  有风险。控制 SSH 增加 keepalive，修复慢速 10 GiB CUBIC 传输的空闲
+  连接超时。v0.2.0 静态 musl 产物已构建。产品 QUIC 慢于 TCP 的专项
+  分析见 §12.1，不在 Q4 调优。
 
 ## 14. 参考
 

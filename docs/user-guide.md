@@ -434,6 +434,12 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透、反向连接或服务发现。
 - 不支持预先启动一个 server 供多个 send 复用。
+- 显式 `--protocol quic` 的吞吐可能明显低于 TCP：10GE LAN 实测约
+  65 MiB/s vs TCP 1100+，新内核 WAN 也低于 TCP+BBR。默认 `auto` 会在
+  LAN 和新内核选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端，
+  或需要强制加密时。
+- 老内核发送端在 1 Gbps 满速时 QUIC 的 CPU 余量不足；目标部署应低于
+  1 Gbps，或先在目标硬件上做 CPU/窗口调优。
 - 不保留源文件 mode/mtime/xattr；目标权限由接收端 umask 决定。
 - 不做默认全文件校验；传输正确性依赖帧/chunk 校验和最终提交语义。
 - IPv6 双栈监听已在 loopback 自动化测试中验证；跨机 IPv6 路径、防火墙和 NAT
