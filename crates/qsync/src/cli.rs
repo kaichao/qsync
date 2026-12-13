@@ -34,7 +34,7 @@ pub struct SendArgs {
     pub source: PathBuf,
     /// Remote destination: user@host:/path/file or user@[ipv6]:/path/file.
     pub destination: String,
-    /// Number of data connections or QUIC streams, 1..=32.
+    /// Number of data connections or total QUIC streams, 1..=32.
     #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
     pub parallel: usize,
     /// Chunk size, 4..=64 MiB and 1 MiB aligned; default 16 MiB for TCP
@@ -82,6 +82,12 @@ pub struct SendArgs {
     /// Data transport: auto, tcp or quic.
     #[arg(long, default_value = "auto")]
     pub protocol: String,
+    /// Independent QUIC connections, 1..=16; only used for QUIC.
+    #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
+    pub quic_connections: usize,
+    /// Total QUIC UDP socket buffer budget, split across connections.
+    #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
+    pub quic_udp_buffer: u64,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -115,6 +121,12 @@ pub struct ServerArgs {
     /// Data port range, A-B. Defaults to an ephemeral port.
     #[arg(long)]
     pub port_range: Option<String>,
+    /// Independent QUIC connections, 1..=16.
+    #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
+    pub quic_connections: usize,
+    /// Total QUIC UDP socket buffer budget, split across connections.
+    #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
+    pub quic_udp_buffer: u64,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -131,6 +143,20 @@ fn parse_positive_size(input: &str) -> std::result::Result<u64, String> {
         return Err(format!("size {input:?} must be greater than zero"));
     }
     Ok(bytes)
+}
+
+fn parse_quic_connections(input: &str) -> std::result::Result<usize, String> {
+    let value = input
+        .trim()
+        .parse::<usize>()
+        .map_err(|err| format!("invalid QUIC connection count {input:?}: {err}"))?;
+    if !(1..=qsync_core::config::MAX_QUIC_CONNECTIONS).contains(&value) {
+        return Err(format!(
+            "QUIC connections must be 1..={}",
+            qsync_core::config::MAX_QUIC_CONNECTIONS
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_inflight(input: &str) -> std::result::Result<usize, String> {
@@ -288,6 +314,32 @@ mod tests {
         assert!(parse_inflight("0").is_err());
         assert!(parse_inflight("9").is_err());
         assert!(parse_inflight("nope").is_err());
+    }
+
+    #[test]
+    fn parses_quic_connection_range() {
+        assert_eq!(parse_quic_connections("1").unwrap(), 1);
+        assert_eq!(parse_quic_connections("16").unwrap(), 16);
+        assert!(parse_quic_connections("0").is_err());
+        assert!(parse_quic_connections("17").is_err());
+        assert!(parse_quic_connections("nope").is_err());
+    }
+
+    #[test]
+    fn quic_defaults_are_stable() {
+        let cli = Cli::try_parse_from(["qsync", "send", "source.bin", "host:/dest.bin"]).unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.quic_connections, 1);
+        assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
+
+        let cli = Cli::try_parse_from(["qsync", "server", "--stdio"]).unwrap();
+        let Command::Server(args) = cli.command else {
+            panic!("expected server command");
+        };
+        assert_eq!(args.quic_connections, 1);
+        assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
     }
 
     #[test]

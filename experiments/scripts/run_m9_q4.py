@@ -54,6 +54,8 @@ FIELDS = [
     "sender",
     "receiver",
     "protocol",
+    "quic_connections",
+    "quic_udp_buffer_mib",
     "selected",
     "server_transport",
     "auto_bbr",
@@ -209,14 +211,19 @@ def apply_netem(host, case):
     if case.get("rate"):
         netem += f" rate {case['rate']}"
     port = CFG["data_port"]
+    connections = max(int(case.get("quic_connections", 1)), 1)
     commands = [
         f"tc qdisc add dev {CFG['iface']} root handle 1: prio bands 3",
         f"tc qdisc add dev {CFG['iface']} parent 1:3 handle 30: {netem}",
         f"tc filter add dev {CFG['iface']} parent 1: protocol ip prio 1 "
         f"u32 match ip protocol 6 0xff match ip dport {port} 0xffff flowid 1:3",
-        f"tc filter add dev {CFG['iface']} parent 1: protocol ip prio 1 "
-        f"u32 match ip protocol 17 0xff match ip dport {port} 0xffff flowid 1:3",
     ]
+    for offset in range(connections):
+        commands.append(
+            f"tc filter add dev {CFG['iface']} parent 1: protocol ip prio 1 "
+            f"u32 match ip protocol 17 0xff match ip dport {port + offset} 0xffff "
+            f"flowid 1:3"
+        )
     for command in commands:
         ssh(host, command, timeout=30, check=True)
 
@@ -226,6 +233,8 @@ def qsync_command(case, protocol, src, dst, overwrite=True):
     receiver = other_host(sender)
     target = f"{CFG['hosts'][receiver]['ssh']}:{dst}"
     port = CFG["data_port"]
+    connections = max(int(case.get("quic_connections", 1)), 1)
+    width = 1 if protocol == "tcp" else connections
     values = [
         CFG["qsync_bin"],
         "send",
@@ -234,29 +243,39 @@ def qsync_command(case, protocol, src, dst, overwrite=True):
         "--remote-bin",
         CFG["qsync_bin"],
         "--port-range",
-        f"{port}-{port}",
+        f"{port}-{port + width - 1}",
         "--parallel",
-        str(CFG["tcp"]["parallel"]),
+        str(case.get("parallel", CFG["tcp"]["parallel"])),
         "--inflight-chunks",
-        str(CFG["tcp"]["inflight"]),
+        str(case.get("inflight", CFG["tcp"]["inflight"])),
         "--chunk-size",
-        f"{CFG['tcp']['chunk_mib']}MiB",
+        f"{case.get('chunk_mib', CFG['tcp']['chunk_mib'])}MiB",
         "--protocol",
         protocol,
     ]
+    if "quic_connections" in case or "quic_udp_buffer_mib" in case:
+        values.extend(
+            [
+                "--quic-connections",
+                str(connections),
+                "--quic-udp-buffer",
+                f"{int(case.get('quic_udp_buffer_mib', 64))}MiB",
+            ]
+        )
     if overwrite:
         values.append("--overwrite")
     return " ".join(shlex.quote(value) for value in values)
 
 
 def timed_wrapper(command):
+    proc_name = CFG.get("proc_name", "qsync-q4")
     script = (
         'TIMEFORMAT="real %3R user %3U sys %3S"; '
         'out=$(mktemp); err=$(mktemp); '
         '{ time ' + command + '; } >"$out" 2>"$err" & pid=$!; '
         'peak=0; '
         'while kill -0 "$pid" 2>/dev/null; do '
-        '  for p in $(pgrep -x qsync-q4 2>/dev/null); do '
+        f'  for p in $(pgrep -x {proc_name} 2>/dev/null); do '
         '    r=$(awk \'/^VmHWM:/ {print $2}\' /proc/$p/status 2>/dev/null); '
         '    if [ -n "$r" ] && [ "$r" -gt "$peak" ]; then peak=$r; fi; '
         '  done; '
@@ -277,6 +296,8 @@ def base_row(case, run_index, protocol):
         "sender": sender,
         "receiver": other_host(sender),
         "protocol": protocol,
+        "quic_connections": int(case.get("quic_connections", 1)),
+        "quic_udp_buffer_mib": int(case.get("quic_udp_buffer_mib", 64)),
         "selected": "",
         "server_transport": "",
         "auto_bbr": "",
@@ -370,7 +391,8 @@ def run_case(case, protocol, run_index, args):
         result = ssh(sender, command, timeout=case.get("timeout_s", args.timeout))
         text = result.stdout + "\n" + result.stderr
         if result.returncode == 124:
-            ssh(sender, "pkill -f 'qsync-q4 send' 2>/dev/null; true", timeout=15)
+            proc_name = CFG.get("proc_name", "qsync-q4")
+            ssh(sender, f"pkill -f '{proc_name} send' 2>/dev/null; true", timeout=15)
         finish_row(row, text, result, case)
 
         stat = ssh(
@@ -438,12 +460,13 @@ def summarize(rows):
 
 def prepare(cases, timeout):
     sizes = sorted({case["size_mib"] for case in cases})
+    rmem_max = int(CFG.get("rmem_max_bytes", 33554432))
     for host in ("r01", "r02"):
         ssh(host, f"mkdir -p {workdir(host)}", check=True)
         ssh(
             host,
-            "sysctl -w net.core.rmem_max=33554432 "
-            "net.core.wmem_max=33554432 >/dev/null",
+            f"sysctl -w net.core.rmem_max={rmem_max} "
+            f"net.core.wmem_max={rmem_max} >/dev/null",
             check=True,
         )
         result = ssh(host, f"test -x {CFG['qsync_bin']} && echo ok || echo missing")

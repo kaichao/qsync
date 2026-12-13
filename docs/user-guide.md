@@ -128,9 +128,10 @@ server 默认使用临时端口；生产环境建议指定范围：
 
 接收端必须放行该范围。默认 `auto` 在发送端不能用 BBR 时会同时建立 TCP 和
 QUIC 监听并做探测，因此建议同一端口段同时放行 TCP 和 UDP；显式
-`--protocol tcp` 只需 TCP，显式 `--protocol quic` 只需 UDP。如果经过 NAT
-或容器端口映射，还要把该范围映射到 receiver。qsync 不做 NAT 穿透，也不做
-反向连接。
+`--protocol tcp` 只需 TCP，显式 `--protocol quic` 只需 UDP。
+`--quic-connections N` 要求范围至少包含 N 个 UDP 端口，否则参数错误。
+如果经过 NAT 或容器端口映射，还要把该范围映射到 receiver。qsync 不做
+NAT 穿透，也不做反向连接。
 
 ### 3.5 目标路径
 
@@ -328,17 +329,19 @@ inflight 1 避免每个 stream 堆积未提交 chunk；10 GiB WAN（100 ms/0.1%�
 [M9 Q5 报告](../experiments/reports/m9-q5.md)。显式传入的
 `--chunk-size`/`--inflight-chunks` 始终优先。
 
-QUIC 还会把 UDP socket 缓冲请求为 64 MiB（内核翻倍为 128 MiB）。要真正
-生效，两端需要把上限提高到至少 64 MiB，推荐 128 MiB：
+QUIC 的 UDP 缓冲是总预算：`--quic-udp-buffer` 默认 64 MiB，按
+`--quic-connections` 均分，每 socket 至少 4 MiB。N=1 时与旧版的 64 MiB
+单 socket 请求等价。内核会把每个请求翻倍，因此要真正生效，两端需要把
+上限提高到至少总预算的两倍，推荐 256 MiB：
 
 ```bash
-sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+sysctl -w net.core.rmem_max=268435456 net.core.wmem_max=268435456
 ```
 
-10GE LAN、p8、10 GiB 实测：默认 32 MiB 上限时约 205 MiB/s，且每 10 GiB
-有约 82 万 `RcvbufErrors`；提高上限并启用零拷贝写路径后为 227 MiB/s，
-丢包为 0。未提高
-上限时 qsync 只记录告警，行为与旧版一致，不会回退。
+10GE LAN、p8、10 GiB 单连接实测：默认 32 MiB 上限时约 205 MiB/s，且每
+10 GiB 有约 82 万 `RcvbufErrors`；提高上限并启用零拷贝写路径后为
+227 MiB/s，丢包为 0。未提高上限时 qsync 只记录告警，行为与旧版一致，
+不会回退。
 
 checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
 QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
@@ -360,8 +363,15 @@ QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker
 这些只是起点，必须用目标磁盘/NVMe 的 `fdatasync` 延迟和实际吞吐验证。
 100GE 下每 chunk 持久化后再 `ACK_COMMIT` 的模型本身可能成为瓶颈，需要
 批量提交、解耦“已接收/已持久化”两级 ACK 或多连接，单改默认值不够。
-另外单条 QUIC 连接在当前 CPU 上约 210 MiB/s，25GE 以上 LAN 应继续用
-TCP 多连接；`auto` 在 BBR 可用时本来就会选 TCP。
+另外单条 QUIC 连接在当前 CPU 上约 227 MiB/s（10GE LAN），25GE 以上 LAN
+应继续用 TCP 多连接；`auto` 在 BBR 可用时本来就会选 TCP。显式 QUIC 可用
+`--quic-connections N` 把用户态包处理分到 N 条连接；D2 产品路径 1 GiB
+10GE LAN 中，新内核接收端 N=1/2/4/8 约为 227/380/657/922 MiB/s，
+10 GiB N=8 约 1070 MiB/s；CentOS 7（3.10）接收端约
+186/344/474/501 MiB/s，N=8 加 `--inflight-chunks 4` 约 569 MiB/s。
+接收端内核决定 LAN N=8 的上限；N=16 没有继续提升。老内核 1 Gbps WAN
+的 N=2–4 保持链路速率，并把单连接 CPU 热点从约 85% 降到约 16%。
+默认仍是 1 连接，`auto` 不会自动调 N。
 
 参考结果：
 
@@ -420,7 +430,9 @@ qsync send <source> <user@host:path> [options]
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 |
 | `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s |
 | `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
-| `--port-range A-B` | 数据端口范围 | 临时端口 |
+| `--port-range A-B` | 数据端口范围；QUIC 至少包含 N 个端口 | 临时端口 |
+| `--quic-connections N` | 独立 QUIC 连接数；要求 N ≤ `--parallel` | 1，1～16 |
+| `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算，按连接均分 | 64 MiB |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
 | `--overwrite` | 覆盖目标或重建残留状态 | false |
@@ -439,7 +451,8 @@ qsync send <source> <user@host:path> [options]
 ```text
 qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
   [--checkpoint-interval DURATION] [--idle-timeout DURATION] \
-  [--port-range A-B] [--verbose]
+  [--port-range A-B] [--quic-connections N] [--quic-udp-buffer SIZE] \
+  [--verbose]
 ```
 
 这是内部接收端命令，通常不需要手工执行；它由 `qsync send` 通过 SSH 启动。

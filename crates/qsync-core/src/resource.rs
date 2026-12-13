@@ -10,17 +10,37 @@ use crate::error::{QsyncError, Result};
 
 /// Fixed process overhead assumed by the budget check.
 pub const FIXED_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
-/// Conservative QUIC connection-level buffer estimate. The 64 MiB socket
-/// option is doubled by the kernel, so one direction can reserve 128 MiB.
-pub const QUIC_CONNECTION_OVERHEAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Per-connection QUIC runtime, endpoint, TLS and connection state.
+pub const QUIC_CONNECTION_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
 /// Conservative QUIC per-stream receive-window estimate.
 pub const QUIC_STREAM_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
+/// One shared frame pool for all QUIC connections.
+pub const QUIC_FRAME_POOL_BYTES: u64 = 64 * 1024 * 1024;
+/// Smallest per-socket UDP buffer. A larger `--quic-udp-buffer` budget is
+/// split evenly across connections; below this floor the per-socket request
+/// is clamped upward.
+pub const MIN_QUIC_UDP_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
 /// `MemAvailable` is divided by this value to obtain the 20% budget.
 const MEMORY_RATIO_DIVISOR: u64 = 5;
 
-/// Extra process memory assumed for a QUIC data plane.
-pub fn quic_overhead(parallel: usize) -> u64 {
-    QUIC_CONNECTION_OVERHEAD_BYTES + parallel as u64 * QUIC_STREAM_OVERHEAD_BYTES
+/// Per-connection share of the `--quic-udp-buffer` total budget.
+pub fn quic_udp_buffer_per_connection(total: u64, connections: usize) -> u64 {
+    let connections = connections.max(1) as u64;
+    (total / connections).max(MIN_QUIC_UDP_BUFFER_BYTES)
+}
+
+/// Extra process memory assumed for a QUIC data plane with `connections`
+/// independent connections and `parallel` total streams.
+pub fn quic_overhead(parallel: usize, connections: usize, udp_buffer: u64) -> u64 {
+    let connections = connections.max(1);
+    let per_socket = quic_udp_buffer_per_connection(udp_buffer, connections);
+    let udp_total = per_socket.saturating_mul(connections as u64);
+    // The kernel doubles SO_RCVBUF/SO_SNDBUF; reserve both.
+    udp_total
+        .saturating_mul(2)
+        .saturating_add(QUIC_FRAME_POOL_BYTES)
+        .saturating_add(connections as u64 * QUIC_CONNECTION_OVERHEAD_BYTES)
+        .saturating_add(parallel as u64 * QUIC_STREAM_OVERHEAD_BYTES)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,11 +143,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_overhead_scales_with_streams() {
-        assert_eq!(quic_overhead(0), QUIC_CONNECTION_OVERHEAD_BYTES);
+    fn quic_overhead_scales_with_streams_and_connections() {
+        let one = quic_overhead(8, 1, 64 * 1024 * 1024);
+        let four = quic_overhead(8, 4, 64 * 1024 * 1024);
+        assert!(four > one);
         assert_eq!(
-            quic_overhead(8),
-            QUIC_CONNECTION_OVERHEAD_BYTES + 8 * QUIC_STREAM_OVERHEAD_BYTES
+            one,
+            64 * 1024 * 1024 * 2
+                + QUIC_FRAME_POOL_BYTES
+                + QUIC_CONNECTION_OVERHEAD_BYTES
+                + 8 * QUIC_STREAM_OVERHEAD_BYTES
+        );
+    }
+
+    #[test]
+    fn quic_udp_buffer_is_split_with_a_floor() {
+        assert_eq!(
+            quic_udp_buffer_per_connection(64 * 1024 * 1024, 1),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            quic_udp_buffer_per_connection(64 * 1024 * 1024, 16),
+            MIN_QUIC_UDP_BUFFER_BYTES
+        );
+        assert_eq!(
+            quic_udp_buffer_per_connection(8 * 1024 * 1024, 16),
+            MIN_QUIC_UDP_BUFFER_BYTES
         );
     }
 

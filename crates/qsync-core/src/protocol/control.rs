@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::{Bitmap, SourceIdentity};
 use crate::chunk::ChunkPlan;
 use crate::config::{
-    CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MIN_CHUNK_SIZE, MIN_PARALLEL,
+    CHUNK_SIZE_ALIGNMENT, MAX_CHUNK_SIZE, MAX_PARALLEL, MAX_QUIC_CONNECTIONS, MIN_CHUNK_SIZE,
+    MIN_PARALLEL,
 };
 use crate::error::{ErrorCode, QsyncError, Result};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_DEST_PATH_BYTES: usize = 4096;
 pub const TOKEN_BYTES: usize = 32;
@@ -57,12 +58,16 @@ impl Transport {
     }
 }
 
-/// QUIC endpoint information published in `ready`.
+/// QUIC endpoints published in `ready`.
+///
+/// All connections use one certificate; `ports` has exactly `connections`
+/// distinct UDP ports. Protocol v3 replaces the single `port` field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuicInfo {
-    pub port: u16,
+    pub ports: Vec<u16>,
     /// BLAKE3-256 of the server certificate DER, lowercase hex.
     pub cert_hash: String,
+    pub connections: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,8 +136,29 @@ impl ControlMessage {
                     }
                 }
                 if let Some(quic) = quic {
-                    if quic.port == 0 {
-                        return Err(protocol_error("ready.quic.port must be non-zero"));
+                    if quic.connections == 0 || quic.connections as usize > MAX_QUIC_CONNECTIONS {
+                        return Err(protocol_error(format!(
+                            "ready.quic.connections must be 1..={MAX_QUIC_CONNECTIONS}"
+                        )));
+                    }
+                    if quic.ports.len() != quic.connections as usize {
+                        return Err(protocol_error(format!(
+                            "ready.quic.ports has {} entries but connections is {}",
+                            quic.ports.len(),
+                            quic.connections
+                        )));
+                    }
+                    for (index, port) in quic.ports.iter().enumerate() {
+                        if *port == 0 {
+                            return Err(protocol_error(format!(
+                                "ready.quic.ports[{index}] must be non-zero"
+                            )));
+                        }
+                        if quic.ports[..index].contains(port) {
+                            return Err(protocol_error(format!(
+                                "ready.quic.ports[{index}] duplicates an earlier port"
+                            )));
+                        }
                     }
                     decode_hex_fixed::<32>(&quic.cert_hash, "ready.quic.cert_hash")?;
                 }
@@ -413,8 +439,9 @@ mod tests {
                 token: token(),
                 tcp_port: Some(41000),
                 quic: Some(QuicInfo {
-                    port: 41000,
+                    ports: vec![41000, 41001],
                     cert_hash: "ef".repeat(32),
+                    connections: 2,
                 }),
             },
             ControlMessage::FileInfo {
@@ -576,8 +603,9 @@ mod tests {
             token: token(),
             tcp_port: None,
             quic: Some(QuicInfo {
-                port: 0,
+                ports: vec![0],
                 cert_hash: "ef".repeat(32),
+                connections: 1,
             }),
         };
         assert!(zero_quic.validate().is_err());
@@ -587,11 +615,48 @@ mod tests {
             token: token(),
             tcp_port: None,
             quic: Some(QuicInfo {
-                port: 4433,
+                ports: vec![4433],
                 cert_hash: "abcd".into(),
+                connections: 1,
             }),
         };
         assert!(bad_hash.validate().is_err());
+
+        let port_count_mismatch = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: Some(QuicInfo {
+                ports: vec![4433, 4434],
+                cert_hash: "ef".repeat(32),
+                connections: 1,
+            }),
+        };
+        assert!(port_count_mismatch.validate().is_err());
+
+        let duplicate_port = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: Some(QuicInfo {
+                ports: vec![4433, 4433],
+                cert_hash: "ef".repeat(32),
+                connections: 2,
+            }),
+        };
+        assert!(duplicate_port.validate().is_err());
+
+        let too_many_connections = ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: token(),
+            tcp_port: None,
+            quic: Some(QuicInfo {
+                ports: (1..=17).collect(),
+                cert_hash: "ef".repeat(32),
+                connections: 17,
+            }),
+        };
+        assert!(too_many_connections.validate().is_err());
     }
 
     #[test]

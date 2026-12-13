@@ -1,0 +1,151 @@
+{
+  "description": "M9 D1 multi-connection QUIC prototype. Each case runs N independent connections on the r01/r02 10GE link; WAN cases add netem on the sender egress and match the base UDP port range.",
+  "hosts": {
+    "r01": {
+      "ssh": "root@r01",
+      "ip": "10.255.11.1",
+      "role": "new-kernel 5.4 sender/receiver"
+    },
+    "r02": {
+      "ssh": "root@r02",
+      "ip": "10.255.11.2",
+      "role": "old-kernel 3.10 sender/receiver"
+    }
+  },
+  "iface": "eno5",
+  "udp_port": 4433,
+  "m9_bin": "/root/m9/m9-multi",
+  "workdir": "/dev/shm/m9",
+  "source_dir": "/dev/shm/m8",
+  "streams": 8,
+  "udp_buffer_mib": 32,
+  "cases": [
+    {
+      "name": "D1-LAN-10ge",
+      "sender": "r01",
+      "size_mib": 1024,
+      "connections": [1, 2, 4, 8],
+      "repeat": 2,
+      "delay_ms": 0,
+      "loss_pct": 0,
+      "rate": null,
+      "note": "10GE LAN, no netem; N=1 baseline"
+    },
+    {
+      "name": "D1-LAN-10ge-10g",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [4, 8],
+      "repeat": 1,
+      "delay_ms": 0,
+      "loss_pct": 0,
+      "rate": null,
+      "note": "10GE LAN, 10 GiB sustained"
+    },
+    {
+      "name": "D1-LAN-10ge-16",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [16],
+      "streams": 16,
+      "repeat": 1,
+      "delay_ms": 0,
+      "loss_pct": 0,
+      "rate": null,
+      "note": "10GE LAN, 16 connections, 10 GiB"
+    },
+    {
+      "name": "D1-LAN-10ge-64buf",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [8],
+      "udp_buffer_mib": 64,
+      "repeat": 1,
+      "delay_ms": 0,
+      "loss_pct": 0,
+      "rate": null,
+      "note": "10GE LAN, N=8, 64 MiB UDP buffer"
+    },
+    {
+      "name": "D1-WAN-1g-old",
+      "sender": "r02",
+      "size_mib": 1024,
+      "connections": [1, 2, 4],
+      "repeat": 2,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "note": "old-kernel sender, 100 ms, 0.1% loss, 1 Gbps; CPU headroom"
+    },
+    {
+      "name": "D1-WAN-1g-old-10g",
+      "sender": "r02",
+      "size_mib": 10240,
+      "connections": [1, 4],
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "1gbit",
+      "note": "old-kernel sender, 10 GiB sustained at 1 Gbps"
+    },
+    {
+      "name": "D1-WAN-10g",
+      "sender": "r01",
+      "size_mib": 1024,
+      "connections": [1, 4, 8],
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "note": "new-kernel sender, 100 ms, 0.1% loss, 10 Gbps netem"
+    },
+    {
+      "name": "D1-WAN-10g-10g",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [4, 8],
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "note": "new-kernel sender, 10 GiB sustained at 10 Gbps netem"
+    },
+    {
+      "name": "D1-WAN-10g-16",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [16],
+      "streams": 16,
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "note": "new-kernel sender, 16 connections, 10 GiB at 10 Gbps netem"
+    },
+    {
+      "name": "D1-WAN-10g-16-64buf",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [16],
+      "streams": 16,
+      "udp_buffer_mib": 64,
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "note": "16 connections, 10 GiB, 64 MiB UDP buffer"
+    },
+    {
+      "name": "D1-WAN-10g-32",
+      "sender": "r01",
+      "size_mib": 10240,
+      "connections": [32],
+      "streams": 32,
+      "repeat": 1,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "note": "32 connections, 10 GiB at 10 Gbps netem"
+    }
+  ]
+}

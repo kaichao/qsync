@@ -6,8 +6,11 @@
 > Q-G1 通过（108.6 vs 7.9 MiB/s，13.7×）；P1 把 QUIC 默认 chunk/inflight
 > 改为 8 MiB/1 后，UDP 缓冲和零拷贝写路径优化，10 GiB Q-G2 达到
 > 93.9%（交替 103.3 vs TCP+BBR 110.0），10GE LAN 达到 227 MiB/s。
-> 剩余问题与 P2+ 方向见 §12.2 和
-> [Q5 报告](../experiments/reports/m9-q5.md)。
+> 2026-12-13 完成多连接 D1 原型（§13）；2026-12-14 完成 D2 产品集成，
+> 控制协议 v3、`--quic-connections` 和 `--quic-udp-buffer` 已进入产品，
+> 默认仍为 1 连接。剩余问题、P2+ 方向、外部产品参考和库选型见
+> §12.2～§12.5 和 [Q5 报告](../experiments/reports/m9-q5.md)、
+> [D2 报告](../experiments/reports/m9-d2.md)。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -111,10 +114,14 @@ server 以 `both` 启动后，client 在发送 `file_info` 前完成一次 QUIC 
   - `transport=quic`：关闭 TCP 监听，使用已建立的 QUIC 连接。
 - 不支持传输中途切换。
 
-## 4. 控制协议 v2
+## 4. 控制协议 v2（历史）
 
-不考虑旧版本兼容；直接升级 `PROTOCOL_VERSION = 2`，删除按需协商和旧/新
-二进制兼容分支。
+> D2（2026-12-14）已把协议升到 v3：`ready.quic` 改为
+> `{ports, cert_hash, connections}`，当前实现见 §13.3。本节保留 v2 的
+> 设计背景，不代表当前 wire format。
+
+v2 不考虑旧版本兼容；它把 `PROTOCOL_VERSION` 直接从 1 升到 2，删除按需
+协商和旧/新二进制兼容分支。
 
 ### 4.1 ready
 
@@ -159,7 +166,9 @@ server 以 `both` 启动后，client 在发送 `file_info` 前完成一次 QUIC 
 
 ### 5.1 连接与 stream
 
-- 一条 QUIC 连接，N 条双向 stream；N = `--parallel`（1～32，默认 8）。
+- 默认一条 QUIC 连接承载 N 条双向 stream；N = `--parallel`（1～32，默认 8）。
+  D2 起显式 `--quic-connections M` 可用 M 条独立连接，stream 仍按总
+  `--parallel` 分配后扁平化，见 §13。
 - 一条 stream 等价现有的一条 TCP 数据连接：独立发送 `AUTH`、接收
   `AUTH_OK`、发送 `CHUNK_DATA`、接收 `ACK_COMMIT`。
 - 一个 chunk 整体绑定到一条 stream，按顺序发送该 chunk 的所有 1 MiB 帧；
@@ -170,7 +179,8 @@ server 以 `both` 启动后，client 在发送 `file_info` 前完成一次 QUIC 
 
 M8 原型把 1 MiB 帧轮转分配到 8 条 stream；产品实现必须改为整 chunk 绑定，
 否则接收端“每连接同一时刻只有一个进行中 chunk”的状态机不成立。两种调度
-的性能不能直接等同，Q4 必须按产品语义重测。
+的性能不能直接等同，Q4 必须按产品语义重测。多连接方案见 §13，默认
+`--quic-connections 1`，未改变本节行为。
 
 ### 5.2 帧与 checkpoint
 
@@ -297,9 +307,14 @@ Q0 结果（2026-12-12）：第 1～4 项通过，第 5 项数据充分。静态
 - client：
   1. `--protocol tcp|quic|auto` 选择远端 `--transport`；`auto` 使用本机
      BBR 探测和 `both` 下的 QUIC 握手选择。
-  2. 读取 `ready`，校验证书指纹，建立 N 条 TCP 连接或 1 条 QUIC 连接的
-     N 条 stream。
-  3. 发送 `file_info{transport}`；收到 `config` 后开始数据面。
+  2. 读取 `ready`；`auto` 在 `file_info` 前完成 QUIC 探测，探测连接复用
+     为数据连接。
+  3. 发送 `file_info{transport}`；收到 `config` 后建立 N 条 TCP 连接或
+     1 条 QUIC 连接的 N 条 stream，随后开始数据面。
+
+多连接实现见 §13.8；默认仍是 1 条连接，显式
+`--quic-connections N` 使用 N 条；`auto` 只会在 `file_info` 前建立第一条
+探测连接，收到 `config` 后再补建其余连接。
 
 ### 8.3 超时
 
@@ -597,16 +612,359 @@ TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
 | P1c | 零拷贝 QUIC 写路径 | 每帧复制与首次触页 | 缺页 -93%，LAN 220→227，WAN 91.6→93.9% | 缓冲生命周期、池上限 | 已采用 |
 | P2 | stream window 8→16 MiB、connection window 32→64 MiB | 减少窗口更新往返 | 原预期 +2–5%；P1 已过门槛，收益有限 | 改代码、内存/突发测试 | 暂缓 |
 | P3 | `worker_threads > 1`、批量 `block_on` | 适配器开销 | <2–5% | 单连接状态机仍单任务 | 暂缓 |
-| P4 | 多 QUIC 连接/多五元组/RSS | LAN 单连接 ~210 MiB/s、老内核 CPU | LAN 数倍 | 协议/架构大改 | 独立项目 |
-| P5 | 两级 ACK/批量提交 | 100GE 持久化与 ACK 解耦 | 架构级 | 协议/恢复语义 | 未来 |
-| P6 | quinn BBR 参数 | 缩小与内核 BBR 差距 | 未知 | 上游/回归风险 | P2 失败后再评估 |
+| P4 | 多 QUIC 连接/多五元组/RSS | LAN 单连接 ~227 MiB/s、老内核 CPU | D1 3.7–3.9×；D2 产品 N=8 新内核接收端 921.6（10 GiB ~1070）、老内核接收端 500.7；老内核单连接线程约 16% | 协议/架构大改 | D2 完成（§13）；默认 1 连接 |
+| P5 | 两级 ACK/批量提交 | 100GE 持久化与 ACK 解耦 | 架构级 | 协议/恢复语义 | 未来；100G 前置 |
+| P6 | quinn BBRv1/BBRv2+ 选型 | 缩小与内核 BBR 差距 | 目标路径 +0–15%（估算） | 上游/回归/构建 | 待 §12.5 A/B；暂不换库 |
 
 P0/P1 已采用。T1/T2 后 Q-G2 在默认 QUIC 参数下达到 93.9%，P2 不再
 用于补门槛，只有明确收益目标时再做 A/B。P3 的数据不支持它能解决 Q-G2；
-P4 是 25GE+ LAN/老内核 CPU 的独立项目；P5 面向 100GE。历史结论仍保留：
-Q-G2 不允许通过调分母或改门槛制造“通过”。
+P4 的 D1 原型和 D2 产品集成已完成（§13）：D2 产品路径 10GE LAN N=8
+新内核接收端 921.6 MiB/s（10 GiB 1069.6–1079.9），老内核 3.10
+接收端 500.7（inflight 4 为 568.8）；老内核 1 Gbps N=4 103.0 MiB/s；
+10G WAN 仍需 GSO/GRO/卸载和栈效率优化，默认仍为 1 连接。
+P5 是 100G 的前置，P6 作为独立 A/B（§12.5），都暂不改默认行为。历史
+结论仍保留：Q-G2 不允许通过调分母或改门槛制造“通过”。
 
-## 13. 决策记录
+### 12.3 外部产品与 100G WAN 参考
+
+WDT（Meta 开源）是“多 TCP 连接 + 应用层分块”的代表：`num_ports` 个发送
+线程，每个线程一条 TCP 连接，文件按 block 切分，接收端按 offset 写入；
+应用层负责 checkpoint、断点续传、AES-GCM 加密和 zstd 压缩，可靠性和拥塞
+控制交给内核 TCP。GridFTP、bbcp 也是并行 TCP 流路线。它们说明：连接级
+并行 + 应用层 checkpoint 是高带宽广域传输的第一性手段，不必先自建可靠
+UDP 层。
+
+商业加速产品走另一条路：IBM Aspera FASP、Signiant、FileCatalyst 用
+UDP 承载 + 私有可靠性/速率控制，主攻高 RTT、丢包链路；100G 靠多会话、
+多核和专用优化。它们相对 CUBIC 的收益很大，但在干净链路上相对内核
+BBR 没有同等优势，且 UDP 在部分企业防火墙/QoS 中会被限速或阻断。
+
+开源 QUIC 实现（quinn、quiche、msquic、ngtcp2）都提供 GSO/GRO、
+`sendmmsg`/`recvmmsg`、多连接和 pacing 优化；但单个 QUIC 连接仍是一个
+状态机、一套拥塞控制、一条五元组，普通服务器单连接通常只有几 Gbps
+量级。高吞吐部署靠多条连接分摊到多核，QUIC 的硬件卸载也远不如 TCP
+成熟。
+
+qsync 的 10GE LAN 5× 差距（227 vs 1121 MiB/s）因此不是 UDP 协议本身，
+而是“单连接用户态 QUIC vs 多连接内核 TCP+卸载”：QUIC 在用户态逐包
+AEAD/头部保护，缺少 TSO/GSO/GRO、校验和卸载和多队列 RSS；TCP 数据面
+是 8 条连接、明文、内核批量收发。M8 的 quiche 单连接原型在同样 10GE
+上也只有 202 vs 1094，说明约 5× 是单连接用户态 QUIC 的固有差距；T2
+后产品 227 已高于 M8 原型，产品层损失基本消除，剩余是单连接上限。
+
+100G WAN 的约束更硬：100 Gbps = 12.5 GB/s，100 ms RTT 的 BDP 为
+1.25 GB，1500 B 包约 830 万包/s。单流单核不可能；需要 16–64 条 TCP
+流（内核 BBR + `fq`）或 8–16 条 QUIC 连接，叠加 GSO/GRO、jumbo frame、
+大窗口/大缓冲、RSS/RPS、加密/校验卸载、`io_uring`/NVMe 和批量
+ACK/checkpoint。商业 UDP 加速靠多会话；QUIC 到 100G 也必须走同样的
+多连接 + 卸载路线，单靠调参无解。
+
+对 qsync 的参考价值：
+
+- 多连接是 LAN/10G WAN 的第一优先级，不是 CC 调参；
+- 应用层 chunk/checkpoint 与连接解耦，现有 bitmap/meta 可复用；
+- 100G 还需要 P5 的两级 ACK/批量提交，多连接只是必要条件；
+- QUIC 库/BBR 版本是第二优先级，不能替代上述两项。
+
+### 12.4 多连接 QUIC 的参考价值与预期
+
+连接级并行的设计含义：
+
+1. 并行单位是 QUIC 连接，不是 stream，也不是 `worker_threads`。每条连接
+   独立 UDP socket/五元组、endpoint、runtime 和 BBR 实例；stream 只做
+   应用层多路复用。
+2. chunk 调度仍由全局 `ChunkScheduler` 拉取式分配；stream 静态绑定连接，
+   慢连接自然拿到更少 chunk，不需要中心负载均衡器。
+3. 每连接缓冲区按总预算分摊。当前单 socket 请求 64 MiB，8 条连接就是
+   512 MiB（内核翻倍后更多），必须改成总预算/连接数或自适应。
+4. 控制协议需要报多个端口（v3），连接失败/重调度语义要单独定义。
+5. 连接数按 CPU 核数、NIC 队列和 `--parallel` 决定，不做运行时自适应。
+
+预期（工程估算，D1 原型实测前不作为承诺）：
+
+| 场景 | 单连接现状 | 多连接预期 | 主要限制 |
+|---|---|---|---|
+| 10GE LAN | 227 MiB/s | 700–1100 MiB/s（3–5×） | 接收端核数、UDP 栈、内存带宽 |
+| 10 Gbps WAN，100 ms/0.1% | 约 1–2 Gbps/连接（估算） | 400–800 MiB/s（3.4–6.7 Gbps） | 每连接 CPU、BBR 丢包响应、NIC |
+| 1 Gbps 老内核 WAN | 110.4 MiB/s，CPU 89–92% | 吞吐不变；单核 CPU 目标 <70% | 链路已满，收益在 CPU 余量 |
+
+聚合上限近似 `min(链路速率, N × 单连接速率, 可用核数 × 单核包处理速率)`。
+按当前 quinn 单连接约 1–2 Gbps、N=4–8 估算，10GE LAN 有较大概率到
+700–900 MiB/s，10G WAN 到 4–6 Gbps；10GE 线速不保证，100G 不在本专项
+范围。D1 原型按 1/2/4/8/16 连接测吞吐、CPU、RSS、丢包和连接间
+不均衡，结果如下。
+
+D1 实测（2026-12-13）：10GE LAN N=8 为 635–664 MiB/s（3.7–3.9×）；
+老内核 1 Gbps N=2–4 保持 link rate、单核 CPU 降到 33–62%；10G WAN
+N=8 中位数 338.5，N=16 中位数 447.7 MiB/s，4–6 Gbps 未达。详见
+[`m9-multi.md`](../experiments/reports/m9-multi.md)。
+
+D2 产品路径（2026-12-14）：10GE LAN 老内核 3.10 接收端 N=1/2/4/8
+为 186.5/343.7/474.4/500.7 MiB/s（N=8 + inflight 4 为 568.8，
+256 MiB UDP 总预算为 517.0）；新内核 5.4 接收端为
+227.1/380.1/657.1/921.6，10 GiB N=8 为 1069.6–1079.9（抽验 SHA 通过），
+达到 700–1100 估算。接收端内核的 UDP 栈决定 LAN N=8 上限；UDP 预算
+和产品 ACK/checkpoint 不是新内核接收端的主瓶颈。老内核 1 Gbps WAN
+N=1/2/4 为 100.2/100.4/103.0 MiB/s，N=4 的单连接线程约 15–17.5%。
+详见 [`m9-d2.md`](../experiments/reports/m9-d2.md)。
+
+### 12.5 拥塞控制与 QUIC 库选型
+
+quinn 0.11 提供 NewReno、CUBIC、BBR；BBR 是 v1，标记 Experimental，
+默认 CUBIC；qsync 显式选择 `BbrConfig`。这是一个限制，但不是当前 5×
+的主因：10GE LAN 差距来自单连接用户态包处理，1 Gbps WAN 已达到内核
+TCP+BBR 的 93.9%。
+
+内核侧同样如此：截至 2026 年初的公开资料，主线 Linux 只有 BBRv1；
+BBRv2 从未进主线，BBRv3 仍以 out-of-tree/厂商内核为主（Google 的树
+基于 6.13）。Rocky 9 的 5.14 内核提供的是 BBRv1，因此 qsync 对比的
+“内核 TCP+BBR”不是 BBRv2/v3。
+
+可选库：
+
+| 库 | CC | 代价 | 结论 |
+|---|---|---|---|
+| quinn 0.11 | BBRv1（实验） | 纯 Rust、静态 musl 简单 | 当前选择 |
+| quiche | BBR2/`Bbr2Gcongestion`（实验） | BoringSSL C/C++、API 重写 | 候选，不优先 |
+| s2n-quic | BBRv2 | 默认 s2n-tls C、API 重写 | 候选，不优先 |
+| noq/iroh | BBRv3 | quinn fork，项目较新 | 观察 |
+
+BBRv2/v3 主要改善丢包响应、公平性和 ECN，不会减少每包用户态 CPU；
+在低丢包、内核 BBRv1 可用的路径上，预期只有几个百分点到约 10% 的
+提升，不足以单独成为换库理由。D1 的 10G WAN 对照中，现有 M8 quiche
+BBRv2 单连接 10 GiB 65.4、1 GiB 71.0 MiB/s，低于 quinn BBRv1 的
+96.3；两者实现不同，不是纯 CC A/B，但没有显示 BBRv2 单独解决
+10G WAN 的迹象。若未来
+目标路径的 A/B 显示 >10–15% 收益，
+再在“quinn 自定义 CC”“quiche BBR2”“noq/iroh BBRv3”之间选；换库必须
+保住静态 musl、单文件和现有控制协议。
+
+决策：暂不更换 quinn；P6 作为独立 A/B，排在多连接、GSO/GRO 和批量
+ACK 之后。BBRv2 不阻塞 §13 的多连接设计。
+
+## 13. 多连接数据面设计（D2 已实现）
+
+状态：D0 草案（2026-12-13）；D1 原型完成（2026-12-13），结果见
+[`m9-multi.md`](../experiments/reports/m9-multi.md)；D2 产品集成完成
+（2026-12-14），结果见 [`m9-d2.md`](../experiments/reports/m9-d2.md)。
+对应 §12.2 的 P4。默认仍为单连接，`auto` 策略不变。
+
+### 13.1 目标与非目标
+
+目标：
+
+- 用 N 条独立 QUIC 连接替代“一条连接 × N 条 stream”，把用户态包处理、
+  BBR pacing 和 UDP 接收分散到多核/RSS。
+- 10GE LAN 显式 QUIC 提升到 700–1100 MiB/s；老内核 1 Gbps WAN 降低
+  单核 CPU；为 10G WAN 提供可扩展路径。
+- 复用 56 B 帧、AUTH、ACK_COMMIT、checkpoint、bitmap、meta 和续传语义。
+- 默认 `--quic-connections 1`，不改变现有行为和 `auto` 选择。
+
+非目标：
+
+- 不把 LAN/新内核默认传输改为 QUIC；`auto` 在 BBR 可用时仍选 TCP。
+- 不追求 100G 线速；100G 需要 P5 两级 ACK/批量提交。
+- 不做运行时自适应连接数、自动重连或传输中途切换。
+- 不在首版做单连接故障后的降级重调度；首版 fail-fast，重跑续传。
+- 不更换 quinn、不引入 BBRv2；CC 选型见 §12.5。
+
+### 13.2 CLI 与约束
+
+新增 `--quic-connections <1-16>`，默认 1，仅对 QUIC 生效：
+
+- `--parallel` 仍是总 stream 数；要求 `--quic-connections <= --parallel`，
+  否则报参数错误。
+- `--port-range` 必须至少包含 N 个可用 UDP 端口；不足时报参数错误。
+- client 把 N 传给远端 `qsync server`；server 绑定 N 个 UDP socket。
+- `auto` 使用用户配置的 N，但 BBR 可用时仍选 TCP；不做自动调参。
+
+### 13.3 控制协议 v3
+
+`PROTOCOL_VERSION = 3`，不做 v2 兼容；版本不匹配按退出码 9。
+
+```json
+{
+  "type": "ready",
+  "protocol": 3,
+  "token": "<64 hex>",
+  "tcp_port": 41000,
+  "quic": {
+    "ports": [41000, 41001],
+    "cert_hash": "<64 hex>",
+    "connections": 2
+  }
+}
+```
+
+- `quic` 模式：`tcp_port` 为 null，`ports` 长度为 N；`both` 模式两者都有。
+- 所有连接使用同一张一次性证书和同一 `cert_hash`；ALPN 仍为 `qsync/1`。
+- client 先发送 `file_info{transport:"quic"}`，收到 `config` 后建立全部
+  N 条连接并完成证书 pin；全部成功后才开始数据面。
+- `auto` 的探测连接复用为第 1 条连接；收到 `config` 后补建其余 N-1 条。
+  探测失败且尚未发送 `file_info` 时允许回退 TCP；`config` 之后补建失败
+  直接以退出码 4 失败，不再回退。显式 `quic` 没有回退。
+- `file_info`、`config`、`finish`、`result` 字段不变。
+
+### 13.4 连接分片与调度
+
+- `QuicSession` 持有 N 个 `QuicShard`；每个 shard = 一个 UDP socket/
+  五元组 + 一个 quinn endpoint + 一个 `worker_threads(1)` runtime +
+  一条 connection + 若干 stream。
+- stream 总数仍为 `--parallel`，按 `parallel / N` 均分；不能整除时前
+  `parallel % N` 个 shard 各多一条。每条连接至少 1 条 stream。
+- chunk 仍整块绑定一条 stream；`ChunkScheduler` 保持全局拉取式，worker
+  完成一个 chunk 后再取下一个，慢连接自然少拿 chunk。
+- `qsync-core` 不感知连接：`open_streams()`/`accept_streams()` 返回扁平
+  的 `Vec<DataStream>`，`run_streams()` 不变；分片只在 `quic.rs` 内。
+- 每连接独立 BBR；连接间共享同一瓶颈，D1 必须测公平性和连接间偏差。
+
+### 13.5 server/client 流程
+
+server：
+
+1. 按 `--quic-connections N` 从 `--port-range` 绑定 N 个 UDP socket；
+   生成一张证书；`ready.quic.ports` 报 N 个端口。
+2. `quic` 模式在 `config` 后接受 N 条连接；`both` 模式先接受探测连接，
+   收到 `file_info` 并发送 `config` 后，若选择 QUIC 则接受其余 N-1 条，
+   选择 TCP 则关闭全部 QUIC 连接。
+3. 每条连接接受 `ceil/floor` 条 stream，汇总为 `Vec<DataStream>` 交给
+   `Receiver::run_streams()`。
+4. 任何一条连接/stream 失败：关闭全部 shard，按现有错误码退出。
+
+client：
+
+1. 读取 `ready`，校验 `ports` 数量与 `--quic-connections` 一致。
+2. 发送 `file_info`，收到 `config` 后逐条建立连接并完成证书 pin；`auto`
+   复用探测连接，只补建 N-1 条。
+3. 每条连接打开分配的 stream 数，汇总后进入现有 sender worker。
+4. 任何一条连接失败：取消全部 worker，退出码 4/6；重跑按 bitmap 续传。
+
+### 13.6 流控、缓冲与内存
+
+- 每连接连接窗口 32 MiB、stream 窗口 8 MiB；聚合窗口随 N 增长，但
+  chunk in-flight 总数仍由 `--inflight-chunks` 控制，不按 N 放大。
+- UDP 缓冲改为总预算：新增 `--quic-udp-buffer`（总预算，默认 64 MiB），
+  每 socket 请求 `总预算 / N`，下限 4 MiB；N=1 时与当前 64 MiB 等价。
+  提高总预算时仍需 `net.core.rmem_max`/`wmem_max` 足够，否则截断并告警。
+- QUIC 缓冲、runtime、stream 和连接对象都计入 `--memory-limit` 预算；
+  `resource.rs` 的 required 计算按 N 累加，不能沿用单连接常量。
+- 不在首版做 NUMA/CPU 亲和；先依赖不同五元组的 RSS 和独立 runtime，
+  D1 若显示核间迁移明显，再评估绑核（不新增运行时自适应）。
+
+### 13.7 失败与恢复
+
+首版采用 fail-fast：
+
+- 任意连接握手失败、idle timeout、stream 错误或帧校验失败，终止整个
+  传输，退出码 4 或 6；不尝试在剩余连接上继续。
+- 理由：保持现有“无传输中途切换”语义，避免未提交 chunk 跨连接重调度
+  与 ACK/bitmap 竞态；多连接提高故障概率，但重跑续传已覆盖恢复。
+- 证书/TLS 错误不降级；`auto` 只在 `file_info` 前允许回退 TCP。
+- `.meta` 仍不记录 transport 和连接数；TCP↔QUIC、N↔1 均可续传。
+- 后续若数据证明单连接故障是主要风险，再单独设计“存活连接继续 +
+  未提交 chunk 重调度”，不纳入首版。
+
+### 13.8 代码结构
+
+- `qsync-core`：不变；`DataStream`、`send_streams()`、`run_streams()`
+  继续以扁平 stream 集合工作。
+- `crates/qsync/src/quic.rs`：
+  - 新增 `QuicSession { shards: Vec<QuicShard> }`；
+  - `QuicShard` 持有一个 runtime、endpoint、connection 和 stream 列表；
+  - `connect_all()`/`accept_all()` 负责 N 条连接和证书 pin；
+  - `open_streams()`/`accept_streams()` 按 shard 分配并扁平化返回。
+- `crates/qsync-core/src/protocol/control.rs`：`ready.quic` 改为 `ports`
+  数组；`PROTOCOL_VERSION` 升 3。
+- `crates/qsync/src/cli.rs`：新增 `--quic-connections` 和
+  `--quic-udp-buffer`；校验 port-range。
+- `crates/qsync-core/src/resource.rs`：按 N 计算 QUIC 缓冲预算。
+- server/client 控制流按 §13.5 接线；TCP 路径不变。
+
+### 13.9 阶段与验收
+
+D0（本草案，2026-12-13）：设计、协议、门槛；不改生产代码。
+
+D1（原型，已完成 2026-12-13）：
+
+- 在 `prototypes` 的 `m9` feature 实现 `m9-multi`，N=1/2/4/8/16；
+  10GE LAN、1 Gbps WAN（100 ms/0.1%）、10 Gbps WAN netem；
+- 记录吞吐、发送/接收 CPU、RSS、UDP 丢包、连接间偏差、包率；
+- 不进入生产代码。
+
+D1 门槛（全部满足才进 D2）：
+
+- D-G1：10GE LAN，原型 N=4 相对 N=1 ≥2×；产品路径目标 500–1100 MiB/s，
+  由 D2 复测；
+- D-G2：老内核 1 Gbps WAN，N=2–4 吞吐 ≥ N=1 的 95%，单核 CPU 峰值
+  从 89–92% 降到 <70%；
+- D-G3：10 Gbps WAN，N=8 ≥400 MiB/s（3.4 Gbps），丢包不高于 N=1；
+- D-G4：N=1 与现版本吞吐/CPU/内存在噪声范围内，TCP 路径无回归；
+- D-G5：D1 验证 loopback SHA；kill -9 和 TCP↔QUIC 交叉续传在 D2
+  产品路径验证。
+
+D1 结果（2026-12-13，详见报告）：
+
+- 10GE LAN：N=1 171.2；N=4 443.3（2.59×）；N=8 635–664（3.7–3.9×）；
+  N=16 618.6，server 14.5 核。D-G1 原型门槛通过（2.59×）；N=4 绝对值
+  443 低于产品 500 目标，待 D2 复测。
+- 老内核 1 Gbps WAN：N=1 98.4/108.1；N=2 103.5、N=4 104.4/112.4；
+  单连接 CPU 峰值从 85–87% 降到 33–62%。D-G2 通过。
+- 10 Gbps WAN：N=8 三次 324.0–343.6，中位数 338.5（低于 400）；N=16
+  三次 426.0–455.8，中位数 447.7 MiB/s（约 3.6 Gbps）；N=32 447.2、
+  server 22.1 核，没有继续提升。D-G3 在 N=8 不通过；N=16/32 过 400，
+  但 4–6 Gbps 目标未达。N=32 只作上限验证，不改变产品 1–16 范围；
+  N=32 说明服务端用户态包处理已饱和；现有
+  M8 quiche BBRv2 单连接 10 GiB 65.4、1 GiB 71.0 MiB/s，也低于
+  quinn 的 96.3（两者实现不同，不是受控 CC A/B），未见 BBRv2 单独
+  解决 10G WAN 的迹象。
+- 32 vs 64 MiB UDP buffer 无稳定收益；所有有效行 SHA 通过。
+
+D2（产品集成，已完成 2026-12-14）：
+
+- 实现 §13.3–§13.8：协议 v3、`--quic-connections`、`--quic-udp-buffer`、
+  `QuicSession`/`QuicShard`、按 N 的资源预算和 fail-fast；默认 1 连接。
+- e2e 覆盖 N=1/2/4/8、端口段、SHA、已有状态续传；手工验证 QUIC N=4
+  kill -9 后重跑续传和 SHA。
+- 10GE LAN 老内核 3.10 接收端：N=1 186.5、N=2 343.7、N=4 474.4、
+  N=8 500.7 MiB/s；N=8 inflight 4 为 568.8，256 MiB UDP 总预算为
+  517.0；TCP+BBR 1114.0。
+- 10GE LAN 新内核 5.4 接收端：N=1/2/4/8 为 227.1/380.1/657.1/921.6，
+  10 GiB N=8 为 1069.6–1079.9（抽验 SHA 通过），达到 700–1100 目标。
+- 老内核 1 Gbps WAN：N=1/2/4 为 100.2/100.4/103.0 MiB/s，保持链路
+  速率；N=4 的 4 条 `qsync-quic` 线程各约 15–17.5%。
+- LAN N=8 的上限由接收端内核 UDP 栈决定；新内核接收端不再是产品
+  ACK/checkpoint 瓶颈，老内核 3.10 接收端限制在约 500–570。
+- 10 Gbps WAN 暂不作为产品承诺；D1 的 N=32/BBRv2 结论不变。
+
+D3（发布验证）：完整矩阵和报告；只有 D-G1/D-G2 在产品路径复测达标，
+才考虑在文档中建议 N>1。D2 的 500–569 MiB/s 只作参考，不能直接替代
+D3 发布门槛。`auto` 永远不自动调 N，也不因多连接改变 LAN 选 TCP。
+
+停止条件：D-G1 不足 2×，或 D-G2 没有 CPU 收益，停止产品化，保留设计
+记录。P5（100G 批量 ACK）和 P6（BBR 选型）与 D1 并行评估，但不阻塞
+多连接原型。
+
+### 13.10 风险
+
+- 内存：N × UDP 缓冲和 N 个 runtime/连接对象；必须按总预算分摊。
+- RSS 不保证：不同五元组通常能分散，但网卡哈希、容器 veth 和软中断
+  可能把包集中到少数核；D1 记录 `/proc/interrupts` 和每核 CPU。
+- 公平性：N 条 BBRv1 流可能比单流更激进，与 CUBIC 共存时需测；
+  必要时限制 N 或每连接 pacing。
+- 连接数拐点：10GE LAN N=8 后 server 约 6.5–7 核，N=16 升到 14.5 核
+  且吞吐下降；不能假设越多越好，按场景选 N。
+- 10G WAN：BBRv1 每流在 100 ms/0.1% 下约 28–30 MiB/s，N=16 约
+  3.6 Gbps；N=32 仍是 447.2 MiB/s、server 22.1 核，说明服务端用户态
+  包处理已饱和。现有 quiche BBRv2 单连接也没有更快（10 GiB 65.4、
+  1 GiB 71.0 vs quinn 96.3，非受控 A/B）；4–6 Gbps 需要 GSO/GRO、
+  加密/校验卸载和更高效的用户态栈，不能只靠加连接或换 CC。
+- 连接建立：N 次 TLS 握手增加启动时间和失败概率；`auto` 只在
+  `file_info` 前回退。
+- 端口段：N 个 UDP 端口要同时放行；端口段不足直接报参数错误。
+- 协议 v3：破坏性变更，无旧版兼容；发布说明必须写清。
+- 首版 fail-fast：单连接故障终止整个传输；这是已知取舍，不是遗漏。
+
+## 14. 决策记录
 
 - **2026-12-12**：QUIC 数据面定位为老内核/无 BBR 发送端的条件化 WAN 路径；
   新内核和 LAN 继续 TCP+BBR。
@@ -669,15 +1027,41 @@ Q-G2 不允许通过调分母或改门槛制造“通过”。
 - **2026-12-13**：采用 T2，QUIC 数据帧零拷贝写路径（`write_chunk` +
   `Bytes::from_owner` 池化缓冲）。10GE LAN 227.3、缺页 -93%；WAN
   10 GiB 交替 103.3 vs TCP 110.0（93.9%）；老内核 110.4。TCP 不变。
-  P2/P3/P4 暂不启动。
+  P2/P3 暂不启动。
+- **2026-12-13**：多连接 QUIC 数据面设计启动（§13，草案）。
+  默认 `--quic-connections 1`，`auto` 策略不变；先做 D1 原型
+  （N=1/2/4/8），D-G1/D-G2 达标才进产品。记录 WDT/商业 UDP 加速/
+  100G WAN 参考（§12.3）、多连接预期（§12.4）和 BBRv2/库选型
+  （§12.5）；暂不更换 quinn。
+- **2026-12-13**：多连接 D1 原型完成（§13.9）。10GE LAN N=8 为
+  635–664 MiB/s（3.7–3.9×）；老内核 1 Gbps N=2–4 保持 link rate、
+  单核 CPU 降到 33–62%；10G WAN N=8 中位数 338.5，N=16 中位数
+  447.7 MiB/s，4–6 Gbps 未达。D2 优先 10GE LAN/1 Gbps 老内核；
+  10G WAN 继续 BBRv2/32 连接 A/B。详见
+  [D1 报告](../experiments/reports/m9-multi.md)。
+- **2026-12-14**：多连接 D2 产品集成完成（§13.9）。协议 v3；
+  `--quic-connections` 默认 1，`--quic-udp-buffer` 总预算默认 64 MiB；
+  `QuicSession`/`QuicShard` 每连接独立 runtime/endpoint/socket，
+  共享证书和 frame pool；fail-fast。产品路径 10GE LAN N=8 在新内核
+  接收端 921.6 MiB/s（10 GiB 1069.6–1079.9），老内核 3.10 接收端
+  500.7（inflight 4 为 568.8）；老内核 1 Gbps N=4 103.0、单连接
+  线程约 16%；默认和 `auto` 策略不变。详见
+  [D2 报告](../experiments/reports/m9-d2.md)。
 
-## 14. 参考
+## 15. 参考
 
 - [M8 QUIC 评估报告](../experiments/reports/m8-quic.md)
 - [M9 Q0 quinn 栈验证报告](../experiments/reports/m9-q0.md)
 - [M9 Q5 checkpoint 优化与剩余问题](../experiments/reports/m9-q5.md)
+- [M9 D1 多连接原型报告](../experiments/reports/m9-multi.md)
+- [M9 D2 多连接产品报告](../experiments/reports/m9-d2.md)
 - [路线图](roadmap.md) §9
 - [v0.1 实现规格](v0.1-implementation-spec.md)
 - quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>
 - quinn 0.11 features：<https://raw.githubusercontent.com/quinn-rs/quinn/quinn-0.11.12/quinn/Cargo.toml>
 - rcgen 0.13 默认 ring：<https://docs.rs/crate/rcgen/0.13.1/source/Cargo.toml>
+- WDT：<https://github.com/facebook/wdt>
+- quiche BBRv2：<https://github.com/cloudflare/quiche/releases/tag/0.19.0>
+- s2n-quic BBR：<https://docs.rs/s2n-quic-core/0.66.0/src/s2n_quic_core/recovery/bbr.rs.html>
+- iroh/noq BBRv3：<https://www.iroh.computer/blog/iroh-0-97-0-custom-transports-and-noq>
+- BBRv3 部署：<https://datatracker.ietf.org/meeting/119/materials/slides-119-ccwg-bbrv3-overview-and-google-deployment-00>

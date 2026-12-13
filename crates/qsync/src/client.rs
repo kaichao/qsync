@@ -17,7 +17,7 @@ use qsync_core::config::{
 use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
 };
-use qsync_core::resource::MemoryBudget;
+use qsync_core::resource::{MemoryBudget, quic_udp_buffer_per_connection};
 use qsync_core::transfer::sender::{Progress, SenderOptions, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
@@ -44,6 +44,7 @@ pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
     let auto_bbr = protocol == Protocol::Auto && bbr_available();
     let server_transport = server_transport_for(protocol, auto_bbr);
+    validate_quic_options(&args, server_transport)?;
     validate_memory(&args, server_transport)?;
     let remote = parse_destination(&args.destination)?;
 
@@ -63,6 +64,8 @@ pub fn run(args: SendArgs) -> Result<()> {
         remote_bin: &args.remote_bin,
         transport: server_transport,
         port_range: args.port_range.as_deref(),
+        quic_connections: args.quic_connections,
+        quic_udp_buffer: args.quic_udp_buffer,
         verbose: args.verbose,
         checkpoint_bytes: args.checkpoint_bytes,
         checkpoint_interval: args.checkpoint_interval,
@@ -94,6 +97,14 @@ pub fn run(args: SendArgs) -> Result<()> {
         other => return Err(unexpected("ready", &other)),
     };
     let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
+    if let Some(info) = &quic {
+        if info.connections as usize != args.quic_connections {
+            return Err(QsyncError::Protocol(format!(
+                "server offered {} QUIC connections but --quic-connections is {}",
+                info.connections, args.quic_connections
+            )));
+        }
+    }
     let mut probed = None;
     let transport = match protocol {
         Protocol::Tcp => {
@@ -201,28 +212,37 @@ pub fn run(args: SendArgs) -> Result<()> {
             send(options, streams)
         }
         Transport::Quic => {
-            let streams = match session.take() {
-                Some(existing) => {
-                    let streams = existing.open_streams(args.parallel, args.connect_timeout)?;
-                    session = Some(existing);
-                    streams
-                }
-                None => {
-                    let info = quic
-                        .as_ref()
-                        .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
-                    let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
-                    let (streams, accepted) = quic::connect(
+            let info = quic
+                .as_ref()
+                .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
+            let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+            let udp_buffer =
+                quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
+            let streams = if let Some(existing) = session.as_mut() {
+                if info.ports.len() > 1 {
+                    quic::connect_more(
+                        existing,
                         &remote.connect_host,
-                        info.port,
+                        &info.ports[1..],
                         cert_hash,
-                        args.parallel,
                         args.connect_timeout,
                         args.idle_timeout,
+                        udp_buffer,
                     )?;
-                    session = Some(accepted);
-                    streams
                 }
+                existing.open_streams(args.parallel, args.connect_timeout)?
+            } else {
+                let (streams, accepted) = quic::connect(
+                    &remote.connect_host,
+                    &info.ports,
+                    cert_hash,
+                    args.parallel,
+                    args.connect_timeout,
+                    args.idle_timeout,
+                    udp_buffer,
+                )?;
+                session = Some(accepted);
+                streams
             };
             send_streams(options, streams)
         }
@@ -432,6 +452,47 @@ fn effective_transfer_knobs(
     )
 }
 
+/// Validate options that only matter when the server may serve QUIC. TCP-only
+/// transfers keep the v0.1 behavior and ignore `--quic-connections`.
+fn validate_quic_options(args: &SendArgs, server_transport: ServerTransport) -> Result<()> {
+    if server_transport == ServerTransport::Tcp {
+        return Ok(());
+    }
+    if args.quic_connections > args.parallel {
+        return Err(QsyncError::Config(format!(
+            "--quic-connections {} must not exceed --parallel {}",
+            args.quic_connections, args.parallel
+        )));
+    }
+    if let Some(range) = &args.port_range {
+        let (start, end) = parse_port_range(range)?;
+        let available = end as usize - start as usize + 1;
+        if available < args.quic_connections {
+            return Err(QsyncError::Config(format!(
+                "port range {range} has {available} ports but --quic-connections {} requires {}",
+                args.quic_connections, args.quic_connections
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_port_range(range: &str) -> Result<(u16, u16)> {
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| QsyncError::Config("port range must be A-B".into()))?;
+    let start = start
+        .parse::<u16>()
+        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
+    let end = end
+        .parse::<u16>()
+        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
+    if start == 0 || start > end {
+        return Err(QsyncError::Config(format!("invalid port range {range:?}")));
+    }
+    Ok((start, end))
+}
+
 fn parse_protocol(value: &str) -> Result<Protocol> {
     match value {
         "tcp" => Ok(Protocol::Tcp),
@@ -458,9 +519,11 @@ fn validate_memory(args: &SendArgs, server_transport: ServerTransport) -> Result
     // the check is intentionally conservative.
     let extra = match server_transport {
         ServerTransport::Tcp => 0,
-        ServerTransport::Quic | ServerTransport::Both => {
-            qsync_core::resource::quic_overhead(args.parallel)
-        }
+        ServerTransport::Quic | ServerTransport::Both => qsync_core::resource::quic_overhead(
+            args.parallel,
+            args.quic_connections,
+            args.quic_udp_buffer,
+        ),
     };
     let budget = MemoryBudget::detect_with_extra(memory_limit, args.parallel, extra)?;
     tracing::debug!(
@@ -482,12 +545,19 @@ fn auto_select(
     match (tcp_port, quic_info) {
         (Some(_), Some(info)) => {
             let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+            let port = *info
+                .ports
+                .first()
+                .ok_or_else(|| QsyncError::Protocol("ready.quic.ports is empty".into()))?;
+            let udp_buffer =
+                quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
             match quic::probe(
                 host,
-                info.port,
+                port,
                 cert_hash,
                 args.connect_timeout,
                 args.idle_timeout,
+                udp_buffer,
             ) {
                 Ok(session) => {
                     let rtt = session.rtt();
@@ -697,6 +767,71 @@ mod tests {
             effective_transfer_knobs(Some(4 * 1024 * 1024), Some(3), Transport::Quic),
             (4 * 1024 * 1024, 3)
         );
+    }
+
+    #[test]
+    fn quic_options_require_enough_streams_and_ports() {
+        use clap::Parser;
+
+        let too_many_connections = crate::cli::Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--protocol",
+            "quic",
+            "--parallel",
+            "2",
+            "--quic-connections",
+            "4",
+            "--port-range",
+            "41000-41010",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(args) = too_many_connections.command else {
+            panic!("expected send command");
+        };
+        assert!(validate_quic_options(&args, ServerTransport::Quic).is_err());
+
+        let too_few_ports = crate::cli::Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--protocol",
+            "quic",
+            "--parallel",
+            "8",
+            "--quic-connections",
+            "4",
+            "--port-range",
+            "41000-41002",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(args) = too_few_ports.command else {
+            panic!("expected send command");
+        };
+        assert!(validate_quic_options(&args, ServerTransport::Quic).is_err());
+
+        let valid = crate::cli::Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--protocol",
+            "quic",
+            "--parallel",
+            "8",
+            "--quic-connections",
+            "4",
+            "--port-range",
+            "41000-41003",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(args) = valid.command else {
+            panic!("expected send command");
+        };
+        assert!(validate_quic_options(&args, ServerTransport::Quic).is_ok());
     }
 
     #[test]

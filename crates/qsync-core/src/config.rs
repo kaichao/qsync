@@ -18,6 +18,8 @@ pub const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
 pub const CHUNK_SIZE_ALIGNMENT: u32 = 1024 * 1024;
 pub const MIN_PARALLEL: usize = 1;
 pub const MAX_PARALLEL: usize = 32;
+pub const DEFAULT_QUIC_CONNECTIONS: usize = 1;
+pub const MAX_QUIC_CONNECTIONS: usize = 16;
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 100;
 

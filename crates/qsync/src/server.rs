@@ -13,11 +13,12 @@ use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, ResultStatus, Transport, random_token,
     read_message, write_message,
 };
+use qsync_core::transfer::DataStream;
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{ServerArgs, ServerTransport};
-use crate::quic::QuicServer;
+use crate::quic::{QuicServer, QuicSession, QuicShard};
 
 pub fn run(args: ServerArgs) -> Result<()> {
     if !args.stdio {
@@ -48,7 +49,16 @@ pub fn run(args: ServerArgs) -> Result<()> {
     };
 
     let quic = if want_quic {
-        match QuicServer::bind(args.port_range.as_deref(), args.idle_timeout) {
+        let udp_buffer = qsync_core::resource::quic_udp_buffer_per_connection(
+            args.quic_udp_buffer,
+            args.quic_connections,
+        );
+        match QuicServer::bind(
+            args.port_range.as_deref(),
+            args.idle_timeout,
+            args.quic_connections,
+            udp_buffer,
+        ) {
             Ok(server) => Some(server),
             Err(err) if matches!(args.transport, ServerTransport::Both) => {
                 tracing::warn!(error = %err, "QUIC setup failed; serving TCP only");
@@ -85,8 +95,9 @@ pub fn run(args: ServerArgs) -> Result<()> {
         None => None,
     };
     let quic_info = quic.as_ref().map(|server| QuicInfo {
-        port: server.port(),
+        ports: server.ports(),
         cert_hash: server.cert_hash_hex(),
+        connections: server.connections() as u8,
     });
 
     let control = ControlReader::spawn()?;
@@ -103,12 +114,12 @@ pub fn run(args: ServerArgs) -> Result<()> {
     if let Some(port) = tcp_port {
         tracing::debug!(port, "sent ready");
     } else if let Some(quic) = &quic {
-        tracing::debug!(quic_port = quic.port(), "sent ready");
+        tracing::debug!(quic_ports = ?quic.ports(), "sent ready");
     }
 
     // In `both` mode the client probes QUIC before sending `file_info`.
-    // Accept that connection in the background and hold it for the data
-    // phase; closing the endpoint releases the thread on every other path.
+    // Accept the first shard in the background and hold it for the data
+    // phase; closing the endpoints releases the thread on every other path.
     let (accept_tx, accept_rx) = mpsc::channel();
     let accept_rx = if matches!(args.transport, ServerTransport::Both) {
         match quic.as_ref() {
@@ -118,7 +129,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
                 thread::Builder::new()
                     .name("qsync-quic-accept".into())
                     .spawn(move || {
-                        let accepted = server.accept_connection(&cancel, Duration::from_secs(60));
+                        let accepted = server.accept_shard(0, &cancel, Duration::from_secs(60));
                         let _ = accept_tx.send(accepted);
                     })
                     .map_err(|err| {
@@ -234,35 +245,18 @@ pub fn run(args: ServerArgs) -> Result<()> {
                 }
                 receiver.run_streams_with_cancel(Vec::new(), control.cancel())
             } else {
-                let accepted = match &accept_rx {
-                    Some(accept_rx) => match accept_rx.recv_timeout(Duration::from_secs(60)) {
-                        Ok(accepted) => accepted,
-                        Err(RecvTimeoutError::Timeout) => Err(QsyncError::DataConnection(
-                            "timed out waiting for QUIC connection".into(),
-                        )),
-                        Err(RecvTimeoutError::Disconnected) => Err(QsyncError::DataConnection(
-                            "QUIC accept thread exited".into(),
-                        )),
-                    },
-                    None => quic
-                        .as_ref()
-                        .ok_or_else(|| QsyncError::Internal("quic server missing".into()))
-                        .and_then(|quic| {
-                            quic.accept_connection(&control.cancel(), Duration::from_secs(60))
-                        }),
-                };
-                match accepted {
-                    Ok(accepted) => match accepted.accept_streams(
-                        parallel,
-                        &control.cancel(),
-                        Duration::from_secs(60),
-                    ) {
-                        Ok(streams) => {
-                            session = Some(accepted);
-                            receiver.run_streams_with_cancel(streams, control.cancel())
-                        }
-                        Err(err) => Err(err),
-                    },
+                let cancel = control.cancel();
+                match accept_quic_session(
+                    quic.as_ref(),
+                    accept_rx.as_ref(),
+                    args.quic_connections,
+                    parallel,
+                    &cancel,
+                ) {
+                    Ok((accepted, streams)) => {
+                        session = Some(accepted);
+                        receiver.run_streams_with_cancel(streams, cancel)
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -321,6 +315,47 @@ pub fn run(args: ServerArgs) -> Result<()> {
     );
     drop(session);
     Ok(())
+}
+
+/// Accept all N QUIC connections and their streams. In `both` mode the first
+/// shard was already accepted by the probe thread; the remaining shards are
+/// accepted here after `config`.
+fn accept_quic_session(
+    quic: Option<&QuicServer>,
+    probe: Option<&MpscReceiver<Result<QuicShard>>>,
+    connections: usize,
+    parallel: usize,
+    cancel: &AtomicBool,
+) -> Result<(QuicSession, Vec<DataStream>)> {
+    let mut shards = Vec::with_capacity(connections);
+    if let Some(probe) = probe {
+        match probe.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(shard)) => shards.push(shard),
+            Ok(Err(err)) => return Err(err),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(QsyncError::DataConnection(
+                    "timed out waiting for QUIC connection".into(),
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(QsyncError::DataConnection(
+                    "QUIC accept thread exited".into(),
+                ));
+            }
+        }
+    }
+    if shards.len() > connections {
+        return Err(QsyncError::Internal(
+            "received more QUIC probe connections than configured".into(),
+        ));
+    }
+    let server = quic.ok_or_else(|| QsyncError::Internal("quic server missing".into()))?;
+    for index in shards.len()..connections {
+        shards.push(server.accept_shard(index, cancel, Duration::from_secs(60))?);
+    }
+    let session = QuicSession::from_shards(shards);
+    let streams = session.accept_streams(parallel, cancel, Duration::from_secs(60))?;
+    Ok((session, streams))
 }
 
 /// Closes the QUIC endpoint on every exit path.

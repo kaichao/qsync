@@ -101,6 +101,8 @@ pub struct RemoteServerOptions<'a> {
     pub remote_bin: &'a str,
     pub transport: ServerTransport,
     pub port_range: Option<&'a str>,
+    pub quic_connections: usize,
+    pub quic_udp_buffer: u64,
     pub verbose: bool,
     pub checkpoint_bytes: u64,
     pub checkpoint_interval: Duration,
@@ -122,6 +124,10 @@ pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
         command.push_str(" --port-range ");
         command.push_str(&shell_escape(range));
     }
+    command.push_str(" --quic-connections ");
+    command.push_str(&shell_escape(&options.quic_connections.to_string()));
+    command.push_str(" --quic-udp-buffer ");
+    command.push_str(&shell_escape(&format!("{}B", options.quic_udp_buffer)));
     command.push_str(" --checkpoint-bytes ");
     command.push_str(&shell_escape(&format!("{}B", options.checkpoint_bytes)));
     command.push_str(" --checkpoint-interval ");
@@ -180,6 +186,8 @@ mod tests {
             remote_bin: "/opt/q sync/qsync",
             transport: ServerTransport::Tcp,
             port_range: Some("41000-41010"),
+            quic_connections: 1,
+            quic_udp_buffer: 64 * 1024 * 1024,
             verbose: true,
             checkpoint_bytes: 256 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(2),
@@ -187,7 +195,7 @@ mod tests {
         });
         assert_eq!(
             command,
-            "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
+            "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --quic-connections '1' --quic-udp-buffer '67108864B' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
         );
     }
 
@@ -197,6 +205,8 @@ mod tests {
             remote_bin: "qsync",
             transport: ServerTransport::Quic,
             port_range: None,
+            quic_connections: 4,
+            quic_udp_buffer: 128 * 1024 * 1024,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),
@@ -204,7 +214,7 @@ mod tests {
         });
         assert_eq!(
             command,
-            "'qsync' server --stdio --transport quic --checkpoint-bytes '1024B' --checkpoint-interval '250ms' --idle-timeout '60000ms'"
+            "'qsync' server --stdio --transport quic --quic-connections '4' --quic-udp-buffer '134217728B' --checkpoint-bytes '1024B' --checkpoint-interval '250ms' --idle-timeout '60000ms'"
         );
     }
 
@@ -214,11 +224,14 @@ mod tests {
             remote_bin: "qsync",
             transport: ServerTransport::Both,
             port_range: None,
+            quic_connections: 2,
+            quic_udp_buffer: 64 * 1024 * 1024,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),
             idle_timeout: Duration::from_secs(60),
         });
         assert!(command.contains("--transport both"), "{command}");
+        assert!(command.contains("--quic-connections '2'"), "{command}");
     }
 }

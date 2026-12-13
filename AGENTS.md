@@ -116,8 +116,26 @@ TCP+BBR 110.3（91.8%），Q-G2 通过；LAN 205.7，老内核 WAN 95.0
 （91.6%）持平。T2 零拷贝写路径后 LAN 227.3、缺页 -93%，WAN 交替
 103.3（93.9%），老内核 110.4。
 Q4 的 checkpoint 组提交屏障是主要损失；修复后产品追平 Q0 原型
-82.6%。Q-G6 仍是风险。P2/P3/P4 暂不启动。详见
-`experiments/reports/m9-q5.md`。
+82.6%。Q-G6 仍是风险。P2/P3 暂不启动；P4 多连接 D1 原型完成
+（2026-12-13，见 `docs/quic-data-plane.md` §13）：10GE LAN N=8
+635–664 MiB/s（3.7–3.9×）；老内核 1 Gbps N=2–4 保持 link rate、
+单核 CPU 降到 33–62%；10G WAN N=8 338.5、N=16 447.7、N=32 447.2
+MiB/s，N=32 时 server 22 核，4–6 Gbps 未达；quiche BBRv2 单连接
+65.4/71.0 也未快于 quinn 的 96.3，瓶颈更像服务端用户态包处理。
+默认仍 1 连接。详见
+`experiments/reports/m9-q5.md` 和 `experiments/reports/m9-multi.md`。
+
+D2 产品集成完成（2026-12-14）：控制协议 v3
+（`ready.quic={ports,cert_hash,connections}`）、`--quic-connections
+1..=16` 默认 1、`--quic-udp-buffer` 总预算默认 64 MiB；
+`QuicSession`/`QuicShard` 每连接独立 runtime/endpoint/socket，共享证书
+和 frame pool；首版 fail-fast。产品路径 10GE LAN 老内核 3.10 接收端
+N=1/2/4/8 为 186.5/343.7/474.4/500.7 MiB/s（N=8 inflight4 568.8），
+新内核 5.4 接收端为 227.1/380.1/657.1/921.6，10 GiB N=8 为
+1069.6–1079.9（抽验 SHA 通过），达到 700–1100 目标；老内核 1 Gbps
+N=1/2/4 为 100.2/100.4/103.0，N=4 每条 `qsync-quic` 线程约
+15–17.5%。默认和 `auto` 策略不变。详见
+`experiments/reports/m9-d2.md`。
 
 M4/M5 已知限制：
 
@@ -143,8 +161,11 @@ M4/M5 已知限制：
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
   110.0（93.9%，Q-G2 通过），老内核 110.4 vs CUBIC 7.9（14.0×）。
   剩余慢因主要是单连接约 227 MiB/s、quinn BBR/TLS 和 4+ stream 的
-  UDP 接收缓冲；checkpoint 屏障和每帧复制已修复。见
-  `docs/quic-data-plane.md` §12.2。
+  UDP 接收缓冲；checkpoint 屏障和每帧复制已修复。D2 多连接产品路径
+  10GE LAN 新内核接收端 N=8 921.6（10 GiB 1069.6–1079.9，抽验 SHA 通过），
+  老内核 3.10 接收端 500.7（inflight4 568.8）；老内核 1 Gbps N=4
+  103.0。老内核接收端的 UDP 栈是 LAN N=8 的上限。慢因分析见
+  `docs/quic-data-plane.md` §12.2，多连接结果见 §13，默认仍 1 连接。
 
 ## 4. 构建与测试
 

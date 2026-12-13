@@ -162,6 +162,36 @@ python3 -I experiments/scripts/run_m5_nat.py \
 这是 Linux 容器 NAT，不是物理防火墙。结果写入
 `experiments/results/m5-nat-*`，结论见 `reports/m5-nat.md`。
 
+## M9 D1 multi-connection QUIC
+
+`prototypes` 的 `m9` feature 包含 `m9-multi`；先用
+`qsync-builder-musl:dev` 构建静态 musl 二进制并部署到 r01/r02 的
+`/root/m9/m9-multi`，再运行：
+
+```bash
+python3 -I experiments/scripts/run_m9_multi.py \
+  experiments/configs/m9-multi.json --cases D1-LAN-10ge --exact --repeat 3
+```
+
+WAN 用例会在 sender 的 `eno5` 上按 UDP base port 段加 netem；LAN 用例不加。
+脚本记录两端 SHA-256、吞吐、进程/线程 CPU、RSS、RTT、cwnd 和每连接偏差。
+原始结果在 `experiments/results/m9-multi/`，结论见 `reports/m9-multi.md`。
+
+## M9 D2 multi-connection product path
+
+D2 使用真实 `qsync` 二进制，构建静态 musl 并部署到 r01/r02 的
+`/root/m9/qsync-d2`，再运行产品路径矩阵：
+
+```bash
+python3 -I experiments/scripts/run_m9_q4.py \
+  experiments/configs/m9-d2.json --cases D2
+```
+
+`m9-d2.json` 按 case 指定 `quic_connections`、`quic_udp_buffer_mib`、
+`inflight` 和 `chunk_mib`；runner 会把端口段扩到 N 个端口，并在 netem
+中为每个 UDP 端口加过滤。原始结果在 `experiments/results/m9-q4/`，
+结论见 `reports/m9-d2.md`。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

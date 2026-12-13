@@ -38,7 +38,7 @@ optional = true
 
 [dependencies.tokio]
 version = "1.54"
-features = ["macros", "rt", "time"]
+features = ["macros", "rt", "sync", "time"]
 optional = true
 
 [[bin]]
@@ -61,4 +61,9 @@ required-features = ["m8"]
 [[bin]]
 name = "m9-quic"
 path = "src/bin/m9_quic.rs"
+required-features = ["m9"]
+
+[[bin]]
+name = "m9-multi"
+path = "src/bin/m9_multi.rs"
 required-features = ["m9"]

@@ -184,6 +184,28 @@
       "repeat": 1,
       "transports": ["tcp-cubic", "quic-bbr"],
       "note": "decisive 10 GiB cell, old-kernel sender"
+    },
+    {
+      "name": "S5-10g-bbr2",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "size_mib": 10240,
+      "repeat": 2,
+      "transports": ["quic-bbr"],
+      "note": "quiche BBRv2/gcongestion single connection at 10 Gbps netem"
+    },
+    {
+      "name": "S5-10g-bbr2-1g",
+      "sender": "r01",
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "size_mib": 1024,
+      "repeat": 2,
+      "transports": ["quic-bbr"],
+      "note": "1 GiB quiche BBRv2 single connection at 10 Gbps netem"
     }
   ]
 }

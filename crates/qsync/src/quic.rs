@@ -1,10 +1,11 @@
-//! QUIC data plane: one quinn connection with N bidirectional streams,
-//! bridged to qsync-core's blocking [`DataStream`].
+//! QUIC data plane: N independent quinn connections, each with its own UDP
+//! socket, endpoint and Tokio runtime. Streams are distributed across shards
+//! and flattened into qsync-core's blocking [`DataStream`] collection.
 //!
-//! The quinn endpoint runs on a multi-thread Tokio runtime owned by this
-//! module. Worker threads call `Handle::block_on` for individual stream reads
-//! and writes; the runtime's driver thread keeps the endpoint and connection
-//! making progress. No async type crosses into `qsync-core`.
+//! Every shard runs a one-worker Tokio runtime. Worker threads call
+//! `Handle::block_on` for individual stream reads and writes; the runtime's
+//! driver thread keeps the endpoint and connection making progress. No async
+//! type crosses into `qsync-core`.
 
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use qsync_core::buffer::FrameBuffer;
+use qsync_core::config::MAX_QUIC_CONNECTIONS;
 use qsync_core::protocol::frame::{FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
 use qsync_core::transfer::{DataStream, StreamWrite};
 use qsync_core::{QsyncError, Result};
@@ -26,15 +28,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 
 const ALPN: &[u8] = b"qsync/1";
 const SERVER_NAME: &str = "qsync";
-const UDP_BUFFER: libc::c_int = 64 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const MAX_BIDI_STREAMS: u32 = 64;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FRAME_STORAGE_LEN: usize = FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD;
-/// Bounded frame pool; in-flight frames are limited by the 32 MiB
-/// connection window, so 64 buffers cover the steady state.
+/// One bounded frame pool shared by every connection; in-flight frames are
+/// limited by the per-connection 32 MiB window.
 const FRAME_POOL_CAP: usize = 64;
 
 /// Recycles frame storages after quinn drops the owned `Bytes`.
@@ -95,67 +96,114 @@ impl Drop for PooledFrame {
     }
 }
 
-/// A running QUIC server endpoint.
+/// One server-side shard: a UDP socket, endpoint and runtime for one
+/// connection.
 #[derive(Clone)]
-pub struct QuicServer {
-    // Runtime must outlive the endpoint and any connections; fields drop in
-    // declaration order.
+struct ServerShard {
+    // The runtime must outlive the endpoint; fields drop in declaration
+    // order, so `runtime` stays last.
     endpoint: quinn::Endpoint,
-    cert_hash: [u8; 32],
     port: u16,
     runtime: Arc<QuicRuntime>,
 }
 
+/// A running QUIC server with N independent endpoints that share one
+/// certificate and one frame pool.
+#[derive(Clone)]
+pub struct QuicServer {
+    shards: Vec<ServerShard>,
+    cert_hash: [u8; 32],
+    pool: Arc<FramePool>,
+}
+
 impl QuicServer {
-    pub fn bind(port_range: Option<&str>, idle_timeout: Duration) -> Result<Self> {
-        let runtime = QuicRuntime::new()?;
-        let (socket, port) = bind_udp(port_range)?;
-        let (server_config, cert_hash) = server_config(idle_timeout)?;
-        let endpoint = runtime.block_on(async {
-            let endpoint_runtime =
-                quinn::default_runtime().ok_or_else(|| data_error("no async runtime"))?;
-            quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(server_config),
-                socket,
-                endpoint_runtime,
-            )
-            .map_err(|err| data_error(format!("create QUIC endpoint: {err}")))
-        })?;
+    /// Bind `connections` UDP sockets. `udp_buffer` is the per-socket buffer
+    /// request; the caller splits the total `--quic-udp-buffer` budget.
+    pub fn bind(
+        port_range: Option<&str>,
+        idle_timeout: Duration,
+        connections: usize,
+        udp_buffer: u64,
+    ) -> Result<Self> {
+        if !(1..=MAX_QUIC_CONNECTIONS).contains(&connections) {
+            return Err(QsyncError::Config(format!(
+                "--quic-connections must be 1..={MAX_QUIC_CONNECTIONS}"
+            )));
+        }
+        let (cert_der, key_der, cert_hash) = generate_certificate()?;
+        let sockets = bind_udp_multi(port_range, connections, udp_buffer)?;
+        let pool = Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP));
+        let mut shards = Vec::with_capacity(connections);
+        for (socket, port) in sockets {
+            let runtime = QuicRuntime::new()?;
+            let config = server_config(&cert_der, &key_der, idle_timeout)?;
+            let endpoint = runtime.block_on(async move {
+                let endpoint_runtime =
+                    quinn::default_runtime().ok_or_else(|| data_error("no async runtime"))?;
+                quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    Some(config),
+                    socket,
+                    endpoint_runtime,
+                )
+                .map_err(|err| data_error(format!("create QUIC endpoint: {err}")))
+            })?;
+            shards.push(ServerShard {
+                endpoint,
+                port,
+                runtime,
+            });
+        }
         Ok(Self {
-            runtime,
-            endpoint,
+            shards,
             cert_hash,
-            port,
+            pool,
         })
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
+    pub fn ports(&self) -> Vec<u16> {
+        self.shards.iter().map(|shard| shard.port).collect()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.shards.len()
     }
 
     pub fn cert_hash_hex(&self) -> String {
         hex::encode(self.cert_hash)
     }
 
-    /// Close the endpoint and every connection on it.
+    /// Close every endpoint and connection on it.
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"closed");
+        for shard in &self.shards {
+            shard.endpoint.close(0u32.into(), b"closed");
+        }
     }
 
-    /// Accept one connection. The caller must keep the returned session alive
-    /// for as long as the connection is needed.
-    pub fn accept_connection(&self, cancel: &AtomicBool, timeout: Duration) -> Result<QuicSession> {
+    /// Accept one connection on shard `index`. The caller keeps the returned
+    /// shard alive for as long as the connection is needed.
+    pub fn accept_shard(
+        &self,
+        index: usize,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<QuicShard> {
+        let shard = self.shards.get(index).ok_or_else(|| {
+            data_error(format!(
+                "QUIC shard {index} out of range ({} connections)",
+                self.shards.len()
+            ))
+        })?;
         let deadline = Instant::now() + timeout;
         let incoming = loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(data_error("transfer cancelled"));
             }
             let remaining = remaining_until(deadline, timeout, "QUIC connection")?;
-            match self
+            match shard
                 .runtime
                 .block_on_timeout_with(remaining.min(ACCEPT_POLL_INTERVAL), || {
-                    self.endpoint.accept()
+                    shard.endpoint.accept()
                 }) {
                 Ok(Some(incoming)) => break incoming,
                 Ok(None) => return Err(data_error("QUIC endpoint closed")),
@@ -164,48 +212,42 @@ impl QuicServer {
         };
 
         let remaining = remaining_until(deadline, timeout, "QUIC handshake")?;
-        let connection = self
+        let connection = shard
             .runtime
             .block_on_timeout(remaining, async move { incoming.await })
             .map_err(|_| data_error("timed out waiting for QUIC handshake"))?
             .map_err(|err| data_error(format!("QUIC handshake: {err}")))?;
-        Ok(QuicSession {
-            _endpoint: self.endpoint.clone(),
+        Ok(QuicShard {
+            _endpoint: shard.endpoint.clone(),
             connection,
-            runtime: Arc::clone(&self.runtime),
-            pool: Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP)),
+            runtime: Arc::clone(&shard.runtime),
+            pool: Arc::clone(&self.pool),
         })
     }
 }
 
-/// One QUIC connection shared by the client and server data paths.
-pub struct QuicSession {
-    // The runtime is declared last so it drops after the endpoint and
-    // connection.
+/// One established QUIC connection.
+pub struct QuicShard {
+    // The runtime must outlive the endpoint and connection.
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     runtime: Arc<QuicRuntime>,
     pool: Arc<FramePool>,
 }
 
-impl QuicSession {
-    /// Smoothed RTT observed after the handshake.
-    pub fn rtt(&self) -> Duration {
+impl QuicShard {
+    fn rtt(&self) -> Duration {
         self.connection.rtt()
     }
 
-    /// Packets the client detected as lost during the handshake.
-    pub fn handshake_lost_packets(&self) -> u64 {
+    fn handshake_lost_packets(&self) -> u64 {
         self.connection.stats().path.lost_packets
     }
 
-    /// Client side: open `parallel` bidirectional streams.
-    pub fn open_streams(&self, parallel: usize, timeout: Duration) -> Result<Vec<DataStream>> {
-        if parallel == 0 {
-            return Err(data_error("QUIC needs at least one stream"));
-        }
-        let mut pairs = Vec::with_capacity(parallel);
-        for _ in 0..parallel {
+    /// Client side: open `count` bidirectional streams.
+    fn open_streams(&self, count: usize, timeout: Duration) -> Result<Vec<DataStream>> {
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
             let pair = self
                 .runtime
                 .block_on_timeout_with(timeout, || self.connection.open_bi())
@@ -227,19 +269,16 @@ impl QuicSession {
             .collect())
     }
 
-    /// Server side: accept `parallel` bidirectional streams.
-    pub fn accept_streams(
+    /// Server side: accept `count` bidirectional streams.
+    fn accept_streams(
         &self,
-        parallel: usize,
+        count: usize,
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Result<Vec<DataStream>> {
-        if parallel == 0 {
-            return Err(data_error("QUIC needs at least one stream"));
-        }
         let deadline = Instant::now() + timeout;
-        let mut pairs = Vec::with_capacity(parallel);
-        for _ in 0..parallel {
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     self.connection.close(0u32.into(), b"cancelled");
@@ -278,10 +317,82 @@ impl QuicSession {
     }
 }
 
-impl Drop for QuicSession {
+impl Drop for QuicShard {
     fn drop(&mut self) {
         self.connection.close(0u32.into(), b"done");
     }
+}
+
+/// A set of QUIC connections used as one transport. Streams are distributed
+/// across shards and returned as one flat collection.
+pub struct QuicSession {
+    shards: Vec<QuicShard>,
+    pool: Arc<FramePool>,
+}
+
+impl QuicSession {
+    pub fn from_shards(shards: Vec<QuicShard>) -> Self {
+        let pool = shards
+            .first()
+            .map(|shard| Arc::clone(&shard.pool))
+            .unwrap_or_else(|| Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP)));
+        Self { shards, pool }
+    }
+
+    /// Smoothed RTT observed on the first connection.
+    pub fn rtt(&self) -> Duration {
+        self.shards.first().map_or(Duration::ZERO, QuicShard::rtt)
+    }
+
+    /// Packets lost on the first connection during the handshake.
+    pub fn handshake_lost_packets(&self) -> u64 {
+        self.shards
+            .first()
+            .map_or(0, QuicShard::handshake_lost_packets)
+    }
+
+    /// Client side: open `parallel` streams split across shards.
+    pub fn open_streams(&self, parallel: usize, timeout: Duration) -> Result<Vec<DataStream>> {
+        let counts = shard_counts(parallel, self.shards.len())?;
+        let mut streams = Vec::with_capacity(parallel);
+        for (shard, count) in self.shards.iter().zip(counts) {
+            streams.extend(shard.open_streams(count, timeout)?);
+        }
+        Ok(streams)
+    }
+
+    /// Server side: accept `parallel` streams split across shards.
+    pub fn accept_streams(
+        &self,
+        parallel: usize,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<Vec<DataStream>> {
+        let counts = shard_counts(parallel, self.shards.len())?;
+        let mut streams = Vec::with_capacity(parallel);
+        for (shard, count) in self.shards.iter().zip(counts) {
+            streams.extend(shard.accept_streams(count, cancel, timeout)?);
+        }
+        Ok(streams)
+    }
+}
+
+/// Split `total` streams across `shards`: the first `total % shards` shards
+/// get one extra stream. Zero is allowed for robustness, but the client
+/// validates `--quic-connections <= --parallel`.
+fn shard_counts(total: usize, shards: usize) -> Result<Vec<usize>> {
+    if shards == 0 {
+        return if total == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(data_error("QUIC session has no connections"))
+        };
+    }
+    let base = total / shards;
+    let remainder = total % shards;
+    Ok((0..shards)
+        .map(|index| base + usize::from(index < remainder))
+        .collect())
 }
 
 /// Why a QUIC handshake failed.
@@ -300,20 +411,65 @@ impl ProbeError {
     }
 }
 
-/// Connect to a QUIC server, verify the pinned certificate hash, and open
-/// `parallel` bidirectional streams.
+/// Connect to every listed port, verify the pinned certificate hash, and open
+/// `parallel` streams across the resulting shards.
 pub fn connect(
     host: &str,
-    port: u16,
+    ports: &[u16],
     cert_hash: [u8; 32],
     parallel: usize,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    udp_buffer: u64,
 ) -> Result<(Vec<DataStream>, QuicSession)> {
-    let session = probe(host, port, cert_hash, connect_timeout, idle_timeout)
+    if ports.is_empty() {
+        return Err(data_error("QUIC needs at least one port"));
+    }
+    let pool = Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP));
+    let mut shards = Vec::with_capacity(ports.len());
+    for &port in ports {
+        let shard = connect_shard(
+            host,
+            port,
+            cert_hash,
+            connect_timeout,
+            idle_timeout,
+            udp_buffer,
+            Arc::clone(&pool),
+        )
         .map_err(ProbeError::into_error)?;
+        shards.push(shard);
+    }
+    let session = QuicSession { shards, pool };
     let streams = session.open_streams(parallel, connect_timeout)?;
     Ok((streams, session))
+}
+
+/// Add connections for `ports` to an existing session. Used by `auto` after
+/// the first probe connection succeeds.
+pub fn connect_more(
+    session: &mut QuicSession,
+    host: &str,
+    ports: &[u16],
+    cert_hash: [u8; 32],
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    udp_buffer: u64,
+) -> Result<()> {
+    for &port in ports {
+        let shard = connect_shard(
+            host,
+            port,
+            cert_hash,
+            connect_timeout,
+            idle_timeout,
+            udp_buffer,
+            Arc::clone(&session.pool),
+        )
+        .map_err(ProbeError::into_error)?;
+        session.shards.push(shard);
+    }
+    Ok(())
 }
 
 /// Establish one QUIC connection and pin its certificate. The connection is
@@ -325,7 +481,33 @@ pub fn probe(
     cert_hash: [u8; 32],
     connect_timeout: Duration,
     idle_timeout: Duration,
+    udp_buffer: u64,
 ) -> std::result::Result<QuicSession, ProbeError> {
+    let pool = Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP));
+    let shard = connect_shard(
+        host,
+        port,
+        cert_hash,
+        connect_timeout,
+        idle_timeout,
+        udp_buffer,
+        Arc::clone(&pool),
+    )?;
+    Ok(QuicSession {
+        shards: vec![shard],
+        pool,
+    })
+}
+
+fn connect_shard(
+    host: &str,
+    port: u16,
+    cert_hash: [u8; 32],
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    udp_buffer: u64,
+    pool: Arc<FramePool>,
+) -> std::result::Result<QuicShard, ProbeError> {
     let addresses: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|err| ProbeError::Fatal(data_error(format!("resolve {host}:{port}: {err}"))))?
@@ -341,7 +523,7 @@ pub fn probe(
     let mut fallback = None;
     for address in addresses {
         let cert_mismatch = Arc::new(AtomicBool::new(false));
-        let socket = match bind_client_udp(address) {
+        let socket = match bind_client_udp(address, udp_buffer) {
             Ok(socket) => socket,
             Err(err) => {
                 fatal = Some(err);
@@ -376,11 +558,11 @@ pub fn probe(
 
         match runtime.block_on_timeout(connect_timeout, connecting) {
             Ok(Ok(connection)) => {
-                return Ok(QuicSession {
+                return Ok(QuicShard {
                     _endpoint: endpoint,
                     connection,
                     runtime: Arc::clone(&runtime),
-                    pool: Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP)),
+                    pool,
                 });
             }
             Ok(Err(err)) => {
@@ -605,13 +787,23 @@ fn transport_config(idle_timeout: Duration) -> Result<Arc<quinn::TransportConfig
     Ok(Arc::new(transport))
 }
 
-fn server_config(idle_timeout: Duration) -> Result<(quinn::ServerConfig, [u8; 32])> {
+/// Generate one certificate for every connection in the session.
+fn generate_certificate() -> Result<(Vec<u8>, Vec<u8>, [u8; 32])> {
     let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])
         .map_err(|err| data_error(format!("generate QUIC certificate: {err}")))?;
     let cert_der = certified.cert.der().to_vec();
     let cert_hash = *blake3::hash(&cert_der).as_bytes();
-    let cert = CertificateDer::from(cert_der);
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+    let key_der = certified.key_pair.serialize_der();
+    Ok((cert_der, key_der, cert_hash))
+}
+
+fn server_config(
+    cert_der: &[u8],
+    key_der: &[u8],
+    idle_timeout: Duration,
+) -> Result<quinn::ServerConfig> {
+    let cert = CertificateDer::from(cert_der.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
     let mut crypto = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|err| data_error(format!("server TLS versions: {err}")))?
@@ -623,7 +815,7 @@ fn server_config(idle_timeout: Duration) -> Result<(quinn::ServerConfig, [u8; 32
         .map_err(|err| data_error(format!("QUIC server crypto: {err:?}")))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     config.transport_config(transport_config(idle_timeout)?);
-    Ok((config, cert_hash))
+    Ok(config)
 }
 
 fn client_endpoint(
@@ -660,25 +852,44 @@ fn client_endpoint(
     })
 }
 
-fn bind_udp(port_range: Option<&str>) -> Result<(UdpSocket, u16)> {
+/// Bind `count` distinct UDP sockets. With a port range every socket comes
+/// from that range; without one each socket gets an ephemeral port.
+fn bind_udp_multi(
+    port_range: Option<&str>,
+    count: usize,
+    buffer: u64,
+) -> Result<Vec<(UdpSocket, u16)>> {
+    if count == 0 {
+        return Err(data_error("QUIC needs at least one connection"));
+    }
     let ports: Vec<u16> = match port_range {
         Some(range) => {
             let (start, end) = parse_port_range(range)?;
+            let available = end as usize - start as usize + 1;
+            if available < count {
+                return Err(QsyncError::Config(format!(
+                    "port range {range} has {available} ports but --quic-connections {count} requires {count}"
+                )));
+            }
             (start..=end).collect()
         }
-        None => vec![0],
+        None => vec![0; count],
     };
 
+    let mut sockets = Vec::with_capacity(count);
     let mut last_error = None;
     let mut ipv6_unavailable = false;
     for &port in &ports {
-        match bind_udp_dual_stack(port) {
+        if sockets.len() == count {
+            break;
+        }
+        match bind_udp_dual_stack(port, buffer) {
             Ok(socket) => {
                 let actual = socket
                     .local_addr()
                     .map_err(|err| data_error(format!("get UDP address: {err}")))?
                     .port();
-                return Ok((socket, actual));
+                sockets.push((socket, actual));
             }
             Err(err) if is_ipv6_unavailable(&err) => {
                 ipv6_unavailable = true;
@@ -689,35 +900,43 @@ fn bind_udp(port_range: Option<&str>) -> Result<(UdpSocket, u16)> {
     }
     if ipv6_unavailable {
         tracing::debug!("IPv6 unavailable, binding QUIC on IPv4 only");
+        // Drop the partial IPv6 set before rebinding the same ports on IPv4.
+        sockets.clear();
         for &port in &ports {
+            if sockets.len() == count {
+                break;
+            }
             match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
                 Ok(socket) => {
-                    set_udp_buffers(&socket);
+                    set_udp_buffers(&socket, buffer);
                     let actual = socket
                         .local_addr()
                         .map_err(|err| data_error(format!("get UDP address: {err}")))?
                         .port();
-                    return Ok((socket, actual));
+                    sockets.push((socket, actual));
                 }
                 Err(err) => last_error = Some(err),
             }
         }
     }
 
-    let detail = last_error
-        .map(|err| err.to_string())
-        .unwrap_or_else(|| "empty range".into());
-    match port_range {
-        Some(range) => Err(data_error(format!(
-            "no free UDP port in range {range}: {detail}"
-        ))),
-        None => Err(data_error(format!("bind QUIC UDP socket: {detail}"))),
+    if sockets.len() != count {
+        let detail = last_error
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "empty range".into());
+        return Err(match port_range {
+            Some(range) => data_error(format!(
+                "could not bind {count} UDP ports in range {range}: {detail}"
+            )),
+            None => data_error(format!("bind QUIC UDP sockets: {detail}")),
+        });
     }
+    Ok(sockets)
 }
 
 /// Bind an IPv6 wildcard UDP socket with `IPV6_V6ONLY` cleared so one socket
 /// accepts IPv4 and IPv6 QUIC packets.
-fn bind_udp_dual_stack(port: u16) -> io::Result<UdpSocket> {
+fn bind_udp_dual_stack(port: u16, buffer: u64) -> io::Result<UdpSocket> {
     // SAFETY: the socket is owned here until `from_raw_fd` succeeds; every
     // early return closes it. The sockaddr and option pointers are valid for
     // their stated lengths.
@@ -757,12 +976,12 @@ fn bind_udp_dual_stack(port: u16) -> io::Result<UdpSocket> {
             return Err(err);
         }
         let socket = UdpSocket::from_raw_fd(fd);
-        set_udp_buffers(&socket);
+        set_udp_buffers(&socket, buffer);
         Ok(socket)
     }
 }
 
-fn bind_client_udp(address: SocketAddr) -> Result<UdpSocket> {
+fn bind_client_udp(address: SocketAddr, buffer: u64) -> Result<UdpSocket> {
     let bind: SocketAddr = if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
@@ -772,12 +991,12 @@ fn bind_client_udp(address: SocketAddr) -> Result<UdpSocket> {
     };
     let socket =
         UdpSocket::bind(bind).map_err(|err| data_error(format!("bind QUIC client UDP: {err}")))?;
-    set_udp_buffers(&socket);
+    set_udp_buffers(&socket, buffer);
     Ok(socket)
 }
 
-fn set_udp_buffers(socket: &UdpSocket) {
-    let size = UDP_BUFFER;
+fn set_udp_buffers(socket: &UdpSocket, requested: u64) {
+    let size: libc::c_int = requested.min(libc::c_int::MAX as u64) as libc::c_int;
     for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
         // SAFETY: `socket` owns a valid fd; the option value is a c_int.
         let rc = unsafe {
@@ -810,7 +1029,7 @@ fn set_udp_buffers(socket: &UdpSocket) {
             &mut len,
         )
     };
-    let expected = UDP_BUFFER * 2;
+    let expected = size.saturating_mul(2);
     if rc == 0 && effective < expected {
         tracing::warn!(
             effective,
@@ -959,6 +1178,15 @@ mod tests {
         assert_eq!(pool.free.lock().unwrap().len(), 0);
         drop(bytes);
         assert_eq!(pool.free.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shard_counts_cover_all_streams() {
+        assert_eq!(shard_counts(8, 1).unwrap(), vec![8]);
+        assert_eq!(shard_counts(8, 3).unwrap(), vec![3, 3, 2]);
+        assert_eq!(shard_counts(2, 4).unwrap(), vec![1, 1, 0, 0]);
+        assert_eq!(shard_counts(0, 2).unwrap(), vec![0, 0]);
+        assert!(shard_counts(1, 0).is_err());
     }
 
     #[test]

@@ -7,7 +7,9 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 通过；P1 把 QUIC 默认设为 8 MiB chunk/inflight1，T1/T2 的 UDP 缓冲和
 零拷贝写路径优化后，10 GiB Q-G2 达到 93.9%（103.3 vs TCP+BBR 110.0），
 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP。v0.2.0 已于
-2026-12-13 发布（QUIC 数据面）。
+2026-12-13 发布（QUIC 数据面）；P4 多连接 D1 原型完成（2026-12-13）；
+D2 产品集成完成（2026-12-14），协议 v3、`--quic-connections` 和
+`--quic-udp-buffer` 已进入产品，默认仍 1 连接。
 
 ## 建议阅读顺序
 
@@ -35,11 +37,15 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
     容器 NAT/UDP、loopback 续传和 v0.2.0 发布验证。
 16. [M9 Q5 报告](../experiments/reports/m9-q5.md)：checkpoint 默认值优化、
     Q4 矩阵复测、P1 QUIC 默认值和剩余优化方向。
+17. [M9 D1 多连接原型报告](../experiments/reports/m9-multi.md)：N 条 QUIC
+    连接的 10GE LAN、1/10 Gbps WAN 扩展性和 D1 门槛判定。
+18. [M9 D2 多连接产品报告](../experiments/reports/m9-d2.md)：协议 v3、
+    `--quic-connections`、10GE LAN/老内核 1 Gbps 产品路径和 D2 门槛。
 
 ## 设计与计划
 
 - [QUIC 数据面设计与实施计划](quic-data-plane.md)：M9 的 CLI、控制协议
-  v2、传输映射、TLS、阶段和验收标准。
+  v2/v3、传输映射、TLS、多连接阶段和验收标准。
 
 ## 背景
 
@@ -68,7 +74,7 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
-| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P2+ 暂缓；v0.2.0 已发布（2026-12-13） |
+| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2 完成（2026-12-14，默认 1 连接）；v0.2.0 已发布 |
 
 ## 实验报告
 
@@ -84,6 +90,7 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 - [M9 Q0 quinn stack validation](../experiments/reports/m9-q0.md)
 - [M9 Q4 product-path WAN matrix](../experiments/reports/m9-q4.md)
 - [M9 Q5 checkpoint optimization](../experiments/reports/m9-q5.md)
+- [M9 D1 multi-connection prototype](../experiments/reports/m9-multi.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。
