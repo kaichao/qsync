@@ -212,6 +212,24 @@ python3 -I experiments/scripts/run_m9_d3_faults.py \
 
 原始结果在 `experiments/results/m9-d3/`，结论见 `reports/m9-d3.md`。
 
+## M9 W1-0 10G WAN baseline profiling
+
+W1-0 用 v0.3.0 发布二进制在 10 Gbps netem、100 ms、0.1% 丢包、10 GiB
+下采集产品基线、TCP+BBR 对照和 perf 分解。`m9-w1.json` 继承
+`m9-d3.json` 的主机、接口和默认参数；runner 把命令和配置上传到控制端，
+在远端建立后台队列，不在本地同步等待：
+
+```bash
+python3 -I experiments/scripts/run_m9_w1.py --dry-run
+python3 -I experiments/scripts/run_m9_w1.py --launch
+python3 -I experiments/scripts/run_m9_w1.py --status
+python3 -I experiments/scripts/run_m9_w1.py \
+  --fetch experiments/results/m9-w1/<run>
+```
+
+后台队列输出 `results.csv`、`results.jsonl`、采样器指标和 perf 文本报告；
+原始结果在 `experiments/results/m9-w1/`，结论见 `reports/m9-w1.md`。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

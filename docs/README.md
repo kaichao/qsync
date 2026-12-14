@@ -13,6 +13,10 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 `--quic-connections` 和
 `--quic-udp-buffer` 已进入产品，默认仍 1 连接；D3 发布验证完成
 （2026-12-14），D-G1 通过、D-G2 10 GiB N=4 边界，默认和 `auto` 不变。
+W1-0（v0.3.0 10G WAN 基线与 profiling）完成（2026-12-14）：10 GiB
+N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP rcvbuf
+错误约 1.06–1.18M；建议 W1-1 优先验证接收端阻塞适配器/读路径与 UDP
+接收缓冲，默认不变。
 
 ## 建议阅读顺序
 
@@ -47,6 +51,8 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
     `--quic-connections`、10GE LAN/老内核 1 Gbps 产品路径和 D2 门槛。
 19. [M9 D3 多连接发布验证报告](../experiments/reports/m9-d3.md)：完整
     N 矩阵、10 GiB 持续性、auto、kill -9/交叉续传和 D3 门槛。
+20. [M9 W1-0 10G WAN 基线 profiling 报告](../experiments/reports/m9-w1.md)：
+    v0.3.0 产品基线、TCP+BBR 对照、GSO/GRO 能力检查和 perf 分解。
 
 ## 设计与计划
 
@@ -80,7 +86,7 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
-| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14） |
+| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14，W1 专项） |
 
 ## 实验报告
 
@@ -99,6 +105,7 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 - [M9 D1 multi-connection prototype](../experiments/reports/m9-multi.md)
 - [M9 D2 multi-connection product integration](../experiments/reports/m9-d2.md)
 - [M9 D3 multi-connection release validation](../experiments/reports/m9-d3.md)
+- [M9 W1-0 10G WAN baseline profiling](../experiments/reports/m9-w1.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

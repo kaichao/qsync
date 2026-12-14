@@ -146,6 +146,14 @@ D3 发布验证完成（2026-12-14）：10GE LAN 正向 1 GiB N=1/2/4/8 为
 控制协议 v3 与 v0.2.0 不兼容。详见
 `experiments/reports/m9-d3.md`。
 
+W1-0（v0.3.0 10G WAN 基线与 profiling）完成（2026-12-14）：v0.3.0
+10G WAN 10 GiB 下 QUIC N=1/4/8/16 中位数 141.2/202.6/195.6/325.3
+MiB/s，TCP+BBR（parallel 8，8 连接）188.4；N=16 接收端锁/Futex 约 38.2%、UDP
+rcvbuf 错误约 1.06–1.18M，AEAD+BLAKE3 约 7.6%；发送端 GSO 已生效，
+接收端 3.10 无 UDP GRO；反向 N=16 为 312.2（265.5–359.0）。go/no-go：
+W1-1 优先验证接收端阻塞适配器/读路径与 UDP 接收缓冲；尚未启动，
+不改默认，不启动 P6/P5。详见 `experiments/reports/m9-w1.md`。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4

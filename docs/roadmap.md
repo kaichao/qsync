@@ -12,7 +12,12 @@
 > （2026-12-14）：D-G1 通过，D-G2 主矩阵通过（10 GiB N=4 为 94.9%
 > 边界）；10GE LAN 新内核接收端 10 GiB N=8 为 1076.0 MiB/s，老内核
 > 3.10 接收端 519–537（inflight 4 588）。v0.3.0 已于 2026-12-14
-> 发布（多连接 QUIC，控制协议 v3，默认 1 连接）。
+> 发布（多连接 QUIC，控制协议 v3，默认 1 连接）。v0.3.0 后的后续工作
+> 按 §10 执行：先做 W1（10G WAN profiling），P6 条件启动，P5 挂起至
+> 100G 目标明确。W1-0 已完成（2026-12-14）：v0.3.0 10G WAN 10 GiB
+> N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP 接收缓冲
+> 错误约 1.06–1.18M；下一步建议 W1-1 优先验证接收端阻塞适配器/读路径
+> 与 UDP 接收缓冲，不改默认。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -372,6 +377,21 @@ required > budget => 退出码 2
   519–537（inflight 4 588）。v0.3.0 保持默认 `--quic-connections 1`
   和 `auto` 策略，控制协议 v3 不与 v0.2.0 兼容；10G WAN 不作为本版
   产品承诺。见 [D3 报告](../experiments/reports/m9-d3.md)。
+- **2026-12-14**：v0.3.0 之后按 §10 执行后续工作：先启动 W1
+  （GSO/GRO/10G WAN 栈效率专项）的 profiling；P6 作为 W1 之后的独立
+  A/B，不依赖 P5；P5（两级 ACK/批量提交）等 100G 目标明确后再做。
+  P2/P3、25GE+ 多连接暂缓；默认 `--quic-connections 1` 和 `auto`
+  不变，10G WAN 仍不作为产品承诺。摘要见
+  [quic-data-plane.md](quic-data-plane.md) §12.6。
+- **2026-12-14**：W1-0（v0.3.0 10G WAN 基线与 profiling）完成。
+  10 GiB、10 Gbps netem/100 ms/0.1% 丢包下 QUIC N=1/4/8/16 中位数
+  141.2/202.6/195.6/325.3 MiB/s；TCP+BBR（parallel 8，8 连接）188.4；
+  N=16 接收端
+  锁/Futex 约 38.2%、UDP rcvbuf 错误约 1.06–1.18M，AEAD+BLAKE3
+  约 7.6%；GSO 已在发送端生效，接收端 3.10 无 UDP GRO。go/no-go：
+  W1-1 优先接收端阻塞适配器/读路径与 UDP 缓冲；暂不产品化 GSO/GRO、
+  不改默认、不启动 P6/P5。详见
+  [W1-0 报告](../experiments/reports/m9-w1.md)。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 
@@ -475,7 +495,8 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   [Q5 报告](../experiments/reports/m9-q5.md)、
   [D1 报告](../experiments/reports/m9-multi.md)、
   [D2 报告](../experiments/reports/m9-d2.md)、
-  [D3 报告](../experiments/reports/m9-d3.md)。
+  [D3 报告](../experiments/reports/m9-d3.md)、
+  [W1-0 报告](../experiments/reports/m9-w1.md)。
 - **后续专项**：Q5/P1 已处理 per-chunk ACK/checkpoint 和 16 MiB chunk
   vs 8 MiB stream window：checkpoint 改 16 MiB/100 ms，QUIC 默认改
   8 MiB chunk/inflight1，10 GiB 默认复验 101.2 vs TCP+BBR 110.3（91.8%）；
@@ -503,3 +524,95 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   1076.0；老内核 1 Gbps 1 GiB N=4 101.0、10 GiB N=4 104.2（94.9%
   边界）。kill -9、TCP↔QUIC 和 N↔1 续传全部 SHA 通过。见
   [m9-d3.md](../experiments/reports/m9-d3.md)。
+- **后续工作**：v0.3.0 后的统一优先级、启动条件和暂缓项见 §10；
+  P5 不阻塞 P6。
+
+## 10. v0.3.0 之后的后续工作与优先级
+
+v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
+10G WAN 不在 v0.3.0 产品承诺内。后续工作按证据和门槛启动，不凭感觉改默认值。
+
+### 10.1 当前判断
+
+- **10GE LAN**：TCP+BBR 约 1121 MiB/s，接近线速；显式 QUIC 在新内核
+  接收端 N=8 为 1076 MiB/s（约 TCP 的 96%），老内核 3.10 接收端
+  N=8 为 519–537 MiB/s（inflight 4 为 588）。剩余差距主要在单连接
+  用户态 QUIC、接收端 UDP 栈和连接并行度；明文 TCP 与 TLS 1.3 QUIC
+  不是同安全等级，加密是成本之一，但不能单独解释全部差距。
+- **1 Gbps WAN**：QUIC N=1/2 约 109–110 MiB/s，与 TCP+BBR 的
+  105–110 MiB/s 基本持平；老内核发送端相对 CUBIC 约 14×。该场景已
+  达到 v0.3.0 目标。
+- **10G WAN**：W1-0 已完成（2026-12-14）：v0.3.0 产品 10 GiB 在
+  10 Gbps netem/100 ms/0.1% 下 QUIC N=1/4/8/16 中位数 141.2/202.6/
+  195.6/325.3 MiB/s，N=16 约 2.7 Gbps，低于 D1 原型参考 447.7；
+  同条件 TCP+BBR（parallel 8，8 连接）为 188.4（发送端 CPU 16%、
+  接收端 69%）。
+  N=16 接收端锁/Futex 约 38.2%、UDP rcvbuf 错误约 1.06–1.18M，
+  AEAD+BLAKE3 约 7.6%；发送端 GSO 已生效（约 9.5 包/次 sendmsg），
+  接收端 3.10 不支持 UDP GRO。W1-1 方向优先验证接收端阻塞适配器/
+  读路径与 UDP 接收缓冲；10G WAN 仍是探索性专项，不承诺 10G 线速。
+- **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
+  后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
+  必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
+  局域网。
+
+### 10.2 工作包与筛选结论
+
+| 工作包 | 内容 | 启动条件 | 建议门槛/停止条件 | 状态 |
+|---|---|---|---|---|
+| **W1** | GSO/GRO/10G WAN 栈效率专项 | 立即启动，但只做 profiling | 先补 v0.3.0 产品路径和 TCP+BBR 10G WAN 基线；按 profiling 选择 GSO/GRO、批量收发、加密/校验卸载、拷贝/调度优化或转 P6；原型在 10G WAN 10 GiB N=16（产品上限；原型 N=32 仅参考）相对 W1-0 产品基线提升 ≥10–15%、且不低于 D1 参考 447.7 MiB/s，10GE LAN/1 Gbps WAN 无回退才考虑产品化；探索目标 4–6 Gbps | W1-0 完成（2026-12-14）；W1-1 待确认，建议接收端阻塞适配器/读路径与 UDP 接收缓冲 |
+| **W2（P6）** | 拥塞控制与 QUIC 库选型独立 A/B | W1 profiling 显示 CC/pacing/丢包响应是主因，或 GSO/GRO 收益不足 | quinn BBRv1 vs quiche BBR2/s2n BBRv2/noq BBRv3 等受控 A/B；目标路径 >10–15% 才考虑换库；必须保住静态 musl、单文件和控制协议；不改默认 | 条件启动；W1-0 后未启动 |
+| **W3（P5）** | 两级 ACK/批量提交 | 100G 目标明确，或高带宽测量证明 checkpoint/ACK 成为瓶颈 | 100G 约 12.5 GB/s、100 ms BDP 约 1.25 GB；需改协议和恢复语义；当前不设计、不实现 | 挂起 |
+| P2/P3 | stream/connection window；`worker_threads`/批量 `block_on` | 仅当 W1 profiling 指向窗口或适配器 | 不单独启动；有明确收益再 A/B | W1-0 指向接收端阻塞适配器/Futex 与接收缓冲；仅在 W1-1 评估 |
+| 25GE+ 多连接 | 更高带宽 LAN 的连接数扩展 | 有明确目标环境 | 不先于 W1；不作为当前承诺 | 观察 |
+| 产品缺口 | IPv6 跨机路径、`--verify`、无 SSH 接收、fail-fast 部分存活等 | 由独立需求触发 | 不纳入本轮性能计划 | 不选 |
+
+**当前确认的下一步**：W1-0 已完成（2026-12-14，报告见
+[experiments/reports/m9-w1.md](../experiments/reports/m9-w1.md)）；建议
+W1-1 优先验证接收端阻塞适配器/读路径与 UDP 接收缓冲，待确认后再动
+实验/原型代码。在此之前不改产品代码、不改默认连接数和 `auto`；
+GSO/GRO 产品化、P6 A/B 和 P5 设计均不启动。
+
+### 10.3 W1 的 profiling 与门槛
+
+- **W1-0 基线**：用 v0.3.0 产品二进制在 10 Gbps netem、100 ms、0.1%
+  丢包、10 GiB 下测 N=1/4/8/16（产品上限 16；N=32 仅原型参考），并补
+  同条件 TCP+BBR 对照。D1 原型没有 checkpoint/ACK，不能替代产品基线；
+  现有 10G WAN 接收端为老内核、缺少 UDP GRO，不能代表新内核接收端。
+- **W1-0 指标**：吞吐、进程/线程 CPU、核数、包率、`sendmsg`/`recvmsg`
+  系统调用率、`perf` 分解（quinn、AEAD/ring、memcpy、futex/调度、
+  内核软中断）、UDP 丢包/接收缓冲错误、GSO/GRO/MTU 状态；必要时补
+  TCP+TLS/kTLS 或隧道对照，用于判断加密成本。
+- **能力检查**：确认内核 UDP GSO/GRO 支持（老内核 3.10 不支持）以及
+  quinn/quinn-udp 是否启用 GSO/GRO/批量收发；验证环境需确认两端内核均
+  支持对应 offload，不能把一端能力外推到两端。
+- **W1-0 结果（2026-12-14）**：见
+  [W1-0 报告](../experiments/reports/m9-w1.md)。10G WAN 10 GiB 下
+  v0.3.0 QUIC N=1/4/8/16 中位数 141.2/202.6/195.6/325.3 MiB/s，
+  TCP+BBR（parallel 8，8 连接）188.4；N=16 接收端 CPU 534.6%、锁/Futex 约 38.2%、
+  UDP rcvbuf 错误约 1.06–1.18M、AEAD+BLAKE3 约 7.6%；发送端 GSO 已
+  生效（约 9.5 包/次 sendmsg），接收端 3.10 无 UDP GRO；反向 N=16
+  312.2（265.5–359.0），老内核发送端无 GSO 且 qdisc/netem/CPU 开销高。
+- **W1-1 原型**：只有 profiling 指向包率/系统调用、加密/校验或拷贝/
+  调度问题时，才做对应原型；若指向 CC/pacing/丢包响应，转入 W2。
+  W1-0 指向接收端阻塞适配器/Futex 与接收缓冲，建议优先做该方向的
+  A/B；发送端 GSO 已生效、接收端 GRO 受老内核限制，暂不先做 GSO/GRO
+  产品代码。原型不改默认，不进入发布构建，先做 A/B。
+- **W1-2 门槛**：10G WAN 10 GiB N=16（产品上限；原型 N=32 仅参考）
+  相对 W1-0 产品基线提升 ≥10–15%，且不低于 D1 参考 447.7 MiB/s；
+  10GE LAN 和 1 Gbps WAN 无回退，SHA/正确性通过；达标才评估产品化，
+  未达标则停止该方向并记录，不继续加连接或改默认值。探索目标 4–6 Gbps；
+  10G 线速和 100G 不在本专项。
+
+### 10.4 P6 与 P5 的边界
+
+- **P6**：不依赖 P5。只做目标路径的受控 A/B，先固定 offload、缓冲、
+  连接数和测试环境；当前证据中 BBRv2 单连接没有更快，不能把 10G WAN
+  问题归因于 BBRv1。换库必须保住静态 musl、单文件和控制协议；无
+  >10–15% 收益则继续 quinn。W1-0 后 P6 仍不启动：N=16 主因是接收端
+  适配器/缓冲；若 W1-1 后 N=1/4/8 仍与 TCP+BBR 8 连接同停约 200
+  MiB/s，再启动 P6 A/B。
+- **P5**：只面向 100G 目标。100G 下每 chunk 的 `fdatasync` + meta +
+  `ACK_COMMIT` 无法匹配 12.5 GB/s；需要把“收到”和“持久化”拆成两级
+  ACK，并批量提交多个 chunk，同时保证崩溃一致性和续传语义。100G
+  目标未明确前不启动，也不阻塞 W1/P6。
