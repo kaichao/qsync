@@ -192,6 +192,26 @@ python3 -I experiments/scripts/run_m9_q4.py \
 中为每个 UDP 端口加过滤。原始结果在 `experiments/results/m9-q4/`，
 结论见 `reports/m9-d2.md`。
 
+## M9 D3 release validation
+
+D3 使用 `qsync-d3` 静态 musl 二进制，覆盖 10GE LAN 双向、1 Gbps 老内核
+WAN、`auto` 回归和故障续传。矩阵 runner 额外采集接收端进程/线程 CPU、
+RSS 和 UDP 错误计数：
+
+```bash
+python3 -I experiments/scripts/run_m9_d3.py \
+  experiments/configs/m9-d3.json --cases D3-LAN-FWD-1G,D3-LAN-REV-1G
+```
+
+kill/resume 矩阵单独运行：
+
+```bash
+python3 -I experiments/scripts/run_m9_d3_faults.py \
+  experiments/configs/m9-d3.json
+```
+
+原始结果在 `experiments/results/m9-d3/`，结论见 `reports/m9-d3.md`。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

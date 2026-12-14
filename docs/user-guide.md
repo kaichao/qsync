@@ -363,15 +363,16 @@ QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker
 这些只是起点，必须用目标磁盘/NVMe 的 `fdatasync` 延迟和实际吞吐验证。
 100GE 下每 chunk 持久化后再 `ACK_COMMIT` 的模型本身可能成为瓶颈，需要
 批量提交、解耦“已接收/已持久化”两级 ACK 或多连接，单改默认值不够。
-另外单条 QUIC 连接在当前 CPU 上约 227 MiB/s（10GE LAN），25GE 以上 LAN
+另外单条 QUIC 连接在当前 CPU 上约 220 MiB/s（10GE LAN），25GE 以上 LAN
 应继续用 TCP 多连接；`auto` 在 BBR 可用时本来就会选 TCP。显式 QUIC 可用
-`--quic-connections N` 把用户态包处理分到 N 条连接；D2 产品路径 1 GiB
-10GE LAN 中，新内核接收端 N=1/2/4/8 约为 227/380/657/922 MiB/s，
-10 GiB N=8 约 1070 MiB/s；CentOS 7（3.10）接收端约
-186/344/474/501 MiB/s，N=8 加 `--inflight-chunks 4` 约 569 MiB/s。
-接收端内核决定 LAN N=8 的上限；N=16 没有继续提升。老内核 1 Gbps WAN
-的 N=2–4 保持链路速率，并把单连接 CPU 热点从约 85% 降到约 16%。
-默认仍是 1 连接，`auto` 不会自动调 N。
+`--quic-connections N` 把用户态包处理分到 N 条连接。D3 产品路径 1 GiB
+10GE LAN 中，新内核接收端 N=1/2/4/8 约为 222/382/654/922 MiB/s，
+10 GiB N=8 约 1076 MiB/s；CentOS 7（3.10）接收端约
+212/333/464/519 MiB/s，10 GiB N=8 约 537 MiB/s，N=8 加
+`--inflight-chunks 4` 约 588 MiB/s。接收端内核决定 LAN N=8 的上限；
+N=16 没有继续提升。老内核 1 Gbps WAN 的 1 GiB N=2–4 保持链路速率，
+单连接 CPU 从约 75% 降到 50%/35%；10 GiB 建议用 N=2（N=4 约为 N=1
+的 95%）。默认仍是 1 连接，`auto` 不会自动调 N。
 
 参考结果：
 

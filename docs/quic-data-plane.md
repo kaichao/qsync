@@ -8,9 +8,14 @@
 > 93.9%（交替 103.3 vs TCP+BBR 110.0），10GE LAN 达到 227 MiB/s。
 > 2026-12-13 完成多连接 D1 原型（§13）；2026-12-14 完成 D2 产品集成，
 > 控制协议 v3、`--quic-connections` 和 `--quic-udp-buffer` 已进入产品，
-> 默认仍为 1 连接。剩余问题、P2+ 方向、外部产品参考和库选型见
+> 默认仍为 1 连接。2026-12-14 完成 D3 发布验证：D-G1 通过，D-G2
+> 主矩阵通过（10 GiB N=4 为 94.9% 边界）；10GE LAN 新内核接收端
+> 10 GiB N=8 为 1076.0 MiB/s，老内核 3.10 接收端为 519–537（inflight 4
+> 588）；老内核 1 Gbps WAN 1 GiB N=2/4 为 99.9/101.0。默认和 `auto`
+> 策略不变。剩余问题、P2+ 方向、外部产品参考和库选型见
 > §12.2～§12.5 和 [Q5 报告](../experiments/reports/m9-q5.md)、
-> [D2 报告](../experiments/reports/m9-d2.md)。
+> [D2 报告](../experiments/reports/m9-d2.md)、
+> [D3 报告](../experiments/reports/m9-d3.md)。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -742,12 +747,14 @@ BBRv2 单连接 10 GiB 65.4、1 GiB 71.0 MiB/s，低于 quinn BBRv1 的
 决策：暂不更换 quinn；P6 作为独立 A/B，排在多连接、GSO/GRO 和批量
 ACK 之后。BBRv2 不阻塞 §13 的多连接设计。
 
-## 13. 多连接数据面设计（D2 已实现）
+## 13. 多连接数据面设计（D2/D3 已完成）
 
 状态：D0 草案（2026-12-13）；D1 原型完成（2026-12-13），结果见
 [`m9-multi.md`](../experiments/reports/m9-multi.md)；D2 产品集成完成
-（2026-12-14），结果见 [`m9-d2.md`](../experiments/reports/m9-d2.md)。
-对应 §12.2 的 P4。默认仍为单连接，`auto` 策略不变。
+（2026-12-14），结果见 [`m9-d2.md`](../experiments/reports/m9-d2.md)；
+D3 发布验证完成（2026-12-14），结果见
+[`m9-d3.md`](../experiments/reports/m9-d3.md)。对应 §12.2 的 P4。
+默认仍为单连接，`auto` 策略不变。
 
 ### 13.1 目标与非目标
 
@@ -936,9 +943,23 @@ D2（产品集成，已完成 2026-12-14）：
   ACK/checkpoint 瓶颈，老内核 3.10 接收端限制在约 500–570。
 - 10 Gbps WAN 暂不作为产品承诺；D1 的 N=32/BBRv2 结论不变。
 
-D3（发布验证）：完整矩阵和报告；只有 D-G1/D-G2 在产品路径复测达标，
-才考虑在文档中建议 N>1。D2 的 500–569 MiB/s 只作参考，不能直接替代
-D3 发布门槛。`auto` 永远不自动调 N，也不因多连接改变 LAN 选 TCP。
+D3（发布验证，已完成 2026-12-14）：
+
+- 产品路径 10GE LAN 正向（3.10 接收端）：1 GiB N=1/2/4/8 为
+  212.0/332.9/463.9/519.0，10 GiB 为 226.9/370.3/489.6/536.9；
+  N=8 + inflight4 为 588.2，256 MiB UDP 总预算为 538.8。
+- 10GE LAN 反向（5.4 接收端）：1 GiB 为 221.5/382.2/653.5/922.4，
+  10 GiB 为 224.2/405.0/761.8/1076.0；达到 700–1100 目标。
+- 老内核 1 Gbps WAN：1 GiB N=1/2/4 为 99.1/99.9/101.0，单连接线程
+  74.5/49.7/35.0%；10 GiB 为 109.8/109.0/104.2，N=4 为 N=1 的
+  94.9%，是唯一低于 95% 的边界项。
+- D-G1 通过；D-G2 1 GiB 通过，10 GiB N=4 边界未达。场景化建议：
+  10GE LAN 新内核接收端 N=8（10 GiB 1076），老内核 3.10 接收端
+  N=4–8（约 464–537，inflight4 588）；老内核 1 Gbps 1 GiB 可用
+  N=2–4，10 GiB 保守取 N=2（N=2 99.3%）。
+- `auto` 回归正确：BBR 可用和低 RTT 选 TCP，高 RTT 选 QUIC；不自动
+  调 N，也不因多连接改变 LAN 选 TCP。D2 的 500–569 只作参考，D3
+  已独立复测。
 
 停止条件：D-G1 不足 2×，或 D-G2 没有 CPU 收益，停止产品化，保留设计
 记录。P5（100G 批量 ACK）和 P6（BBR 选型）与 D1 并行评估，但不阻塞
@@ -1047,6 +1068,11 @@ D3 发布门槛。`auto` 永远不自动调 N，也不因多连接改变 LAN 选
   500.7（inflight 4 为 568.8）；老内核 1 Gbps N=4 103.0、单连接
   线程约 16%；默认和 `auto` 策略不变。详见
   [D2 报告](../experiments/reports/m9-d2.md)。
+- **2026-12-14**：多连接 D3 发布验证完成（§13.9）。D-G1 通过；
+  D-G2 1 GiB 通过，10 GiB N=4 94.9% 为唯一边界。10GE LAN 新内核
+  接收端 10 GiB N=8 1076.0；老内核 3.10 接收端 519–537（inflight 4
+  588）；老内核 1 Gbps 10 GiB 推荐 N=2。默认 1 连接和 `auto` 不变。
+  详见 [D3 报告](../experiments/reports/m9-d3.md)。
 
 ## 15. 参考
 
@@ -1055,6 +1081,7 @@ D3 发布门槛。`auto` 永远不自动调 N，也不因多连接改变 LAN 选
 - [M9 Q5 checkpoint 优化与剩余问题](../experiments/reports/m9-q5.md)
 - [M9 D1 多连接原型报告](../experiments/reports/m9-multi.md)
 - [M9 D2 多连接产品报告](../experiments/reports/m9-d2.md)
+- [M9 D3 多连接发布验证报告](../experiments/reports/m9-d3.md)
 - [路线图](roadmap.md) §9
 - [v0.1 实现规格](v0.1-implementation-spec.md)
 - quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>

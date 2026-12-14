@@ -11,7 +11,9 @@
 v0.1.1。静态 musl 产物和 SHA-256 见
 [GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.2.0)。
 `main` 已包含多连接 QUIC（控制协议 v3、`--quic-connections`，默认 1
-连接），尚未发布。
+连接），尚未发布。D3 发布验证完成（2026-12-14）：10GE LAN 新内核
+接收端 10 GiB N=8 为 1076.0 MiB/s，老内核 3.10 接收端 519–537
+（inflight 4 588）；D-G1 通过，D-G2 10 GiB N=4 为 94.9% 边界。
 高延时 WAN 默认要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）；
 无法启用 BBR 的老内核由 `auto` 选 QUIC，也可用 `--protocol quic` 显式指定。
 物理 10GE 的 tmpfs 目标约

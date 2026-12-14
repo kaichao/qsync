@@ -8,7 +8,10 @@
 > 默认参数通过 85% 门槛；`auto` 在 LAN/新内核继续选 TCP；v0.2.0 已于
 > 2026-12-13 发布；P4 多连接 QUIC D1 原型完成（2026-12-13）；
 > D2 产品集成完成（2026-12-14），协议 v3、`--quic-connections` 和
-> `--quic-udp-buffer` 进入产品，默认仍 1 连接。
+> `--quic-udp-buffer` 进入产品，默认仍 1 连接。D3 发布验证完成
+> （2026-12-14）：D-G1 通过，D-G2 主矩阵通过（10 GiB N=4 为 94.9%
+> 边界）；10GE LAN 新内核接收端 10 GiB N=8 为 1076.0 MiB/s，老内核
+> 3.10 接收端 519–537（inflight 4 588）。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -399,7 +402,7 @@ required > budget => 退出码 2
   数据面集成单独立项（见 §9），不随 v0.1.x 发布。证据见
   [M8 报告](../experiments/reports/m8-quic.md)。
 
-## 9. M9：QUIC 数据面集成（Q0-Q5 完成；P4 D1/D2 完成）
+## 9. M9：QUIC 数据面集成（Q0-Q5 完成；P4 D1/D2/D3 完成）
 
 老内核 WAN 需求客观存在（发送端无法启用内核 BBR）。M8 已证明该场景下
 用户态 QUIC+BBR 相对 CUBIC 有 8～35× 的吞吐收益（0.1%/1%/突发丢包）。
@@ -413,7 +416,10 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   D2 产品集成完成（2026-12-14）：10GE LAN N=8 在新内核接收端为
   921.6 MiB/s（10 GiB 1069.6–1079.9），老内核 3.10 接收端为 500.7
   （inflight 4 为 568.8）；老内核 1 Gbps N=4 103.0 MiB/s 且单连接
-  线程约 16%；协议 v3，默认仍 1 连接。
+  线程约 16%；协议 v3，默认仍 1 连接。D3 发布验证完成（2026-12-14）：
+  D-G1 通过；D-G2 1 GiB 通过、10 GiB N=4 94.9% 边界；10GE LAN
+  新内核 10 GiB N=8 1076.0，老内核 3.10 519–537（inflight 4 588）；
+  老内核 1 Gbps 10 GiB 推荐 N=2。默认和 `auto` 不变。
 - **设计文档**：[quic-data-plane.md](quic-data-plane.md)。
 - **Q0 结果**：quinn 0.11.12 静态 musl 在 3.10 运行；老内核 10 GiB、
   100 ms/0.1% 下 QUIC+BBR 106.3 MiB/s vs TCP+CUBIC 7.5（14.18×）；
@@ -450,15 +456,18 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   - 技术栈：quinn 0.11（BBRv1）+ rustls/ring + rcgen；Q0 硬门槛验证。
 - **阶段**：Q0 完成 → Q1 数据面抽象完成 → Q2 显式 QUIC 完成 → Q3
   `auto` 策略完成 → Q4 产品路径矩阵完成 → v0.2.0 已发布（2026-12-13）
-  → P4 D1 原型完成（2026-12-13）→ D2 产品集成完成（2026-12-14）。
+  → P4 D1 原型完成（2026-12-13）→ D2 产品集成完成（2026-12-14）
+  → D3 发布验证完成（2026-12-14）。
 - **验收**：Q-G1～Q-G6，见设计文档 §10。Q-G1 为硬门槛；Q-G2 不达标不
-  阻塞发布，因为新内核仍选 TCP。
+  阻塞发布，因为新内核仍选 TCP。D3 发布门槛见设计文档 §13.9：D-G1
+  通过，D-G2 1 GiB 通过、10 GiB N=4 为 94.9% 边界。
 - **证据**：[M8 报告](../experiments/reports/m8-quic.md)、
   [Q0 报告](../experiments/reports/m9-q0.md)、
   [Q4 报告](../experiments/reports/m9-q4.md)、
   [Q5 报告](../experiments/reports/m9-q5.md)、
   [D1 报告](../experiments/reports/m9-multi.md)、
-  [D2 报告](../experiments/reports/m9-d2.md)。
+  [D2 报告](../experiments/reports/m9-d2.md)、
+  [D3 报告](../experiments/reports/m9-d3.md)。
 - **后续专项**：Q5/P1 已处理 per-chunk ACK/checkpoint 和 16 MiB chunk
   vs 8 MiB stream window：checkpoint 改 16 MiB/100 ms，QUIC 默认改
   8 MiB chunk/inflight1，10 GiB 默认复验 101.2 vs TCP+BBR 110.3（91.8%）；
@@ -481,3 +490,8 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
   N=1/2/4 为 100.2/100.4/103.0，N=4 单连接线程约 15–17.5%。
   老内核 3.10 接收端是 LAN N=8 的 UDP 栈上限；新内核接收端不构成
   瓶颈。见 [m9-d2.md](../experiments/reports/m9-d2.md)。
+  D3 发布验证（2026-12-14）：10GE LAN 正向 1 GiB N=1/2/4/8 为
+  212.0/332.9/463.9/519.0，10 GiB N=8 536.9；反向 10 GiB N=8
+  1076.0；老内核 1 Gbps 1 GiB N=4 101.0、10 GiB N=4 104.2（94.9%
+  边界）。kill -9、TCP↔QUIC 和 N↔1 续传全部 SHA 通过。见
+  [m9-d3.md](../experiments/reports/m9-d3.md)。

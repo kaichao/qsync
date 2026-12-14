@@ -21,6 +21,14 @@
 - QUIC 失败语义首版为 fail-fast：任一连接失败终止传输，重跑按 bitmap
   续传；`.meta` 不记录连接数，TCP/QUIC 和 N↔1 可交叉续传。
 
+### 文档
+
+- 完成多连接 QUIC D3 发布验证：10GE LAN 新内核接收端 10 GiB N=8
+  1076 MiB/s，老内核 3.10 接收端 519–537（inflight 4 588）；老内核
+  1 Gbps WAN 10 GiB N=4 为 N=1 的 94.9% 边界。D-G1 通过，D-G2
+  主矩阵通过；默认 1 连接和 `auto` 不变。见
+  `experiments/reports/m9-d3.md`。
+
 ## [0.2.0] - 2026-12-13
 
 ### 新增
