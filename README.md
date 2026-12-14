@@ -6,9 +6,11 @@
 `--protocol tcp` 或 `--protocol quic` 显式指定（QUIC 面向无法启用内核 BBR
 的 WAN 发送端）。
 
-当前状态：v0.3.0 发布产物已构建（多连接 QUIC，见
+当前状态：v0.3.0 已于 2026-12-14 发布（多连接 QUIC，见
 [docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md)）；上一发布为
-v0.2.0。控制协议 v3 与 v0.2.0 不兼容，发送端和接收端必须同时升级。
+v0.2.0。静态 musl 产物和 SHA-256 见
+[GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.3.0)。
+控制协议 v3 与 v0.2.0 不兼容，发送端和接收端必须同时升级。
 D3 发布验证完成（2026-12-14）：10GE LAN 新内核接收端 10 GiB N=8 为
 1076.0 MiB/s，老内核 3.10 接收端 519–537（inflight 4 588）；D-G1
 通过，D-G2 10 GiB N=4 为 94.9% 边界。默认 `--quic-connections 1`
