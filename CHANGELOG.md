@@ -5,14 +5,16 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### 新增
 
 - 多连接 QUIC 数据面：`qsync send --quic-connections 1..16`（默认 1）
   把用户态包处理分散到 N 条独立连接；`--quic-udp-buffer` 作为 UDP 缓冲
-  总预算（默认 64 MiB）按连接均分。10GE LAN 新内核接收端 N=8 约
-  922 MiB/s（10 GiB 约 1070），老内核 3.10 接收端约 501（inflight 4
-  约 569）；老内核 1 Gbps WAN N=4 保持链路速率并降低单连接 CPU。见
-  `experiments/reports/m9-d2.md`。
+  总预算（默认 64 MiB）按连接均分。10GE LAN 新内核接收端 10 GiB N=8
+  为 1076 MiB/s，老内核 3.10 接收端 519–537（inflight 4 588）；
+  老内核 1 Gbps WAN 1 GiB N=4 保持链路速率并降低单连接 CPU，10 GiB
+  N=4 为 N=1 的 94.9% 边界。见 `experiments/reports/m9-d3.md`。
 
 ### 变更
 

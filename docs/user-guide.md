@@ -10,12 +10,12 @@
 qsync 用于**两个节点之间传输一个普通文件**，目标大小 10 GB 以上：
 
 - Linux x86_64；
-- 数据面 IPv4/IPv6 双栈；
-- 可信局域网，数据面是明文 TCP；
+- 数据面 IPv4/IPv6 双栈；TCP 为明文，显式 QUIC 使用 TLS 1.3；
+- 默认用于可信局域网；不可信网络应使用 QUIC 或 VPN/受控隧道；
 - 接收端有可用的 SSH 端点（宿主 sshd 或计算框架的 node-agent 内置 sshd）；
 - 发送端和接收端都使用兼容版本的 `qsync`。
 
-v0.1 不做目录、多文件、压缩、增量、去重、加密、自动重连、NAT 穿透、守护进程
+v0.1 不做目录、多文件、压缩、增量、去重、自动重连、NAT 穿透、守护进程
 或 Web UI。需要这些能力时，应使用其他工具或在 qsync 之上另行设计。
 
 ## 2. 运行模型
@@ -56,7 +56,7 @@ sender 容器                                receiver
 从发布 tarball 安装（推荐）：
 
 ```bash
-VERSION=v0.1.1
+VERSION=v0.3.0
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"
@@ -65,8 +65,9 @@ tar -xzf "qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 install -m 0755 qsync /usr/local/bin/qsync
 ```
 
-发送端和接收端应使用相同版本。接收端无法写入 `/usr/local/bin` 时，把二进制
-放到用户目录，并通过 `--remote-bin` 指定绝对路径。
+发送端和接收端应使用相同版本。v0.3.0 的控制协议 v3 与 v0.2.0 不兼容，
+两端必须同时升级；升级前停止旧传输。接收端无法写入 `/usr/local/bin` 时，
+把二进制放到用户目录，并通过 `--remote-bin` 指定绝对路径。
 
 如果使用容器：
 

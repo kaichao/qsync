@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "qsync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "qsync-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hex",

@@ -6,14 +6,13 @@
 `--protocol tcp` 或 `--protocol quic` 显式指定（QUIC 面向无法启用内核 BBR
 的 WAN 发送端）。
 
-当前状态：v0.2.0 已于 2026-12-13 发布（QUIC 数据面，见
-[docs/release-notes-v0.2.0.md](docs/release-notes-v0.2.0.md)）；上一发布为
-v0.1.1。静态 musl 产物和 SHA-256 见
-[GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.2.0)。
-`main` 已包含多连接 QUIC（控制协议 v3、`--quic-connections`，默认 1
-连接），尚未发布。D3 发布验证完成（2026-12-14）：10GE LAN 新内核
-接收端 10 GiB N=8 为 1076.0 MiB/s，老内核 3.10 接收端 519–537
-（inflight 4 588）；D-G1 通过，D-G2 10 GiB N=4 为 94.9% 边界。
+当前状态：v0.3.0 发布产物已构建（多连接 QUIC，见
+[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md)）；上一发布为
+v0.2.0。控制协议 v3 与 v0.2.0 不兼容，发送端和接收端必须同时升级。
+D3 发布验证完成（2026-12-14）：10GE LAN 新内核接收端 10 GiB N=8 为
+1076.0 MiB/s，老内核 3.10 接收端 519–537（inflight 4 588）；D-G1
+通过，D-G2 10 GiB N=4 为 94.9% 边界。默认 `--quic-connections 1`
+和 `auto` 策略不变。
 高延时 WAN 默认要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）；
 无法启用 BBR 的老内核由 `auto` 选 QUIC，也可用 `--protocol quic` 显式指定。
 物理 10GE 的 tmpfs 目标约
@@ -30,7 +29,7 @@ qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行�
 从 GitHub Release 下载静态 musl 二进制：
 
 ```bash
-VERSION=v0.1.1
+VERSION=v0.3.0
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"
@@ -40,7 +39,7 @@ install -m 0755 qsync /usr/local/bin/qsync
 ```
 
 发送端和接收端应使用相同版本。产物说明和校验方式见
-[v0.1.1 发布说明](docs/release-notes-v0.1.1.md)。
+[v0.3.0 发布说明](docs/release-notes-v0.3.0.md)。
 
 ## 快速开始（容器优先）
 
