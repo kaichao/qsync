@@ -4,11 +4,126 @@
 //! the remote binary, port range, and server-side tuning values are
 //! shell-escaped arguments.
 
+use std::net::{Ipv4Addr, TcpListener};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::ServerTransport;
+
+/// Build an SSH command with the options shared by the control channel and
+/// the data tunnel.
+pub fn base_ssh_command(ssh: &str) -> Command {
+    let mut command = Command::new(ssh);
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        // Keep idle SSH connections alive during slow data phases; NAT and
+        // firewall idle timeouts otherwise close them before finish.
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=4");
+    command
+}
+
+/// Local port forward specification for OpenSSH `-L`.
+pub fn tunnel_forward_spec(local_port: u16, remote_port: u16) -> String {
+    format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
+}
+
+/// Build the `ssh -N -L` command that forwards all data connections over the
+/// same SSH target as the control channel.
+pub fn tunnel_command(ssh: &str, target: &str, local_port: u16, remote_port: u16) -> Command {
+    let mut command = base_ssh_command(ssh);
+    command
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-N")
+        .arg("-L")
+        .arg(tunnel_forward_spec(local_port, remote_port))
+        .arg("--")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    command
+}
+
+/// Reserve an ephemeral loopback port for the SSH tunnel listener.
+pub fn allocate_local_port() -> Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
+        QsyncError::DataConnection(format!("allocate local SSH data tunnel port: {err}"))
+    })?;
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|err| {
+            QsyncError::DataConnection(format!("read local SSH data tunnel port: {err}"))
+        })
+}
+
+/// Running `ssh -N -L` process. Dropping it kills and reaps the process so
+/// normal exits, errors and early cancellation leave no orphan tunnel.
+pub struct SshTunnel {
+    child: Child,
+    local_port: u16,
+    exited: bool,
+    exit_description: Option<String>,
+}
+
+impl SshTunnel {
+    pub fn spawn(ssh: &str, target: &str, remote_port: u16) -> Result<Self> {
+        let local_port = allocate_local_port()?;
+        let mut command = tunnel_command(ssh, target, local_port, remote_port);
+        let child = command
+            .spawn()
+            .map_err(|err| QsyncError::Ssh(format!("spawn {ssh} for SSH data tunnel: {err}")))?;
+        Ok(Self {
+            child,
+            local_port,
+            exited: false,
+            exit_description: None,
+        })
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Check whether the tunnel process is still running. Returns the exit
+    /// description once the process has exited.
+    pub fn poll_exit(&mut self) -> Result<Option<String>> {
+        if self.exited {
+            return Ok(self.exit_description.clone());
+        }
+        match self.child.try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                self.exited = true;
+                let description = format!(
+                    "SSH data tunnel exited with {status}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
+                );
+                self.exit_description = Some(description.clone());
+                Ok(Some(description))
+            }
+            Err(err) => Err(QsyncError::DataConnection(format!(
+                "check SSH data tunnel: {err}"
+            ))),
+        }
+    }
+}
+
+impl Drop for SshTunnel {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSpec {
@@ -233,5 +348,57 @@ mod tests {
         });
         assert!(command.contains("--transport both"), "{command}");
         assert!(command.contains("--quic-connections '2'"), "{command}");
+    }
+
+    fn command_args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn builds_ssh_tunnel_command() {
+        let command = tunnel_command("ssh", "alice@example.com", 54321, 41000);
+        assert_eq!(
+            command_args(&command),
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-N",
+                "-L",
+                "127.0.0.1:54321:127.0.0.1:41000",
+                "--",
+                "alice@example.com",
+            ]
+        );
+        assert_eq!(
+            tunnel_forward_spec(54321, 41000),
+            "127.0.0.1:54321:127.0.0.1:41000"
+        );
+    }
+
+    #[test]
+    fn allocates_nonzero_tunnel_port() {
+        let port = allocate_local_port().unwrap();
+        assert_ne!(port, 0);
+    }
+
+    #[test]
+    fn tunnel_spawn_failure_is_ssh_error_with_context() {
+        let missing = "/nonexistent/qsync-ssh-for-test";
+        let err = match SshTunnel::spawn(missing, "host", 1234) {
+            Ok(_) => panic!("spawn unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert_eq!(err.exit_code(), 3);
+        let text = err.to_string();
+        assert!(text.contains("SSH data tunnel"), "{text}");
     }
 }

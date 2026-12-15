@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::IsTerminal;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -18,13 +18,13 @@ use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
 };
 use qsync_core::resource::{MemoryBudget, quic_udp_buffer_per_connection};
-use qsync_core::transfer::sender::{Progress, SenderOptions, send, send_streams};
+use qsync_core::transfer::sender::{Progress, SenderOptions, SenderStats, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{SendArgs, ServerTransport, parse_size};
+use crate::cli::{DataPath, SendArgs, ServerTransport, parse_size};
 use crate::quic;
 use crate::session::ControlChannel;
-use crate::ssh::{RemoteServerOptions, parse_destination, remote_command};
+use crate::ssh::{RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_command};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -32,6 +32,10 @@ const RESULT_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Minimum QUIC handshake RTT that selects QUIC in `auto` mode. Low-RTT
 /// paths stay on TCP; see docs/quic-data-plane.md §3.3.
 const AUTO_QUIC_RTT_THRESHOLD: Duration = Duration::from_millis(10);
+/// Startup attempts for `ssh -N -L`; a second attempt retries the tiny race
+/// where another process grabs the local tunnel port first.
+const TUNNEL_START_ATTEMPTS: usize = 2;
+const TUNNEL_CONNECT_RETRY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
@@ -42,8 +46,8 @@ enum Protocol {
 
 pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
-    let auto_bbr = protocol == Protocol::Auto && bbr_available();
-    let server_transport = server_transport_for(protocol, auto_bbr);
+    let auto_bbr = protocol == Protocol::Auto && args.data_path != DataPath::Ssh && bbr_available();
+    let server_transport = server_transport_for(protocol, auto_bbr, args.data_path);
     validate_quic_options(&args, server_transport)?;
     validate_memory(&args, server_transport)?;
     let remote = parse_destination(&args.destination)?;
@@ -106,36 +110,46 @@ pub fn run(args: SendArgs) -> Result<()> {
         }
     }
     let mut probed = None;
-    let transport = match protocol {
-        Protocol::Tcp => {
-            if tcp_port.is_none() {
-                return Err(QsyncError::Protocol(
-                    "server did not offer tcp transport".into(),
-                ));
-            }
-            Transport::Tcp
+    let transport = if args.data_path == DataPath::Ssh {
+        if tcp_port.is_none() {
+            return Err(QsyncError::Protocol(
+                "server did not offer tcp transport".into(),
+            ));
         }
-        Protocol::Quic => {
-            if quic.is_none() {
-                return Err(QsyncError::Protocol(
-                    "server did not offer quic transport".into(),
-                ));
+        Transport::Tcp
+    } else {
+        match protocol {
+            Protocol::Tcp => {
+                if tcp_port.is_none() {
+                    return Err(QsyncError::Protocol(
+                        "server did not offer tcp transport".into(),
+                    ));
+                }
+                Transport::Tcp
             }
-            Transport::Quic
+            Protocol::Quic => {
+                if quic.is_none() {
+                    return Err(QsyncError::Protocol(
+                        "server did not offer quic transport".into(),
+                    ));
+                }
+                Transport::Quic
+            }
+            Protocol::Auto => auto_select(
+                &remote.connect_host,
+                &args,
+                tcp_port,
+                quic.as_ref(),
+                &mut probed,
+            )?,
         }
-        Protocol::Auto => auto_select(
-            &remote.connect_host,
-            &args,
-            tcp_port,
-            quic.as_ref(),
-            &mut probed,
-        )?,
     };
     tracing::info!(
         ?protocol,
         ?server_transport,
         auto_bbr,
         ?transport,
+        data_path = ?args.data_path,
         "data transport selected"
     );
     let (chunk_size, inflight) =
@@ -198,62 +212,36 @@ pub fn run(args: SendArgs) -> Result<()> {
         blake3: args.blake3,
     };
     let mut session = probed;
+    let mut tunnel = None;
     let send_result = match transport {
-        Transport::Tcp => {
-            let port = tcp_port
-                .ok_or_else(|| QsyncError::Protocol("server did not offer a tcp port".into()))?;
-            let streams = connect_streams(
-                &remote.connect_host,
-                port,
-                args.parallel,
-                args.connect_timeout,
-                auto_bbr,
-            )?;
-            send(options, streams)
-        }
-        Transport::Quic => {
-            let info = quic
-                .as_ref()
-                .ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
-            let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
-            let udp_buffer =
-                quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
-            let streams = if let Some(existing) = session.as_mut() {
-                if info.ports.len() > 1 {
-                    quic::connect_more(
-                        existing,
-                        &remote.connect_host,
-                        &info.ports[1..],
-                        cert_hash,
-                        args.connect_timeout,
-                        args.idle_timeout,
-                        udp_buffer,
-                    )?;
-                }
-                existing.open_streams(args.parallel, args.connect_timeout)?
-            } else {
-                let (streams, accepted) = quic::connect(
-                    &remote.connect_host,
-                    &info.ports,
-                    cert_hash,
-                    args.parallel,
-                    args.connect_timeout,
-                    args.idle_timeout,
-                    udp_buffer,
-                )?;
-                session = Some(accepted);
-                streams
-            };
-            send_streams(options, streams)
-        }
+        Transport::Tcp => match tcp_port {
+            Some(port) => match connect_tcp_for_path(&args, &remote, port, auto_bbr, &mut tunnel) {
+                Ok(streams) => send(options, streams),
+                Err(err) => Err(err),
+            },
+            None => Err(QsyncError::Protocol(
+                "server did not offer a tcp port".into(),
+            )),
+        },
+        Transport::Quic => send_quic(&args, &remote, quic.as_ref(), &mut session, options),
     };
     let _ = stop_tx.send(());
     let _ = progress_thread.join();
-    let stats = send_result?;
+    let stats = match send_result {
+        Ok(stats) => stats,
+        Err(err) => {
+            return Err(if tunnel.is_some() {
+                annotate_tunnel_error(err)
+            } else {
+                err
+            });
+        }
+    };
 
     channel.send(&ControlMessage::Finish)?;
     finish_result(&mut channel)?;
     drop(session);
+    drop(tunnel);
     if let Some(hash) = stats.blake3 {
         println!("{hash}  {}", args.source.display());
     }
@@ -389,6 +377,45 @@ fn format_eta(seconds: f64) -> String {
     }
 }
 
+fn send_quic(
+    args: &SendArgs,
+    remote: &RemoteSpec,
+    quic_info: Option<&QuicInfo>,
+    session: &mut Option<quic::QuicSession>,
+    options: SenderOptions,
+) -> Result<SenderStats> {
+    let info = quic_info.ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
+    let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
+    let udp_buffer = quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
+    let streams = if let Some(existing) = session.as_mut() {
+        if info.ports.len() > 1 {
+            quic::connect_more(
+                existing,
+                &remote.connect_host,
+                &info.ports[1..],
+                cert_hash,
+                args.connect_timeout,
+                args.idle_timeout,
+                udp_buffer,
+            )?;
+        }
+        existing.open_streams(args.parallel, args.connect_timeout)?
+    } else {
+        let (streams, accepted) = quic::connect(
+            &remote.connect_host,
+            &info.ports,
+            cert_hash,
+            args.parallel,
+            args.connect_timeout,
+            args.idle_timeout,
+            udp_buffer,
+        )?;
+        *session = Some(accepted);
+        streams
+    };
+    send_streams(options, streams)
+}
+
 fn finish_result(channel: &mut ControlChannel) -> Result<()> {
     let result = channel.recv(RESULT_TIMEOUT)?;
     match result {
@@ -412,6 +439,12 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
         ));
     }
     let protocol = parse_protocol(&args.protocol)?;
+    if args.data_path == DataPath::Ssh && protocol == Protocol::Quic {
+        return Err(QsyncError::Config(
+            "--protocol quic cannot be used with --data-path ssh; SSH forwarding supports TCP only"
+                .into(),
+        ));
+    }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -504,7 +537,14 @@ fn parse_protocol(value: &str) -> Result<Protocol> {
     }
 }
 
-fn server_transport_for(protocol: Protocol, bbr_available: bool) -> ServerTransport {
+fn server_transport_for(
+    protocol: Protocol,
+    bbr_available: bool,
+    data_path: DataPath,
+) -> ServerTransport {
+    if data_path == DataPath::Ssh {
+        return ServerTransport::Tcp;
+    }
     match protocol {
         Protocol::Tcp => ServerTransport::Tcp,
         Protocol::Quic => ServerTransport::Quic,
@@ -607,44 +647,274 @@ fn parse_memory_limit(value: &str) -> Result<Option<u64>> {
     parse_size(value).map(Some).map_err(QsyncError::Config)
 }
 
+enum DirectConnectFailure {
+    NoneEstablished(QsyncError),
+    Partial {
+        established: usize,
+        error: QsyncError,
+    },
+}
+
+struct TunnelConnectFailure {
+    error: QsyncError,
+    established: usize,
+    tunnel_exited: bool,
+}
+
+fn connect_tcp_for_path(
+    args: &SendArgs,
+    remote: &RemoteSpec,
+    port: u16,
+    auto_bbr: bool,
+    tunnel: &mut Option<SshTunnel>,
+) -> Result<Vec<TcpStream>> {
+    match args.data_path {
+        DataPath::Direct => connect_streams(
+            &remote.connect_host,
+            port,
+            args.parallel,
+            args.connect_timeout,
+            auto_bbr,
+        )
+        .map_err(|failure| match failure {
+            DirectConnectFailure::NoneEstablished(error) => error,
+            DirectConnectFailure::Partial { error, .. } => error,
+        }),
+        DataPath::Ssh => {
+            let (started, streams) = start_tunnel_and_connect(
+                &args.ssh,
+                &remote.ssh_target,
+                port,
+                args.parallel,
+                args.connect_timeout,
+            )?;
+            *tunnel = Some(started);
+            Ok(streams)
+        }
+        DataPath::Auto => match connect_streams(
+            &remote.connect_host,
+            port,
+            args.parallel,
+            args.connect_timeout,
+            auto_bbr,
+        ) {
+            Ok(streams) => Ok(streams),
+            Err(DirectConnectFailure::NoneEstablished(direct_error)) => {
+                tracing::warn!(
+                    error = %direct_error,
+                    "direct TCP data connection failed; falling back to SSH data tunnel"
+                );
+                match start_tunnel_and_connect(
+                    &args.ssh,
+                    &remote.ssh_target,
+                    port,
+                    args.parallel,
+                    args.connect_timeout,
+                ) {
+                    Ok((started, streams)) => {
+                        *tunnel = Some(started);
+                        Ok(streams)
+                    }
+                    Err(tunnel_error) => Err(tunnel_fallback_error(direct_error, tunnel_error)),
+                }
+            }
+            Err(DirectConnectFailure::Partial { established, error }) => {
+                Err(partial_direct_error(established, args.parallel, error))
+            }
+        },
+    }
+}
+
+fn start_tunnel_and_connect(
+    ssh: &str,
+    target: &str,
+    remote_port: u16,
+    count: usize,
+    timeout: Duration,
+) -> Result<(SshTunnel, Vec<TcpStream>)> {
+    for attempt in 1..=TUNNEL_START_ATTEMPTS {
+        let mut tunnel = SshTunnel::spawn(ssh, target, remote_port)?;
+        tracing::debug!(
+            attempt,
+            local_port = tunnel.local_port(),
+            remote_port,
+            "started SSH data tunnel"
+        );
+        match connect_tunnel_streams(&mut tunnel, count, timeout) {
+            Ok(streams) => return Ok((tunnel, streams)),
+            Err(failure) => {
+                if failure.established == 0
+                    && failure.tunnel_exited
+                    && attempt < TUNNEL_START_ATTEMPTS
+                {
+                    tracing::warn!(
+                        attempt,
+                        error = %failure.error,
+                        "SSH data tunnel exited during startup; retrying with a new local port"
+                    );
+                    continue;
+                }
+                return Err(failure.error);
+            }
+        }
+    }
+    Err(QsyncError::DataConnection(
+        "SSH data tunnel failed to start".into(),
+    ))
+}
+
+fn connect_tunnel_streams(
+    tunnel: &mut SshTunnel,
+    count: usize,
+    timeout: Duration,
+) -> std::result::Result<Vec<TcpStream>, TunnelConnectFailure> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, tunnel.local_port()));
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let deadline = Instant::now() + timeout;
+        let stream = loop {
+            match tunnel.poll_exit() {
+                Ok(Some(description)) => {
+                    return Err(TunnelConnectFailure {
+                        error: QsyncError::DataConnection(description),
+                        established: streams.len(),
+                        tunnel_exited: true,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(TunnelConnectFailure {
+                        error: err,
+                        established: streams.len(),
+                        tunnel_exited: false,
+                    });
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let error = QsyncError::DataConnection(format!(
+                    "timed out connecting to SSH data tunnel at {address}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
+                ));
+                return Err(TunnelConnectFailure {
+                    error,
+                    established: streams.len(),
+                    tunnel_exited: false,
+                });
+            }
+            match TcpStream::connect_timeout(&address, remaining) {
+                Ok(stream) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let error = QsyncError::DataConnection(format!(
+                            "timed out connecting to SSH data tunnel at {address}: {err}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
+                        ));
+                        return Err(TunnelConnectFailure {
+                            error,
+                            established: streams.len(),
+                            tunnel_exited: false,
+                        });
+                    }
+                    thread::sleep(remaining.min(TUNNEL_CONNECT_RETRY));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    match tunnel.poll_exit() {
+                        Ok(Some(description)) => {
+                            let error = QsyncError::DataConnection(format!(
+                                "{description}; connect {address}: {err}"
+                            ));
+                            return Err(TunnelConnectFailure {
+                                error,
+                                established: streams.len(),
+                                tunnel_exited: true,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(poll_err) => {
+                            return Err(TunnelConnectFailure {
+                                error: poll_err,
+                                established: streams.len(),
+                                tunnel_exited: false,
+                            });
+                        }
+                    }
+                    let error = QsyncError::DataConnection(format!(
+                        "connect SSH data tunnel at {address}: {err}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
+                    ));
+                    return Err(TunnelConnectFailure {
+                        error,
+                        established: streams.len(),
+                        tunnel_exited: false,
+                    });
+                }
+            }
+        };
+        stream.set_nodelay(true).ok();
+        streams.push(stream);
+    }
+    Ok(streams)
+}
+
 fn connect_streams(
     host: &str,
     port: u16,
     count: usize,
     timeout: Duration,
     bbr: bool,
-) -> Result<Vec<TcpStream>> {
+) -> std::result::Result<Vec<TcpStream>, DirectConnectFailure> {
     let addresses: Vec<_> = (host, port)
         .to_socket_addrs()
-        .map_err(|err| QsyncError::DataConnection(format!("resolve {host}:{port}: {err}")))?
+        .map_err(|err| {
+            DirectConnectFailure::NoneEstablished(QsyncError::DataConnection(format!(
+                "resolve {host}:{port}: {err}"
+            )))
+        })?
         .collect();
     if addresses.is_empty() {
-        return Err(QsyncError::DataConnection(format!(
-            "no addresses for {host}:{port}"
-        )));
+        return Err(DirectConnectFailure::NoneEstablished(
+            QsyncError::DataConnection(format!("no addresses for {host}:{port}")),
+        ));
     }
 
-    let mut streams = Vec::with_capacity(count);
-    for _ in 0..count {
+    collect_direct_streams(host, port, count, bbr, || {
         let mut last_error = None;
-        let mut connected = None;
         for address in &addresses {
             match TcpStream::connect_timeout(address, timeout) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
+                Ok(stream) => return Ok(stream),
                 Err(err) => last_error = Some(err),
             }
         }
-        let stream = connected.ok_or_else(|| {
-            QsyncError::DataConnection(format!(
-                "connect {host}:{port}: {}",
-                last_error
-                    .map(|err| err.to_string())
-                    .unwrap_or_else(|| "no address".into())
-            ))
-        })?;
+        Err(last_error.unwrap_or_else(|| std::io::Error::other("no address")))
+    })
+}
+
+fn collect_direct_streams<F>(
+    host: &str,
+    port: u16,
+    count: usize,
+    bbr: bool,
+    mut connect_one: F,
+) -> std::result::Result<Vec<TcpStream>, DirectConnectFailure>
+where
+    F: FnMut() -> std::io::Result<TcpStream>,
+{
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let stream = match connect_one() {
+            Ok(stream) => stream,
+            Err(err) => {
+                let error = QsyncError::DataConnection(format!("connect {host}:{port}: {err}"));
+                return Err(if streams.is_empty() {
+                    DirectConnectFailure::NoneEstablished(error)
+                } else {
+                    DirectConnectFailure::Partial {
+                        established: streams.len(),
+                        error,
+                    }
+                });
+            }
+        };
         stream.set_nodelay(true).ok();
         if bbr {
             if let Err(err) = set_tcp_bbr(&stream) {
@@ -654,6 +924,38 @@ fn connect_streams(
         streams.push(stream);
     }
     Ok(streams)
+}
+
+fn partial_direct_error(established: usize, total: usize, error: QsyncError) -> QsyncError {
+    match error {
+        QsyncError::DataConnection(message) => QsyncError::DataConnection(format!(
+            "{message}; established {established} of {total} direct TCP data connections; not mixing direct and SSH tunnel; rerun to resume"
+        )),
+        other => other,
+    }
+}
+
+fn tunnel_fallback_error(direct_error: QsyncError, tunnel_error: QsyncError) -> QsyncError {
+    let message = format!(
+        "direct TCP data connection failed ({direct_error}); SSH data tunnel fallback failed ({tunnel_error}); check the remote data port or firewall, and AllowTcpForwarding on the remote sshd"
+    );
+    match tunnel_error {
+        QsyncError::Ssh(_) => QsyncError::Ssh(message),
+        _ => QsyncError::DataConnection(message),
+    }
+}
+
+fn annotate_tunnel_error(error: QsyncError) -> QsyncError {
+    match error {
+        QsyncError::DataConnection(message)
+            if !message.contains("SSH data tunnel") && !message.starts_with("server error ") =>
+        {
+            QsyncError::DataConnection(format!(
+                "{message}; SSH data tunnel failed; check AllowTcpForwarding on the remote sshd"
+            ))
+        }
+        other => other,
+    }
 }
 
 /// Test whether this kernel accepts BBR as a per-socket congestion control.
@@ -845,21 +1147,165 @@ mod tests {
     #[test]
     fn maps_auto_to_server_transport() {
         assert_eq!(
-            server_transport_for(Protocol::Auto, true),
+            server_transport_for(Protocol::Auto, true, DataPath::Auto),
             ServerTransport::Tcp
         );
         assert_eq!(
-            server_transport_for(Protocol::Auto, false),
+            server_transport_for(Protocol::Auto, false, DataPath::Auto),
             ServerTransport::Both
         );
         assert_eq!(
-            server_transport_for(Protocol::Tcp, true),
+            server_transport_for(Protocol::Tcp, true, DataPath::Auto),
             ServerTransport::Tcp
         );
         assert_eq!(
-            server_transport_for(Protocol::Quic, false),
+            server_transport_for(Protocol::Quic, false, DataPath::Auto),
             ServerTransport::Quic
         );
+        assert_eq!(
+            server_transport_for(Protocol::Auto, false, DataPath::Ssh),
+            ServerTransport::Tcp
+        );
+        assert_eq!(
+            server_transport_for(Protocol::Tcp, true, DataPath::Direct),
+            ServerTransport::Tcp
+        );
+    }
+
+    #[test]
+    fn ssh_data_path_rejects_quic() {
+        use clap::Parser;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--protocol",
+            "quic",
+            "--data-path",
+            "ssh",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        let err = validate_args(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--data-path ssh"), "{err}");
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--protocol",
+            "auto",
+            "--data-path",
+            "ssh",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
+    }
+
+    #[test]
+    fn direct_connect_failures_distinguish_zero_and_partial_establishment() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut calls = 0;
+        let result = collect_direct_streams("example", 9, 2, false, || {
+            calls += 1;
+            if calls == 1 {
+                TcpStream::connect(address)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            }
+        });
+        match result {
+            Err(DirectConnectFailure::Partial { established, error }) => {
+                assert_eq!(established, 1);
+                assert!(
+                    error.to_string().contains("connect example:9: refused"),
+                    "{error}"
+                );
+            }
+            _ => panic!("expected partial direct connect failure"),
+        }
+
+        let result = collect_direct_streams("example", 9, 2, false, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            ))
+        });
+        match result {
+            Err(DirectConnectFailure::NoneEstablished(error)) => {
+                assert!(
+                    error.to_string().contains("connect example:9: refused"),
+                    "{error}"
+                );
+            }
+            _ => panic!("expected zero-established direct connect failure"),
+        }
+    }
+
+    #[test]
+    fn partial_direct_error_preserves_code_and_mentions_resume() {
+        let err = partial_direct_error(
+            1,
+            2,
+            QsyncError::DataConnection("connect host:1: refused".into()),
+        );
+        assert_eq!(err.exit_code(), 4);
+        let text = err.to_string();
+        assert!(text.contains("established 1 of 2"), "{text}");
+        assert!(text.contains("not mixing direct and SSH tunnel"), "{text}");
+        assert!(text.contains("rerun to resume"), "{text}");
+    }
+
+    #[test]
+    fn tunnel_fallback_error_keeps_spawn_error_class() {
+        let err = tunnel_fallback_error(
+            QsyncError::DataConnection("connect host:1: refused".into()),
+            QsyncError::Ssh("spawn ssh for SSH data tunnel: not found".into()),
+        );
+        assert_eq!(err.exit_code(), 3);
+        assert!(err.to_string().contains("SSH data tunnel"), "{err}");
+
+        let err = tunnel_fallback_error(
+            QsyncError::DataConnection("connect host:1: refused".into()),
+            QsyncError::DataConnection("timed out connecting to SSH data tunnel".into()),
+        );
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("AllowTcpForwarding"), "{err}");
+    }
+
+    #[test]
+    fn tunnel_send_errors_are_annotated_once() {
+        let err = annotate_tunnel_error(QsyncError::DataConnection(
+            "connection closed before AUTH_OK".into(),
+        ));
+        let text = err.to_string();
+        assert!(text.contains("SSH data tunnel"), "{text}");
+        assert!(text.contains("AllowTcpForwarding"), "{text}");
+        let annotated = annotate_tunnel_error(err);
+        assert_eq!(
+            annotated.to_string().matches("AllowTcpForwarding").count(),
+            1
+        );
+
+        let server_error = annotate_tunnel_error(QsyncError::DataConnection(
+            "server error 8: disk full".into(),
+        ));
+        let text = server_error.to_string();
+        assert!(text.contains("disk full"), "{text}");
+        assert!(!text.contains("AllowTcpForwarding"), "{text}");
     }
 
     #[test]

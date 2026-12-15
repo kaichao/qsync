@@ -32,7 +32,8 @@ ACK 丢失和最终 rename 故障的自动化测试。
 
 主要运行形式是容器内的 qsync 进程。计算框架的 node-agent 属于外部组件：
 qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync 只要求 receiver
-的 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。
+的 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段；仅 SSH 可达时
+还需允许 TCP 端口转发（`AllowTcpForwarding`）。
 
 必须保持的边界：
 
@@ -48,8 +49,11 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 - 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
-- 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得代理
-  数据面。
+- 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得自定义
+  代理数据面。默认直连；`--data-path auto` 在零条直连 TCP 连接成功时回退到
+  独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道；隧道只支持
+  TCP，`--protocol quic --data-path ssh` 为参数错误，QUIC 不经 SSH 隧道。
+  控制协议、帧格式和恢复语义不变。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
 - `prototypes/` 和 `experiments/` 不进入发布构建。
@@ -172,6 +176,15 @@ N=8 0/3 成功（-19.8%/-30.6%，N=8 barrier 超时），且 s2n 旧内核
 继续 quinn、不改产品代码/默认值/`auto`，不启动 P5。详见
 `experiments/reports/m9-w2-p6.md`。
 
+SSH 数据通道保底完成（2026-12-15）：新增 `--data-path auto|direct|ssh`；
+独立 `ssh -N -L` 进程复用控制通道的 SSH 目标/配置，经本地 loopback
+转发到接收端 `ready.tcp_port`，控制协议和 server 不变。`auto` 仅在零条
+直连 TCP 连接建立成功时回退，部分直连成功不混用隧道，QUIC 不经 SSH
+隧道；`ssh` 强制 TCP 且不探测 QUIC。fake SSH e2e 覆盖显式隧道、自动
+回退、直连不回退、拒绝 `quic+ssh`、隧道退出/禁用转发错误提示、进程
+清理和隧道路径续传；真实 OpenSSH/ProxyJump/仅 SSH 防火墙与容器 10 GiB
+验证待执行。设计见 `docs/ssh-data-channel.md`。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
@@ -191,6 +204,12 @@ M4/M5 已知限制：
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 - IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
+- `--data-path ssh` 目前只在 fake SSH e2e 验证；真实 OpenSSH、SSH config
+  别名、`ProxyJump`、仅 SSH 防火墙和隧道模式 10 GiB/kill -9 续传待在容器
+  或跨机验证。隧道只支持 TCP（`AllowTcpForwarding` 必须开启），吞吐低于
+  直连；不做 UDP/QUIC 隧道、stdio 复用、`--data-host` 或 NAT 打洞。
+- 自动回退只在零条直连 TCP 连接建立成功时触发；部分直连连接已建立后失败
+  不会混用隧道，直接报错，重跑命令按 `.part`/`.meta` 续传。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
   约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
@@ -266,7 +285,9 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - 已提交 chunk 再次到达时必须幂等：不重写数据，仍回 ACK。
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后退出。
   不要引入常驻 server、多传输复用或 node-agent 内部协议；node-agent 只提供
-  SSH 入口，数据面必须直连 qsync server。
+  SSH 入口，不自定义代理数据面。默认数据面直连 qsync server；
+  `--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，不改变控制协议、
+  帧格式或恢复语义。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、

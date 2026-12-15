@@ -132,14 +132,41 @@ QUIC 监听并做探测，因此建议同一端口段同时放行 TCP 和 UDP；
 `--protocol tcp` 只需 TCP，显式 `--protocol quic` 只需 UDP。
 `--quic-connections N` 要求范围至少包含 N 个 UDP 端口，否则参数错误。
 如果经过 NAT 或容器端口映射，还要把该范围映射到 receiver。qsync 不做
-NAT 穿透，也不做反向连接。
+NAT 穿透，也不做反向连接；只允许 SSH 可通过时使用下一节的 SSH 数据通道。
 
-### 3.5 目标路径
+### 3.5 SSH 数据通道（防火墙/NAT/ProxyJump 兜底）
+
+当 SSH 控制通道可达、但数据端口不能从发送端直连时，可用 `--data-path`：
+
+| 取值 | 行为 |
+|---|---|
+| `auto`（默认） | TCP 时先直连；若**没有任何一条**直连数据连接建立成功，再回退到 SSH TCP 隧道。QUIC 不隧道 |
+| `direct` | 只允许直连，保持旧行为 |
+| `ssh` | 强制 TCP 数据面，直接建立 SSH TCP 隧道；不尝试直连，不探测 QUIC |
+
+```bash
+qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
+```
+
+- 隧道使用独立的 `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<ready.tcp_port>`
+  进程，复用与控制通道相同的 `--ssh`、目标名和 OpenSSH 配置，因此
+  `~/.ssh/config` 别名和 `ProxyJump` 跳板机都能工作。
+- 需要目标 sshd 允许端口转发（OpenSSH 默认 `AllowTcpForwarding yes`）；
+  被禁用或隧道提前退出时会报数据连接错误并提示检查 `AllowTcpForwarding`。
+- 一个隧道进程承载全部 `--parallel` 条 TCP 连接；隧道模式只支持 TCP，
+  `--protocol quic --data-path ssh` 是参数错误（退出码 2）。`auto` 探测并
+  选择 QUIC 后也不会改走 TCP 隧道。
+- 直连只有部分连接建立后失败时不会混用直连和隧道，直接报错；重跑命令按
+  `.part`/`.meta` 续传。直连成功时不会额外启动隧道进程。
+- 隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连，只作为可达性保底。
+  隧道内的 TCP 数据由 SSH 加密；直连 TCP 仍是明文，QUIC 仍使用 TLS。
+
+### 3.6 目标路径
 
 目标是**文件路径**，不能是目录或以 `/` 结尾。目标父目录必须存在且可写，
 qsync 不自动创建目录。目标、`.qsync.part`、`.qsync.meta` 不能是符号链接。
 
-### 3.6 IPv6
+### 3.7 IPv6
 
 数据监听是双栈的，IPv4 和 IPv6 使用同一端口。IPv6 字面量必须加方括号：
 
@@ -171,7 +198,8 @@ docker run --rm \
 - sender 容器能解析并访问 `node01`；
 - `node01` 的 SSH 端点允许执行
   `/usr/local/bin/qsync server --stdio`；
-- `41000-41010` 从 sender 可达。
+- `41000-41010` 从 sender 可达；若只允许 SSH，使用 `--data-path ssh`
+  （需 sshd 允许 TCP 转发）。
 
 如果 receiver 是同一 Docker network 中的 node-agent 容器，可以直接使用
 服务名；如果 SSH 端口映射到宿主机，使用 `~/.ssh/config` 的 `Host/Port`。
@@ -281,21 +309,24 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 NAT/容器场景：
 
 - DNAT/端口映射必须覆盖数据端口段；`auto`/`both` 和 QUIC 还需放行 UDP；
-- 只映射 SSH 端口不够，数据连接会失败；
-- node-agent 不应代理数据面；数据连接应直连 qsync server；
+- 只映射 SSH 端口时，直连模式的数据连接会失败；可显式使用
+  `--data-path ssh`，或保留默认 `auto` 在直连失败后回退 SSH TCP 隧道；
+- node-agent 不应自定义代理数据面；默认数据连接直连 qsync server，
+  `--data-path ssh` 仅使用 sshd/OpenSSH 的 TCP 端口转发；
 - 云安全组、物理防火墙和容器网络策略都要放行该范围。
 
-qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可信网络应使用 VPN
-或受控隧道承载整个连接，而不是只加密 SSH 控制面。
+qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。仅 SSH 可达时可使用
+`--data-path ssh`（需要目标 sshd 允许 `AllowTcpForwarding`）；其他不可信
+网络应使用 VPN 或受控隧道承载整个连接，而不是只加密 SSH 控制面。
 
 ## 8. 退出码与故障排查
 
 | 退出码 | 含义 | 常见处理 |
 |---:|---|---|
 | 0 | 成功 | 校验目标 SHA-256、确认无 sidecar 残留 |
-| 2 | 参数/用法错误 | 检查 `--parallel`、`--chunk-size`、`--port-range` |
+| 2 | 参数/用法错误 | 检查 `--parallel`、`--chunk-size`、`--port-range`、`--data-path` |
 | 3 | SSH/启动失败 | 检查 `ssh -o BatchMode=yes host true`、key、`--remote-bin` |
-| 4 | 数据连接失败/中断 | 检查数据端口段、防火墙/NAT、端口范围 |
+| 4 | 数据连接失败/中断 | 检查数据端口段、防火墙/NAT、端口范围；SSH 隧道模式检查 `AllowTcpForwarding` |
 | 5 | 目标/文件系统/权限/空间 | 检查目标是否存在、父目录权限、磁盘空间 |
 | 6 | 校验/协议错误 | 重跑；持续出现时保留日志和 meta |
 | 7 | 源文件变化 | 确保源文件稳定后重跑 |
@@ -307,6 +338,8 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。不可�
 常见问题：
 
 - **SSH 成功但数据连接失败**：通常是数据端口段未放行，或 NAT 只映射了 SSH。
+  可用 `--data-path ssh` 显式走 SSH TCP 隧道（或默认 `auto` 自动回退）；
+  若提示 `AllowTcpForwarding`，检查目标 sshd 是否禁用端口转发。
 - **`qsync: remote qsync exited with ...`**：远端 `qsync` 不存在、不可执行，
   或 `--remote-bin` 路径错误。
 - **目标已存在**：默认不覆盖；确认后加 `--overwrite`。
@@ -441,12 +474,15 @@ qsync send <source> <user@host:path> [options]
 | `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
 | `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto |
+| `--data-path auto\|direct\|ssh` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制隧道且只支持 TCP | auto |
 | `--verbose` | 详细日志到 stderr | false |
 
 `SIZE` 支持 `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` 等后缀；`DURATION` 支持
 `500ms`、`2s`、`1m`、`1h` 等写法。`--help` 和 `--version` 由 clap 提供。
 `auto` 的选择日志会输出 RTT、握手丢包数和最终 transport；低 RTT 误判时用
-`--protocol quic` 覆盖。
+`--protocol quic` 覆盖。`--data-path ssh` 与 `--protocol quic` 组合是参数错误；
+`--protocol quic`（或 `auto` 最终选择 QUIC）不会回退到 SSH TCP 隧道。
+`--connect-timeout` 同时控制直连和隧道本地连接的单次尝试超时。
 
 ### `qsync server`
 
@@ -474,11 +510,14 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 - 默认 `auto` 的数据面可能是**明文 TCP**（BBR 可用或低 RTT 探测时），
   只用于可信局域网。QUIC 数据面使用 TLS（临时自签证书，BLAKE3 指纹经
   SSH 下发并 pin）；`auto` 回退 TCP 时没有这层加密。
+- `--data-path ssh`（或 `auto` 回退到隧道）时，TCP 数据连接经 SSH `-L`
+  转发，隧道内的数据由 SSH 加密；直连 TCP 仍是明文。SSH 隧道只支持 TCP，
+  吞吐受单个 SSH 连接限制。
 - 证书指纹错误或 TLS alert 不会降级到 TCP；UDP 被挡、握手超时才会回退，
   因此需要强制加密时使用 `--protocol quic`，失败即失败。
-- SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
+- 直连模式下 SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
 - 不要把 TCP 数据端口暴露到不可信网络；需要跨不可信网络时，使用 VPN、
-  受控隧道或显式 `--protocol quic`。
+  受控隧道、`--data-path ssh` 或显式 `--protocol quic`。
 - 接收端使用专用用户和专用 key；多租户环境建议通过 sshd 的 forced command
   或包装脚本限制为 qsync 所需命令。
 - qsync 不实现 node-agent；node-agent 的密钥、配额、路径限制由计算框架负责。
@@ -490,7 +529,8 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 - TCP 数据面不加密；`auto` 可能选择或回退到 TCP。需要强制加密时使用
   `--protocol quic`。
 - 不支持自动重连；断线后重跑同一命令续传。
-- 不支持 NAT 穿透、反向连接或服务发现。
+- 不支持 NAT 穿透、反向连接或服务发现；仅 SSH 可达时使用 `--data-path ssh`
+  TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，吞吐低于直连）。
 - 不支持预先启动一个 server 供多个 send 复用。
 - 显式 `--protocol quic` 的吞吐可能明显低于 TCP：10GE LAN 实测约
   65 MiB/s vs TCP 1100+，新内核 WAN 也低于 TCP+BBR。默认 `auto` 会在

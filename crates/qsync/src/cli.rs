@@ -82,6 +82,9 @@ pub struct SendArgs {
     /// Data transport: auto, tcp or quic.
     #[arg(long, default_value = "auto")]
     pub protocol: String,
+    /// Data channel path: auto, direct or ssh.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub data_path: DataPath,
     /// Independent QUIC connections, 1..=16; only used for QUIC.
     #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
     pub quic_connections: usize,
@@ -99,6 +102,18 @@ pub enum ServerTransport {
     Tcp,
     Quic,
     Both,
+}
+
+/// Path used for the TCP data connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DataPath {
+    /// Try direct first; fall back to an SSH TCP tunnel when no direct
+    /// connection was established.
+    Auto,
+    /// Only connect directly to the data port.
+    Direct,
+    /// Always forward the TCP data connection through SSH.
+    Ssh,
 }
 
 #[derive(Debug, clap::Args)]
@@ -373,6 +388,7 @@ mod tests {
         assert_eq!(send.checkpoint_interval, server.checkpoint_interval);
         assert_eq!(send.idle_timeout, server.idle_timeout);
         assert_eq!(send.protocol, "auto");
+        assert_eq!(send.data_path, DataPath::Auto);
         assert_eq!(send.chunk_size, None);
         assert_eq!(send.inflight_chunks, None);
         assert_eq!(send.connect_timeout, Duration::from_secs(10));
@@ -408,6 +424,49 @@ mod tests {
         assert_eq!(args.inflight_chunks, Some(4));
         assert_eq!(args.connect_timeout, Duration::from_secs(3));
         assert_eq!(args.idle_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn parses_data_path_values() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--data-path",
+            "ssh",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.data_path, DataPath::Ssh);
+
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--data-path",
+            "direct",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.data_path, DataPath::Direct);
+
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--data-path",
+                "udp",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

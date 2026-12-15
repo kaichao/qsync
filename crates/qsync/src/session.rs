@@ -1,13 +1,15 @@
 //! SSH process and JSON Lines control channel.
 
 use std::io::BufReader;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver as MpscReceiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use qsync_core::protocol::control::{ControlMessage, read_message, write_message};
 use qsync_core::{QsyncError, Result};
+
+use crate::ssh::base_ssh_command;
 
 const SSH_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -21,15 +23,7 @@ pub struct ControlChannel {
 
 impl ControlChannel {
     pub fn spawn(ssh: &str, target: &str, remote_command: &str) -> Result<Self> {
-        let mut child = Command::new(ssh)
-            .arg("-o")
-            .arg("BatchMode=yes")
-            // Keep the idle control channel alive during slow data phases;
-            // NAT/firewall idle timeouts otherwise close it before finish.
-            .arg("-o")
-            .arg("ServerAliveInterval=15")
-            .arg("-o")
-            .arg("ServerAliveCountMax=4")
+        let mut child = base_ssh_command(ssh)
             .arg("--")
             .arg(target)
             .arg(remote_command)

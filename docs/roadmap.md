@@ -25,7 +25,10 @@
 > quinn BBRv1 中位数 122.1/281.8/343.0 MiB/s，noq BBRv3 为
 > 96.6/201.7/243.8（回退约 21–29%），s2n BBRv2 为
 > 98.0/195.5/0/3 成功（N=8 失败，回退约 20–31%），主门槛未通过；
-> 停止 P6，继续 quinn，不改默认、不启动 P5。
+> 停止 P6，继续 quinn，不改默认、不启动 P5。SSH 数据通道保底实现完成
+> （2026-12-15）：`--data-path auto|direct|ssh`，独立 `ssh -N -L` TCP 转发
+> 回退，控制协议不变；自动化 e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB
+> 验证待执行。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -72,10 +75,13 @@ qsync 的主要运行形式是**容器内的 qsync 进程**，不是宿主机上
 
 - **控制面**：SSH stdio 上的 JSON Lines，负责 `ready`、`file_info`、
   `config`、`finish`、`result`。
-- **数据面**：独立 TCP 连接，负责帧、BLAKE3、ACK 和 checkpoint。
+- **数据面**：独立 TCP 连接，负责帧、BLAKE3、ACK 和 checkpoint；默认直连
+  qsync server，仅 SSH 可达时可由 `--data-path ssh` 或 `auto` 回退经同一
+  SSH 路径的 `-L` 转发。
 
-node-agent 可以提供 SSH 入口和容器生命周期，但**不应代理数据面**。数据连接
-直连 qsync server，避免额外转发、状态和吞吐损失。
+node-agent 可以提供 SSH 入口和容器生命周期，但**不应自定义代理数据面**。
+默认数据连接直连 qsync server，避免额外转发、状态和吞吐损失；
+`--data-path ssh` 使用 OpenSSH/sshd TCP 端口转发作为可达性兜底。
 
 ### 2.3 qsync server 生命周期
 
@@ -139,6 +145,10 @@ qsync send
 2. **WAN 部署前提**：高延时/丢包链路要求发送端内核 >= 4.9 并启用 BBR；
    用户指南和 M7 报告已写明，部署时需要确认。CentOS 7（3.10）不满足。
    M9 设计中的 QUIC 数据面面向该场景；实现前默认仍按 TCP+BBR 部署。
+3. **SSH 可达但数据端口不可达**（已解决 2026-12-15）：新增
+   `--data-path auto|direct|ssh`；`auto` 在零条直连数据连接成功时回退到
+   独立 `ssh -N -L` TCP 隧道，`ssh` 强制隧道，`direct` 保持严格直连。
+   设计见 [ssh-data-channel.md](ssh-data-channel.md)。
 
 ### 不属于缺口的明确边界
 
@@ -215,7 +225,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--checkpoint-bytes SIZE` | checkpoint 字节阈值 | 16 MiB，> 0 | server |
 | `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 100 ms，> 0 | server |
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 | client |
-| `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s，> 0 | client |
+| `--connect-timeout DURATION` | TCP connect / 隧道本地连接 / QUIC 握手超时 | 10 s，> 0 | client |
 | `--idle-timeout DURATION` | 接收端无有效帧多久后退出 | 60 s，> 0 | server |
 | `--port-range A-B` | 数据端口范围（TCP/UDP） | 临时端口 | server |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` | client |
@@ -223,6 +233,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--overwrite` | 覆盖目标/重建残留状态 | false | server |
 | `--encrypt off` | v0.1 仅 off | off | client |
 | `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto | client |
+| `--data-path auto\|direct\|ssh` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制隧道且只支持 TCP | auto | client |
 | `--verbose` | 详细日志 | false | 双端 |
 
 约定：
@@ -237,6 +248,8 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
   “数据同步 → meta 持久化 → ACK”的顺序。
 - `qsync server` 也接受 checkpoint/idle 参数，便于手工调试；正常使用由
   `qsync send` 传入。
+- `--data-path ssh` 与 `--protocol quic` 组合是参数错误；`auto` 选择 QUIC
+  后不回退隧道；隧道只使用 TCP，控制协议、帧格式和恢复语义不变。
 
 ### 5.2 内存预算
 
@@ -281,7 +294,7 @@ required > budget => 退出码 2
 | 进度行（百分比/速率/ETA） | v0.1.1 已完成 | 10 GiB 场景可用性提升，成本低 |
 | IPv6 数据面 | v0.1.1 已完成双栈监听 | 同一端口接受 IPv4/IPv6；跨机路径待实测 |
 | `--verify` 全文件校验 | 暂缓 | 需要重读 10 GiB；现有帧/chunk 校验不覆盖落盘后位腐 |
-| SSH 隧道/`--data-host`/NAT 穿透 | 暂缓 | 当前 DNAT/端口映射已验证；通用穿透复杂度高 |
+| SSH 隧道/`--data-host`/NAT 穿透 | SSH TCP 转发保底已完成（2026-12-15）；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
 | QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2/Q3 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
@@ -411,6 +424,11 @@ required > budget => 退出码 2
   P6/P5 未启动（W1-1 后 N=1/4/8 仍约 140–204 MiB/s，P6 启动条件
   随后满足；P6 主 A/B 见下一项）。详见
   [W1-1 报告](../experiments/reports/m9-w1-1.md)。
+- **2026-12-15**：SSH 数据通道保底采用独立 `ssh -N -L` TCP 端口转发，
+  复用控制通道的 SSH 目标/配置，控制协议与控制消息不变。新增
+  `--data-path auto|direct|ssh`；`auto` 仅在零条直连 TCP 连接建立成功时
+  回退，QUIC 不经 SSH 隧道，`--protocol quic --data-path ssh` 为参数错误。
+  设计见 [ssh-data-channel.md](ssh-data-channel.md)。
 - **2026-12-15**：P6（W2）主 A/B 完成并停止。统一受控原型 harness
   在 10G WAN 10 GiB N=1/4/8、repeat 3 交错下：quinn 0.11.12 BBRv1
   中位数 122.1/281.8/343.0 MiB/s；noq 1.7.0 BBRv3 为
