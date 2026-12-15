@@ -94,7 +94,7 @@ pub struct SendArgs {
     pub socks5_user: Option<String>,
     /// SOCKS5 password (RFC 1929); requires --socks5-user.
     #[arg(long)]
-    pub socks5_password: Option<String>,
+    pub socks5_password: Option<Socks5Password>,
     /// Independent QUIC connections, 1..=16; only used for QUIC.
     #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
     pub quic_connections: usize,
@@ -104,6 +104,30 @@ pub struct SendArgs {
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
+}
+
+/// SOCKS5 password value whose Debug representation never reveals the secret.
+#[derive(Clone)]
+pub struct Socks5Password(String);
+
+impl Socks5Password {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Socks5Password {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+impl std::str::FromStr for Socks5Password {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(Self(value.to_string()))
+    }
 }
 
 /// Data-plane transport served by `qsync server`.
@@ -489,7 +513,13 @@ mod tests {
         assert_eq!(args.data_path, DataPath::Socks5);
         assert_eq!(args.socks5.as_deref(), Some("127.0.0.1:1080"));
         assert_eq!(args.socks5_user.as_deref(), Some("alice"));
-        assert_eq!(args.socks5_password.as_deref(), Some("secret"));
+        assert_eq!(
+            args.socks5_password.as_ref().map(Socks5Password::as_str),
+            Some("secret")
+        );
+        let debug = format!("{args:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
 
         assert!(
             Cli::try_parse_from([

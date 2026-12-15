@@ -684,7 +684,12 @@ fn parse_socks5_config(args: &SendArgs) -> Result<Option<Socks5Config>> {
         QsyncError::Config("--data-path socks5 requires --socks5 host:port".into())
     })?;
     let proxy = Socks5Proxy::parse(proxy_value)?;
-    let auth = match (args.socks5_user.as_deref(), args.socks5_password.as_deref()) {
+    let auth = match (
+        args.socks5_user.as_deref(),
+        args.socks5_password
+            .as_ref()
+            .map(|password| password.as_str()),
+    ) {
         (None, None) => None,
         (Some(user), Some(password)) => Some(Socks5Auth::new(user, password)?),
         _ => {
@@ -949,7 +954,7 @@ fn connect_socks5_streams(
                 });
             }
         };
-        if bbr {
+        if bbr && should_set_bbr(&stream) {
             if let Err(err) = set_tcp_bbr(&stream) {
                 tracing::warn!(error = %err, "failed to enable BBR on data socket");
             }
@@ -957,6 +962,13 @@ fn connect_socks5_streams(
         streams.push(stream);
     }
     Ok(streams)
+}
+
+fn should_set_bbr(stream: &TcpStream) -> bool {
+    !stream
+        .peer_addr()
+        .map(|address| address.ip().is_loopback())
+        .unwrap_or(false)
 }
 
 fn connect_streams(
@@ -1396,6 +1408,15 @@ mod tests {
         ]);
         let config = parse_socks5_config(&args).unwrap().unwrap();
         assert!(config.auth.is_some());
+    }
+
+    #[test]
+    fn bbr_is_skipped_for_loopback_socks_streams() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        assert!(!should_set_bbr(&client));
     }
 
     #[test]
