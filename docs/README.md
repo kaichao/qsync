@@ -15,8 +15,16 @@ Q0-Q5 完成（2026-12-13）：checkpoint 默认改为 16 MiB/100 ms 后 Q-G1
 （2026-12-14），D-G1 通过、D-G2 10 GiB N=4 边界，默认和 `auto` 不变。
 W1-0（v0.3.0 10G WAN 基线与 profiling）完成（2026-12-14）：10 GiB
 N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP rcvbuf
-错误约 1.06–1.18M；建议 W1-1 优先验证接收端阻塞适配器/读路径与 UDP
-接收缓冲，默认不变。
+错误约 1.06–1.18M。W1-1（接收端缓冲、锁归因与分配器实验）完成
+（2026-12-15）：锁/Futex 主因是 musl malloc/free 锁竞争；mimalloc/
+jemalloc 将 N=16 提升约 5–7% 至 367–375 MiB/s，但未达 W1-2 门槛
+447.7 MiB/s，通用回归中 10G WAN N=8 回退约 8–10%，TCP/1 Gbps WAN
+无吞吐收益且 CPU/RSS 上升。按 W1-2 停止分配器替换方向，默认和 `auto`
+不变。P6（W2）主 A/B 完成（2026-12-15）：10G WAN 10 GiB N=1/4/8
+统一原型 harness 下 quinn BBRv1 中位数 122.1/281.8/343.0 MiB/s，
+noq BBRv3 为 96.6/201.7/243.8（回退约 21–29%），s2n BBRv2 为
+98.0/195.5 / N=8 0/3 成功（回退约 20–31%，N=8 超时），主门槛未通过；
+停止 P6，继续 quinn，默认和 `auto` 不变，不启动 P5。
 
 ## 建议阅读顺序
 
@@ -53,6 +61,10 @@ N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP rcvbuf
     N 矩阵、10 GiB 持续性、auto、kill -9/交叉续传和 D3 门槛。
 20. [M9 W1-0 10G WAN 基线 profiling 报告](../experiments/reports/m9-w1.md)：
     v0.3.0 产品基线、TCP+BBR 对照、GSO/GRO 能力检查和 perf 分解。
+21. [M9 W1-1 10G WAN 接收端缓冲、锁归因与分配器实验报告](../experiments/reports/m9-w1-1.md)：
+    UDP 缓冲扫描、锁/Futex 归因、分配观测和 mimalloc/jemalloc 通用回归。
+22. [M9 W2/P6 QUIC 拥塞控制与库选型 A/B 报告](../experiments/reports/m9-w2-p6.md)：
+    统一受控原型 harness 下 quinn/noq/s2n-quic 10G WAN 主 A/B 和负结果。
 
 ## 设计与计划
 
@@ -86,7 +98,7 @@ N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP rcvbuf
 | M6 | 发布与可复现交付 | 完成（v0.1.0 已发布） |
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
-| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14，W1 专项） |
+| M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14）；W1-1 完成（2026-12-15，W1-2 未达标，分配器替换方向停止）；P6（W2）完成并停止（2026-12-15，主门槛未通过，继续 quinn） |
 
 ## 实验报告
 
@@ -106,6 +118,8 @@ N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP rcvbuf
 - [M9 D2 multi-connection product integration](../experiments/reports/m9-d2.md)
 - [M9 D3 multi-connection release validation](../experiments/reports/m9-d3.md)
 - [M9 W1-0 10G WAN baseline profiling](../experiments/reports/m9-w1.md)
+- [M9 W1-1 10G WAN receiver buffer, lock attribution and allocator experiments](../experiments/reports/m9-w1-1.md)
+- [M9 W2/P6 QUIC congestion control and library selection A/B](../experiments/reports/m9-w2-p6.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

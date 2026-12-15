@@ -11,6 +11,10 @@ publish = false
 m8 = ["dep:quiche"]
 # M9 Q0 stack spike; experiment-only, never in default/release builds.
 m9 = ["dep:quinn", "dep:rcgen", "dep:tokio"]
+# W2/P6 controlled QUIC library A/B prototypes; build one backend at a time.
+p6-quinn = ["dep:quinn", "dep:tokio"]
+p6-noq = ["dep:noq", "dep:tokio"]
+p6-s2n = ["dep:s2n-quic", "dep:tokio", "dep:bytes"]
 
 [dependencies]
 anyhow.workspace = true
@@ -20,6 +24,10 @@ hex.workspace = true
 libc.workspace = true
 qsync-core = { path = "../crates/qsync-core" }
 serde_json.workspace = true
+
+[dependencies.bytes]
+workspace = true
+optional = true
 
 [dependencies.quiche]
 version = "=0.30.1"
@@ -39,6 +47,18 @@ optional = true
 [dependencies.tokio]
 version = "1.54"
 features = ["macros", "rt", "sync", "time"]
+optional = true
+
+[dependencies.noq]
+version = "=1.7.0"
+default-features = false
+features = ["runtime-tokio", "rustls-ring"]
+optional = true
+
+[dependencies.s2n-quic]
+version = "=1.93.0"
+default-features = false
+features = ["provider-address-token-default", "provider-tls-rustls"]
 optional = true
 
 [[bin]]
@@ -67,3 +87,18 @@ required-features = ["m9"]
 name = "m9-multi"
 path = "src/bin/m9_multi.rs"
 required-features = ["m9"]
+
+[[bin]]
+name = "w2-p6-quinn"
+path = "src/bin/w2_p6_quinn.rs"
+required-features = ["p6-quinn"]
+
+[[bin]]
+name = "w2-p6-noq"
+path = "src/bin/w2_p6_noq.rs"
+required-features = ["p6-noq"]
+
+[[bin]]
+name = "w2-p6-s2n"
+path = "src/bin/w2_p6_s2n.rs"
+required-features = ["p6-s2n"]

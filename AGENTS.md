@@ -151,8 +151,26 @@ W1-0（v0.3.0 10G WAN 基线与 profiling）完成（2026-12-14）：v0.3.0
 MiB/s，TCP+BBR（parallel 8，8 连接）188.4；N=16 接收端锁/Futex 约 38.2%、UDP
 rcvbuf 错误约 1.06–1.18M，AEAD+BLAKE3 约 7.6%；发送端 GSO 已生效，
 接收端 3.10 无 UDP GRO；反向 N=16 为 312.2（265.5–359.0）。go/no-go：
-W1-1 优先验证接收端阻塞适配器/读路径与 UDP 接收缓冲；尚未启动，
-不改默认，不启动 P6/P5。详见 `experiments/reports/m9-w1.md`。
+W1-1 优先验证接收端阻塞适配器/读路径与 UDP 接收缓冲。详见
+`experiments/reports/m9-w1.md`。
+
+W1-1（接收端缓冲、锁归因与分配器实验）完成（2026-12-15）：UDP 缓冲
+64→256 MiB 使 N=16 rcvbuf 错误归零但吞吐仅 339.2→362.6 MiB/s；锁/Futex
+主因是 musl malloc/free 锁竞争，阻塞适配器 `block_on` 与 commit/state
+锁不是主因。mimalloc/jemalloc 主 A/B 将 N=16 提升约 5–7% 至
+367–375 MiB/s，未达 W1-2 门槛 447.7 MiB/s；通用回归中 10G WAN N=8
+回退约 8–10%，10GE LAN 正向 QUIC 提升 41–82%，TCP/1 Gbps WAN 无吞吐
+收益且 CPU/RSS 上升。按 W1-2 停止分配器替换方向，不改默认。详见
+`experiments/reports/m9-w1-1.md`。
+
+P6（W2，2026-12-15）完成并停止：统一受控原型 harness 在 10G WAN
+10 GiB N=1/4/8、repeat 3 交错下，quinn 0.11.12 BBRv1 中位数
+122.1/281.8/343.0 MiB/s；noq 1.7.0 BBRv3 为 96.6/201.7/243.8
+（-20.9%/-28.4%/-28.9%）；s2n-quic 1.93.0 BBRv2 为 98.0/195.5 /
+N=8 0/3 成功（-19.8%/-30.6%，N=8 barrier 超时），且 s2n 旧内核
+发送端存在 UDP GSO 不兼容。主门槛未通过，按停止条件不运行回归矩阵、
+继续 quinn、不改产品代码/默认值/`auto`，不启动 P5。详见
+`experiments/reports/m9-w2-p6.md`。
 
 M4/M5 已知限制：
 

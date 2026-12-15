@@ -20,9 +20,18 @@
 > 先做 W1（§12.6），P6 条件启动，P5 挂起至 100G 目标明确；统一优先级见
 > [roadmap.md](roadmap.md) §10。W1-0 已完成（2026-12-14）：10G WAN
 > 10 GiB N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP
-> rcvbuf 错误约 1.06–1.18M；下一步建议 W1-1 优先验证接收端阻塞适配器/
-> 读取路径与 UDP 接收缓冲，见 §12.6 和
-> [W1-0 报告](../experiments/reports/m9-w1.md)。
+> rcvbuf 错误约 1.06–1.18M。W1-1 完成（2026-12-14/15）：接收端
+> 锁/Futex 主因是 musl malloc/free 锁竞争；mimalloc/jemalloc 将
+> N=16 提升约 5–7% 至 367–375 MiB/s，未达 W1-2 门槛 447.7 MiB/s；
+> 通用回归中 10G WAN N=8 回退约 8–10%，TCP/1 Gbps WAN 无吞吐收益
+> 且 CPU/RSS 上升。停止分配器替换方向，不改默认。P6（W2）主 A/B
+> 完成（2026-12-15）：10G WAN 10 GiB N=1/4/8 下 quinn BBRv1 中位数
+> 122.1/281.8/343.0 MiB/s，noq BBRv3 为 96.6/201.7/243.8（回退约
+> 21–29%），s2n BBRv2 为 98.0/195.5 / N=8 0/3 成功（回退约 20–31%
+> 且 N=8 超时），主门槛未通过；停止 P6，继续 quinn，不改默认、不启动
+> P5。见 §12.6 和 [W1-0 报告](../experiments/reports/m9-w1.md)、
+> [W1-1 报告](../experiments/reports/m9-w1-1.md)、
+> [P6 报告](../experiments/reports/m9-w2-p6.md)。
 > 范围：在现有 TCP 数据面之外增加 QUIC 数据面；两者编入同一个
 > `qsync` 二进制，按传输模式选择。  
 > 依据：[M8 QUIC 评估报告](../experiments/reports/m8-quic.md)、
@@ -623,10 +632,10 @@ TCP 1094（约 18%），说明即使没有产品 ACK/checkpoint，用户态 QUIC
 | P1b | UDP buffer 32→64 MiB + rmem_max 128 MiB | 接收缓冲溢出与重传 | LAN 10 GiB 205→220；丢包 0；WAN 持平 | 需 sysctl；未设置时截断并告警 | 已采用 |
 | P1c | 零拷贝 QUIC 写路径 | 每帧复制与首次触页 | 缺页 -93%，LAN 220→227，WAN 91.6→93.9% | 缓冲生命周期、池上限 | 已采用 |
 | P2 | stream window 8→16 MiB、connection window 32→64 MiB | 减少窗口更新往返 | 原预期 +2–5%；P1 已过门槛，收益有限 | 改代码、内存/突发测试 | 暂缓；W1-0 未单独指向 stream window |
-| P3 | `worker_threads > 1`、批量 `block_on` | 适配器开销 | <2–5% | 单连接状态机仍单任务 | W1-0 指向接收端阻塞适配器/Futex；仅在 W1-1 评估，不单独启动 |
+| P3 | `worker_threads > 1`、批量 `block_on` | 适配器开销 | <2–5% | 单连接状态机仍单任务 | W1-1 显示阻塞适配器 `block_on` 不是主因；不启动 |
 | P4 | 多 QUIC 连接/多五元组/RSS | LAN 单连接 ~227 MiB/s、老内核 CPU | D1 3.7–3.9×；D2 产品 N=8 新内核接收端 921.6（10 GiB ~1070）、老内核接收端 500.7；老内核单连接线程约 16% | 协议/架构大改 | D2 完成（§13）；默认 1 连接 |
 | P5 | 两级 ACK/批量提交 | 100GE 持久化与 ACK 解耦 | 架构级 | 协议/恢复语义 | 挂起；100G 前置，不阻塞 P6 |
-| P6 | quinn BBRv1/BBRv2+ 选型 | 缩小与内核 BBR 差距 | 目标路径 +0–15%（估算） | 上游/回归/构建 | 条件启动；W1 profiling 后独立 A/B，不依赖 P5 |
+| P6 | quinn BBRv1/BBRv2+ 选型 | 缩小与内核 BBR 差距 | 目标路径 +0–15%（估算） | 上游/回归/构建 | 主 A/B 完成（2026-12-15）：N=1/4/8 中 noq/s2n 均慢于 quinn 且 s2n N=8 失败，主门槛未通过；停止 P6，继续 quinn |
 
 P0/P1 已采用。T1/T2 后 Q-G2 在默认 QUIC 参数下达到 93.9%，P2 不再
 用于补门槛，只有明确收益目标时再做 A/B。P3 的数据不支持它能解决 Q-G2；
@@ -635,10 +644,15 @@ P4 的 D1 原型和 D2 产品集成已完成（§13）：D2 产品路径 10GE LA
 接收端 500.7（inflight 4 为 568.8）；老内核 1 Gbps N=4 103.0 MiB/s；
 10G WAN 仍需 GSO/GRO/卸载和栈效率优化，默认仍为 1 连接。
 W1-0 已完成（§12.6）：10G WAN 产品基线 N=16 为 325.3 MiB/s，接收端
-锁/Futex 约 38.2%、UDP rcvbuf 错误约 1.06–1.18M；建议 W1-1 优先接收
-端阻塞适配器/读路径与 UDP 接收缓冲，暂不产品化 GSO/GRO。P5 是 100G
-的前置，P6 作为独立 A/B（§12.5），都暂不改默认行为；P5 不构成 P6
-的前置。历史结论仍保留：Q-G2 不允许通过调分母或改门槛制造“通过”。
+锁/Futex 约 38.2%、UDP rcvbuf 错误约 1.06–1.18M。W1-1 完成
+（§12.6）：接收端锁/Futex 主因是 musl malloc/free 锁竞争；分配器替换
+在主 A/B 将 N=16 提升约 5–7%，未达 W1-2 门槛且通用回归存在回退/
+CPU/RSS 代价，停止该方向；暂不产品化 GSO/GRO。W1-1 后 N=1/4/8 仍
+约 140–204 MiB/s。P6（W2）主 A/B 完成（2026-12-15）：10G WAN
+10 GiB N=1/4/8 下 quinn 中位数 122.1/281.8/343.0 MiB/s，noq 回退约
+21–29%，s2n 回退约 20–31% 且 N=8 0/3 成功；主门槛未通过，停止 P6，
+继续 quinn。P5 是 100G 的前置，P6 作为独立 A/B（§12.5），都暂不改
+默认行为；P5 不构成 P6 的前置。历史结论仍保留：Q-G2 不允许通过调分母或改门槛制造“通过”。
 
 ### 12.3 外部产品与 100G WAN 参考
 
@@ -760,8 +774,12 @@ P6。BBRv2 不阻塞 §13 的多连接设计。
 
 ### 12.6 后续专项：W1 GSO/GRO 与 10G WAN 栈效率
 
-状态：W1-0 完成（2026-12-14），尚未启动 W1-1 或产品代码修改；报告见
-[W1-0 报告](../experiments/reports/m9-w1.md)。统一优先级和筛选结论见
+状态：W1-0 完成（2026-12-14），W1-1 完成（2026-12-15），分配器替换
+方向未达 W1-2 门槛并停止；P6（W2）主 A/B 完成（2026-12-15）且主门槛
+未通过，P6 停止；未改产品代码/默认参数，继续 quinn。报告见
+[W1-0 报告](../experiments/reports/m9-w1.md)、
+[W1-1 报告](../experiments/reports/m9-w1-1.md)、
+[P6 报告](../experiments/reports/m9-w2-p6.md)。统一优先级和筛选结论见
 [roadmap.md](roadmap.md) §10。
 
 **目标与边界**：回答 10G WAN 的当前瓶颈是用户态包处理、UDP 系统调用、
@@ -811,6 +829,27 @@ P6/P5。
 - 窗口或 worker 数为主：再评估 P2/P3，不单独启动；W1-0 已给 P3 适配器
   方向提供 profiling 依据，仅在 W1-1 中评估。
 
+**W1-1 结果（2026-12-15）**：UDP 缓冲 64→256 MiB 使 N=16 rcvbuf
+错误归零但吞吐仅 339.2→362.6 MiB/s；profiling 与计数器将接收端
+锁/Futex 主因定位到 musl malloc/free 锁竞争，阻塞适配器 `block_on`
+与 commit/state 锁次数不足以解释。分配观测约 15.2M alloc/dealloc、
+约 2 次/收包；mimalloc/jemalloc 主 A/B 将 N=16 futex 降低约 94–97%、
+接收端 CPU 约减半、吞吐提升约 5–7% 至 367–375 MiB/s，未达 W1-2
+门槛 447.7 MiB/s；通用回归（30 case/60 run）中 10G WAN N=8 回退
+7.8–9.6%，10GE LAN 正向 QUIC 提升 41–82%，TCP/1 Gbps WAN 无吞吐
+收益且 CPU/RSS 上升。按 W1-2 停止分配器替换方向，未改产品代码、
+默认值或 `auto`，未启动 P6/P5。详见
+[W1-1 报告](../experiments/reports/m9-w1-1.md)。
+
+**P6 结果（2026-12-15）**：见
+[P6 报告](../experiments/reports/m9-w2-p6.md)。统一受控原型 harness
+主 A/B 在 10G WAN 10 GiB N=1/4/8、repeat 3 交错下，quinn 0.11.12
+BBRv1 中位数 122.1/281.8/343.0 MiB/s；noq 1.7.0 BBRv3 为
+96.6/201.7/243.8（-20.9%/-28.4%/-28.9%）；s2n-quic 1.93.0 BBRv2
+为 98.0/195.5 / N=8 0/3 成功（-19.8%/-30.6%，N=8 均为 barrier
+超时），且 s2n 旧内核发送端存在 UDP GSO 不兼容。主门槛未通过，按停止
+条件停止 P6，不运行回归矩阵，不更换 quinn，不改默认，不启动 P5。
+
 **W1-2：门槛与停止条件**
 
 - 10G WAN 10 GiB N=16（产品上限；原型 N=32 仅参考）相对 W1-0
@@ -819,8 +858,9 @@ P6/P5。
 - 探索目标 4–6 Gbps；达标才评估产品化，未达标则停止并记录；
 - 不靠继续增加连接数或改默认值制造收益，不承诺 10G 线速。
 
-**P6/P5 边界**：P6 依赖 W1 profiling 结果，不依赖 P5；P5 只在 100G
-目标明确或 checkpoint/ACK 被证明是瓶颈后启动（§12.2、§12.5）。
+**P6/P5 边界**：P6 依赖 W1 profiling 结果，不依赖 P5；P6 主 A/B
+已于 2026-12-15 执行并因主门槛未通过而停止，继续 quinn。P5 只在
+100G 目标明确或 checkpoint/ACK 被证明是瓶颈后启动（§12.2、§12.5）。
 
 ## 13. 多连接数据面设计（D2/D3 已完成）
 
@@ -1159,6 +1199,22 @@ D3（发布验证，已完成 2026-12-14）：
   go/no-go：W1-1 优先接收端阻塞适配器/读路径与 UDP 接收缓冲；暂不
   产品化 GSO/GRO，不改默认，不启动 P6/P5。详见
   [W1-0 报告](../experiments/reports/m9-w1.md)。
+- **2026-12-15**：W1-1 完成（§12.6）。UDP 缓冲、profiling/归因、分配
+  观测、mimalloc/jemalloc 主 A/B 与通用回归完成：接收端锁/Futex 主因
+  是 musl malloc/free 锁竞争；分配器主 A/B 将 N=16 提升约 5–7% 至
+  367–375 MiB/s，未达 W1-2 门槛 447.7 MiB/s；通用回归中 10G WAN
+  N=8 回退 7.8–9.6%，10GE LAN 正向 QUIC 提升 41–82%，TCP/1 Gbps
+  WAN 无吞吐收益且 CPU/RSS 上升。停止分配器替换方向，不改产品代码、
+  默认值或 `auto`；当时 P6/P5 未启动（P6 主 A/B 见下一条）。详见
+  [W1-1 报告](../experiments/reports/m9-w1-1.md)。
+- **2026-12-15**：P6（W2）主 A/B 完成并停止（§12.6）。统一原型
+  harness 10G WAN 10 GiB N=1/4/8 下 quinn BBRv1 中位数
+  122.1/281.8/343.0 MiB/s；noq BBRv3 为 96.6/201.7/243.8
+  （-20.9%/-28.4%/-28.9%）；s2n BBRv2 为 98.0/195.5 / N=8 0/3 成功
+  （-19.8%/-30.6%，N=8 均为 barrier 超时），且 s2n 旧内核发送端
+  UDP GSO 不兼容。主门槛未通过，停止 P6，不运行回归矩阵、继续 quinn、
+  不改默认、不启动 P5。详见
+  [P6 报告](../experiments/reports/m9-w2-p6.md)。
 
 ## 15. 参考
 
@@ -1169,6 +1225,8 @@ D3（发布验证，已完成 2026-12-14）：
 - [M9 D2 多连接产品报告](../experiments/reports/m9-d2.md)
 - [M9 D3 多连接发布验证报告](../experiments/reports/m9-d3.md)
 - [M9 W1-0 10G WAN 基线 profiling 报告](../experiments/reports/m9-w1.md)
+- [M9 W1-1 10G WAN 接收端缓冲、锁归因与分配器实验报告](../experiments/reports/m9-w1-1.md)
+- [M9 W2/P6 QUIC 拥塞控制与库选型 A/B 报告](../experiments/reports/m9-w2-p6.md)
 - [路线图](roadmap.md) §9、§10
 - [v0.1 实现规格](v0.1-implementation-spec.md)
 - quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>
