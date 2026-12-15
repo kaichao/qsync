@@ -7,12 +7,18 @@
 
 ### 新增
 
-- 常驻 TCP server：`qsync server --control-socket PATH` 前台监听本机 Unix
+- 常驻 server：`qsync server --control-socket PATH` 前台监听本机 Unix
   socket（权限 0600，无新增鉴权），`--start` 后台启动、`--stop` 停止；
   `qsync send --server-socket PATH` 经 SSH `server --attach` 串行复用同一
   server 多次传输。每次会话新 token/数据端口并支持续传；并发 attach 立即
   返回 busy（退出码 4），`--stop` 取消活动会话并保留 `.part`/`.meta`。
-  只支持 TCP 和串行会话，控制协议 v3 和一次性 `qsync server --stdio` 不变。
+  控制协议 v3 和一次性 `qsync server --stdio` 不变；不做并发会话或排队。
+  见 `docs/persistent-server.md`。
+- 常驻 server 支持 QUIC：`server --transport tcp|quic|both`（默认 tcp），
+  `send --server-socket` 支持 `--protocol quic` 和 `auto`。每个 attach 会话
+  独立创建证书、UDP socket、QUIC endpoint 和 runtime，会话结束完整关闭并
+  释放端口；`auto` 在 `both` 下遵循本机 BBR/TCP 或 QUIC 探测策略。
+  `--start` 转发 QUIC 参数；`--quic-connections` 为常驻启动侧参数。
   见 `docs/persistent-server.md`。
 
 ## [0.3.0] - 2026-12-14

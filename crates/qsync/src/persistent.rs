@@ -1,11 +1,12 @@
-//! Persistent TCP server over a local Unix control socket.
+//! Persistent server over a local Unix control socket.
 //!
 //! The persistent server processes transfer sessions serially. Each session
-//! binds a fresh TCP listener and reuses the existing JSON Lines control
-//! protocol and data plane. `qsync send --server-socket` reaches the socket
-//! through SSH by running the hidden `qsync server --attach` relay. Control
-//! socket operations use short plain-text lines; the transfer session after
-//! `attach` uses the normal control messages.
+//! binds fresh TCP and/or QUIC data-plane endpoints according to the startup
+//! `--transport` setting and reuses the existing JSON Lines control protocol
+//! and data plane. `qsync send --server-socket` reaches the socket through SSH
+//! by running the hidden `qsync server --attach` relay. Control socket
+//! operations use short plain-text lines; the transfer session after `attach`
+//! uses the normal control messages.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,11 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use qsync_core::protocol::control::{ControlMessage, PROTOCOL_VERSION, write_message};
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::ServerArgs;
-use crate::server::{ControlReader, bind_listener, control_io, send_error, serve_after_ready};
+use crate::server::{run_transport_session, send_error};
 
 const OP_ATTACH: &str = "attach\n";
 const OP_PING: &str = "ping\n";
@@ -137,7 +137,7 @@ pub fn start(args: ServerArgs) -> Result<()> {
         .map_err(|err| QsyncError::Internal(format!("resolve qsync executable: {err}")))?;
     let mut command = Command::new(exe);
     command.arg("server").arg("--control-socket").arg(&path);
-    command.arg("--transport").arg("tcp");
+    command.arg("--transport").arg(args.transport.as_str());
     command
         .arg("--checkpoint-bytes")
         .arg(format!("{}B", args.checkpoint_bytes));
@@ -147,6 +147,12 @@ pub fn start(args: ServerArgs) -> Result<()> {
     command
         .arg("--idle-timeout")
         .arg(format!("{}ms", args.idle_timeout.as_millis()));
+    command
+        .arg("--quic-connections")
+        .arg(args.quic_connections.to_string());
+    command
+        .arg("--quic-udp-buffer")
+        .arg(format!("{}B", args.quic_udp_buffer));
     if let Some(range) = &args.port_range {
         command.arg("--port-range").arg(range);
     }
@@ -409,54 +415,8 @@ fn run_socket_session(
     writer: UnixStream,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
-    let token = qsync_core::protocol::control::random_token()?;
     let mut output = std::io::BufWriter::new(writer);
-    let listener = match bind_listener(args.port_range.as_deref()) {
-        Ok(listener) => listener,
-        Err(err) => {
-            send_error(&mut output, &err);
-            let _ = output.flush();
-            return Err(err);
-        }
-    };
-    let port = match listener.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(err) => {
-            let err = QsyncError::Ssh(format!("get data listener address: {err}"));
-            send_error(&mut output, &err);
-            let _ = output.flush();
-            return Err(err);
-        }
-    };
-    let control = match ControlReader::spawn(reader, cancel) {
-        Ok(control) => control,
-        Err(err) => {
-            send_error(&mut output, &err);
-            let _ = output.flush();
-            return Err(err);
-        }
-    };
-    write_message(
-        &mut output,
-        &ControlMessage::Ready {
-            protocol: PROTOCOL_VERSION,
-            token: hex::encode(token),
-            tcp_port: Some(port),
-            quic: None,
-        },
-    )
-    .map_err(control_io)?;
-    tracing::debug!(port, "sent ready");
-
-    serve_after_ready(
-        args,
-        &control,
-        &mut output,
-        token,
-        Some(listener),
-        None,
-        None,
-    )
+    run_transport_session(args, reader, &mut output, cancel)
 }
 
 fn reap_finished(active: &mut Option<ActiveSession>) {

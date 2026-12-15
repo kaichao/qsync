@@ -49,9 +49,10 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   真实 WAN 路径复核。
 - 不做服务管理器、Web UI、自动并行度探测或运行时自适应调参。
 - 默认每次 `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；可选常驻
-  TCP server（`--control-socket`/`--start`/`--stop`）通过权限 0600 本机 Unix
-  socket 控制，`send --server-socket` 经 SSH `server --attach` 串行复用，
-  不新增控制面鉴权。不做 QUIC 常驻、并发会话或排队。
+  server（`--control-socket`/`--start`/`--stop`，`--transport tcp|quic|both`）
+  通过权限 0600 本机 Unix socket 控制，`send --server-socket` 经 SSH
+  `server --attach` 串行复用，不新增控制面鉴权。每次会话独立创建并释放
+  TCP/QUIC 数据面，不跨会话复用 QUIC endpoint；不做并发会话或排队。
 - 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得自定义
   代理数据面。默认直连；`--data-path auto` 在零条直连 TCP 连接成功时回退到
   独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道，`socks5`
@@ -200,12 +201,22 @@ QUIC、不自动回退，控制协议和 server 不变，支持续传。SOCKS5 �
 常驻 TCP server 完成（2026-12-15）：新增 `qsync server --control-socket`
 前台常驻模式、`--start` 后台启动、`--stop` 停止和内部 `--attach` 中继，
 以及 `qsync send --server-socket`。控制入口仅权限 0600 的本机 Unix socket，
-无新增鉴权；TCP-only、串行会话，并发 attach 立即返回 busy，`--stop`
-取消活动会话并保留续传状态；控制协议仍为 v3，一次性 `--stdio` 和默认
-路径不变。fake SSH e2e 覆盖连续传输/续传、单端口复用、busy、stop、start
-清理残留 socket 和缺失 socket 错误；真实 OpenSSH 跨机验证已完成（连续两次
-10 GiB、busy、kill -9 sender/server 续传、stop 中断重启续传、一次性回归）。
-设计见 `docs/persistent-server.md`。
+无新增鉴权；串行会话，并发 attach 立即返回 busy，`--stop` 取消活动会话并
+保留续传状态；控制协议仍为 v3，一次性 `--stdio` 和默认路径不变。真实
+OpenSSH 跨机验证已完成（连续两次 10 GiB、busy、kill -9 sender/server 续传、
+stop 中断重启续传、一次性回归）。
+
+常驻 server 的 QUIC 扩展完成（2026-12-15）：`server --transport
+tcp|quic|both`，`send --server-socket` 支持 `--protocol quic|auto`，每个
+attach 会话独立生成证书/UDP socket/QUIC endpoint/runtime，结束后关闭
+endpoint、join `both` 探测线程并释放端口；`auto` 在 `both` 下本机 BBR
+可用时选 TCP，否则沿用 QUIC 握手探测；QUIC 数据面只直连，不经 SSH/SOCKS5。
+fake SSH e2e 覆盖连续 QUIC 传输/续传、单 UDP 端口复用、`both` 传输切换、
+`--start` 参数转发和 stop 清理；真实 OpenSSH 跨机 QUIC 10 GiB 验证完成
+（2026-12-15）：连续两次传输、busy、kill -9 sender/server 续传、stop/restart
+续传和一次性 64 MiB 回归均通过（约 212–230 MiB/s，SHA-256 一致）；每会话
+QUIC endpoint 创建实测约 0.8 ms（N=1）到 3.5–6.0 ms（N=16）。设计见
+`docs/persistent-server.md`。
 
 M4/M5 已知限制：
 
@@ -236,10 +247,11 @@ M4/M5 已知限制：
   kill -9 续传和吞吐基准待执行。只支持 SOCKS5 TCP `CONNECT`，不做 UDP
   ASSOCIATE/QUIC/UDP；SOCKS5 不加密，代理到数据端口的可达性和出口拥塞控制
   由用户/代理负责。
-- 常驻 TCP server 已通过 fake SSH e2e 和真实 OpenSSH 跨机验证（连续传输/
-  续传、busy、kill -9 sender/server 续传、stop 中断重启续传、一次性回归）；
-  node-agent 托管、多实例和常驻模式性能对比待验证。只支持 TCP 串行会话，
-  不做 QUIC 常驻、并发/排队或控制面用户鉴权；`--start` 后台进程日志丢弃。
+- 常驻 server 的 TCP/QUIC 路径均已通过 fake SSH e2e 和真实 OpenSSH 跨机
+  10 GiB 验证（QUIC 约 212–230 MiB/s）；每会话 QUIC endpoint 创建/清理开销
+  已实测（N=1 创建约 0.8 ms，N=16 约 3.5–6.0 ms），相对 10 GiB 传输可忽略。
+  node-agent 托管、多实例和常驻模式与一次性 server 的同轮 A/B 对比待验证。
+  只支持串行会话，不做并发/排队或控制面用户鉴权；`--start` 后台日志丢弃。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
   约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
@@ -314,12 +326,13 @@ python3 -I experiments/scripts/run_m3_resume.py \
   清理 `.part`。
 - 已提交 chunk 再次到达时必须幂等：不重写数据，仍回 ACK。
 - 默认 `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后
-  退出。可选常驻 TCP server 仅通过权限 0600 本机 Unix socket 控制，串行
-  会话且不新增控制面鉴权；不要引入 QUIC 常驻、并发会话或 node-agent 内部
-  协议。node-agent 只提供 SSH 入口，不自定义代理数据面。默认数据面直连
-  qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，
-  `--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，均不改变控制协议、
-  帧格式或恢复语义。
+  退出。可选常驻 server 支持 `--transport tcp|quic|both`，仅通过权限 0600
+  本机 Unix socket 控制，串行会话且不新增控制面鉴权；每会话独立创建并
+  释放数据面 endpoint，不跨会话复用 QUIC endpoint；不要引入并发会话或
+  node-agent 内部协议。node-agent 只提供 SSH 入口，不自定义代理数据面。
+  默认数据面直连 qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH
+  TCP 端口转发，`--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，
+  均不改变控制协议、帧格式或恢复语义。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、
@@ -378,5 +391,5 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - `experiments/reports/`：实验证据和结论，不是用户指南。
 - 不新增 `install`/`quickstart`/`container`/`faq` 等碎片文档；相关内容并入
   README 或用户指南。
-- `docs/persistent-server.md`：常驻 TCP server 的 CLI、控制 socket、串行
-  会话、安全和待验证项。
+- `docs/persistent-server.md`：常驻 server（TCP/QUIC）的 CLI、控制 socket、
+  串行会话、QUIC 改造设计、安全和待验证项。

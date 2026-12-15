@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as MpscReceiver, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, ResultStatus, TOKEN_BYTES, Transport, random_token,
@@ -31,9 +31,24 @@ pub fn run(args: ServerArgs) -> Result<()> {
 }
 
 fn run_stdio(args: ServerArgs) -> Result<()> {
-    let token = random_token()?;
     let mut output = BufWriter::new(std::io::stdout().lock());
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_transport_session(&args, std::io::stdin(), &mut output, cancel)
+}
 
+/// Bind the session data transports, send `Ready`, and run one transfer.
+/// Shared by the one-shot stdio server and persistent server sessions.
+pub(crate) fn run_transport_session<R, W>(
+    args: &ServerArgs,
+    input: R,
+    output: &mut W,
+    cancel: Arc<AtomicBool>,
+) -> Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    let token = random_token()?;
     let want_tcp = matches!(args.transport, ServerTransport::Tcp | ServerTransport::Both);
     let want_quic = matches!(
         args.transport,
@@ -44,7 +59,7 @@ fn run_stdio(args: ServerArgs) -> Result<()> {
         match bind_listener(args.port_range.as_deref()) {
             Ok(listener) => Some(listener),
             Err(err) => {
-                send_error(&mut output, &err);
+                send_error(output, &err);
                 return Err(err);
             }
         }
@@ -69,7 +84,7 @@ fn run_stdio(args: ServerArgs) -> Result<()> {
                 None
             }
             Err(err) => {
-                send_error(&mut output, &err);
+                send_error(output, &err);
                 return Err(err);
             }
         }
@@ -79,14 +94,16 @@ fn run_stdio(args: ServerArgs) -> Result<()> {
 
     if listener.is_none() && quic.is_none() {
         let err = QsyncError::Internal("no data transport available".into());
-        send_error(&mut output, &err);
+        send_error(output, &err);
         return Err(err);
     }
 
-    // Close the endpoint on every exit path. For a successful QUIC transfer
-    // this runs after the control result has been sent.
-    let _endpoint_guard = EndpointGuard {
+    // Close endpoints and join the QUIC probe thread on every exit path.
+    // For a successful QUIC transfer this runs after the control result has
+    // been sent.
+    let mut guard = TransportGuard {
         quic: quic.as_ref(),
+        probe: None,
     };
 
     let tcp_port = match &listener {
@@ -104,10 +121,9 @@ fn run_stdio(args: ServerArgs) -> Result<()> {
         connections: server.connections() as u8,
     });
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let control = ControlReader::spawn(std::io::stdin(), Arc::clone(&cancel))?;
+    let control = ControlReader::spawn(input, Arc::clone(&cancel))?;
     write_message(
-        &mut output,
+        output,
         &ControlMessage::Ready {
             protocol: PROTOCOL_VERSION,
             token: hex::encode(token),
@@ -124,45 +140,32 @@ fn run_stdio(args: ServerArgs) -> Result<()> {
 
     // In `both` mode the client probes QUIC before sending `file_info`.
     // Accept the first shard in the background and hold it for the data
-    // phase; closing the endpoints releases the thread on every other path.
-    let (accept_tx, accept_rx) = mpsc::channel();
-    let accept_rx = if matches!(args.transport, ServerTransport::Both) {
-        match quic.as_ref() {
-            Some(server) => {
-                let server = server.clone();
-                let cancel = control.cancel();
-                thread::Builder::new()
-                    .name("qsync-quic-accept".into())
-                    .spawn(move || {
-                        let accepted = server.accept_shard(0, &cancel, Duration::from_secs(60));
-                        let _ = accept_tx.send(accepted);
-                    })
-                    .map_err(|err| {
-                        let err = QsyncError::Internal(format!("spawn QUIC accept thread: {err}"));
-                        send_error(&mut output, &err);
-                        err
-                    })?;
-                Some(accept_rx)
+    // phase; the guard joins the thread before the session ends.
+    if matches!(args.transport, ServerTransport::Both) {
+        if let Some(server) = quic.as_ref() {
+            match ProbeAccept::spawn(server, Arc::clone(&cancel)) {
+                Ok(probe) => guard.probe = Some(probe),
+                Err(err) => {
+                    send_error(output, &err);
+                    return Err(err);
+                }
             }
-            None => None,
         }
-    } else {
-        None
-    };
+    }
 
     serve_after_ready(
-        &args,
+        args,
         &control,
-        &mut output,
+        output,
         token,
         listener,
         quic.as_ref(),
-        accept_rx.as_ref(),
+        guard.probe.as_ref().map(ProbeAccept::receiver),
     )
 }
 
 /// Handle one transfer after the server has sent `Ready`. Shared by the
-/// one-shot stdio server and the persistent TCP server.
+/// one-shot stdio server and the persistent server.
 pub(crate) fn serve_after_ready<W: Write>(
     args: &ServerArgs,
     control: &ControlReader,
@@ -351,20 +354,29 @@ fn accept_quic_session(
 ) -> Result<(QuicSession, Vec<DataStream>)> {
     let mut shards = Vec::with_capacity(connections);
     if let Some(probe) = probe {
-        match probe.recv_timeout(Duration::from_secs(60)) {
-            Ok(Ok(shard)) => shards.push(shard),
-            Ok(Err(err)) => return Err(err),
-            Err(RecvTimeoutError::Timeout) => {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let shard = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(QsyncError::DataConnection("transfer cancelled".into()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(QsyncError::DataConnection(
                     "timed out waiting for QUIC connection".into(),
                 ));
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(QsyncError::DataConnection(
-                    "QUIC accept thread exited".into(),
-                ));
+            match probe.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Ok(shard)) => break shard,
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(QsyncError::DataConnection(
+                        "QUIC accept thread exited".into(),
+                    ));
+                }
             }
-        }
+        };
+        shards.push(shard);
     }
     if shards.len() > connections {
         return Err(QsyncError::Internal(
@@ -380,15 +392,67 @@ fn accept_quic_session(
     Ok((session, streams))
 }
 
-/// Closes the QUIC endpoint on every exit path.
-struct EndpointGuard<'a> {
-    quic: Option<&'a QuicServer>,
+/// Background accept of the first QUIC shard in `both` mode. The owning
+/// session must join it before it exits so no clone of the QUIC endpoint can
+/// outlive the session and hold UDP ports for the next `attach`.
+struct ProbeAccept {
+    cancel: Arc<AtomicBool>,
+    rx: MpscReceiver<Result<QuicShard>>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
-impl Drop for EndpointGuard<'_> {
+impl ProbeAccept {
+    fn spawn(server: &QuicServer, cancel: Arc<AtomicBool>) -> Result<Self> {
+        let thread_cancel = Arc::clone(&cancel);
+        let server = server.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("qsync-quic-accept".into())
+            .spawn(move || {
+                let accepted = server.accept_shard(0, &thread_cancel, Duration::from_secs(60));
+                let _ = tx.send(accepted);
+            })
+            .map_err(|err| QsyncError::Internal(format!("spawn QUIC accept thread: {err}")))?;
+        Ok(Self {
+            cancel,
+            rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn receiver(&self) -> &MpscReceiver<Result<QuicShard>> {
+        &self.rx
+    }
+
+    fn finish(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                tracing::error!("QUIC accept thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for ProbeAccept {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Closes QUIC endpoints and joins the probe accept thread on every exit path.
+struct TransportGuard<'a> {
+    quic: Option<&'a QuicServer>,
+    probe: Option<ProbeAccept>,
+}
+
+impl Drop for TransportGuard<'_> {
     fn drop(&mut self) {
         if let Some(quic) = self.quic {
             quic.close();
+        }
+        if let Some(mut probe) = self.probe.take() {
+            probe.finish();
         }
     }
 }

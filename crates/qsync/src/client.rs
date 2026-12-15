@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use qsync_core::checkpoint::{Bitmap, SourceIdentity};
 use qsync_core::config::{
-    CHUNK_SIZE_ALIGNMENT, DEFAULT_CHUNK_SIZE, DEFAULT_QUIC_CHUNK_SIZE,
+    CHUNK_SIZE_ALIGNMENT, DEFAULT_CHUNK_SIZE, DEFAULT_QUIC_CHUNK_SIZE, DEFAULT_QUIC_CONNECTIONS,
     DEFAULT_QUIC_INFLIGHT_CHUNKS, MAX_CHUNK_SIZE, MAX_INFLIGHT_CHUNKS_PER_WORKER, MAX_PARALLEL,
     MIN_CHUNK_SIZE, MIN_PARALLEL,
 };
@@ -51,14 +51,16 @@ enum Protocol {
 pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
     let socks5 = parse_socks5_config(&args)?;
+    let persistent = args.server_socket.is_some();
     let auto_bbr = protocol == Protocol::Auto && args.data_path != DataPath::Ssh && bbr_available();
-    let server_transport = if args.server_socket.is_some() {
-        ServerTransport::Tcp
+    let launch_transport = if persistent {
+        None
     } else {
-        server_transport_for(protocol, auto_bbr, args.data_path)
+        let transport = server_transport_for(protocol, auto_bbr, args.data_path);
+        validate_quic_options(&args, transport)?;
+        validate_memory(&args, transport, args.quic_connections)?;
+        Some(transport)
     };
-    validate_quic_options(&args, server_transport)?;
-    validate_memory(&args, server_transport)?;
     let remote = parse_destination(&args.destination)?;
 
     let metadata = fs::metadata(&args.source).map_err(|err| {
@@ -75,17 +77,22 @@ pub fn run(args: SendArgs) -> Result<()> {
 
     let command = match &args.server_socket {
         Some(socket) => remote_attach_command(&args.remote_bin, socket),
-        None => remote_command(RemoteServerOptions {
-            remote_bin: &args.remote_bin,
-            transport: server_transport,
-            port_range: args.port_range.as_deref(),
-            quic_connections: args.quic_connections,
-            quic_udp_buffer: args.quic_udp_buffer,
-            verbose: args.verbose,
-            checkpoint_bytes: args.checkpoint_bytes,
-            checkpoint_interval: args.checkpoint_interval,
-            idle_timeout: args.idle_timeout,
-        }),
+        None => {
+            let transport = launch_transport.ok_or_else(|| {
+                QsyncError::Internal("non-persistent send is missing a launch transport".into())
+            })?;
+            remote_command(RemoteServerOptions {
+                remote_bin: &args.remote_bin,
+                transport,
+                port_range: args.port_range.as_deref(),
+                quic_connections: args.quic_connections,
+                quic_udp_buffer: args.quic_udp_buffer,
+                verbose: args.verbose,
+                checkpoint_bytes: args.checkpoint_bytes,
+                checkpoint_interval: args.checkpoint_interval,
+                idle_timeout: args.idle_timeout,
+            })
+        }
     };
     let mut channel = ControlChannel::spawn(&args.ssh, &remote.ssh_target, &command)?;
 
@@ -113,16 +120,28 @@ pub fn run(args: SendArgs) -> Result<()> {
         other => return Err(unexpected("ready", &other)),
     };
     let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
-    if let Some(info) = &quic {
-        if info.connections as usize != args.quic_connections {
-            return Err(QsyncError::Protocol(format!(
-                "server offered {} QUIC connections but --quic-connections is {}",
-                info.connections, args.quic_connections
-            )));
+    if !persistent {
+        if let Some(info) = &quic {
+            if info.connections as usize != args.quic_connections {
+                return Err(QsyncError::Protocol(format!(
+                    "server offered {} QUIC connections but --quic-connections is {}",
+                    info.connections, args.quic_connections
+                )));
+            }
         }
     }
     let mut probed = None;
-    let transport = if matches!(args.data_path, DataPath::Ssh | DataPath::Socks5) {
+    let transport = if persistent {
+        select_persistent_transport(
+            &remote.connect_host,
+            &args,
+            protocol,
+            auto_bbr,
+            tcp_port,
+            quic.as_ref(),
+            &mut probed,
+        )?
+    } else if matches!(args.data_path, DataPath::Ssh | DataPath::Socks5) {
         if tcp_port.is_none() {
             return Err(QsyncError::Protocol(
                 "server did not offer tcp transport".into(),
@@ -158,7 +177,7 @@ pub fn run(args: SendArgs) -> Result<()> {
     };
     tracing::info!(
         ?protocol,
-        ?server_transport,
+        ?launch_transport,
         auto_bbr,
         ?transport,
         data_path = ?args.data_path,
@@ -405,7 +424,8 @@ fn send_quic(
 ) -> Result<SenderStats> {
     let info = quic_info.ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
     let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
-    let udp_buffer = quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
+    let udp_buffer =
+        quic_udp_buffer_per_connection(args.quic_udp_buffer, info.connections as usize);
     let streams = if let Some(existing) = session.as_mut() {
         if info.ports.len() > 1 {
             quic::connect_more(
@@ -476,20 +496,15 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
                 "--server-socket must not be empty".into(),
             ));
         }
-        if protocol == Protocol::Quic {
-            return Err(QsyncError::Config(
-                "--protocol quic cannot be used with --server-socket; persistent qsync server supports TCP only"
-                    .into(),
-            ));
-        }
         let default_server_knobs = args.port_range.is_none()
+            && args.quic_connections == DEFAULT_QUIC_CONNECTIONS
             && args.checkpoint_bytes == qsync_core::config::DEFAULT_CHECKPOINT_BYTES
             && args.checkpoint_interval
                 == Duration::from_millis(qsync_core::config::DEFAULT_CHECKPOINT_INTERVAL_MS)
             && args.idle_timeout == Duration::from_secs(60);
         if !default_server_knobs {
             return Err(QsyncError::Config(
-                "--port-range, --checkpoint-bytes, --checkpoint-interval and --idle-timeout apply at persistent server startup; do not pass non-default values with --server-socket"
+                "--port-range, --quic-connections, --checkpoint-bytes, --checkpoint-interval and --idle-timeout apply at persistent server startup; do not pass non-default values with --server-socket"
                     .into(),
             ));
         }
@@ -602,7 +617,11 @@ fn server_transport_for(
     }
 }
 
-fn validate_memory(args: &SendArgs, server_transport: ServerTransport) -> Result<()> {
+fn validate_memory(
+    args: &SendArgs,
+    server_transport: ServerTransport,
+    quic_connections: usize,
+) -> Result<()> {
     let memory_limit = parse_memory_limit(&args.memory_limit)?;
     // `both` reserves QUIC buffers even when the probe later selects TCP;
     // the check is intentionally conservative.
@@ -610,7 +629,7 @@ fn validate_memory(args: &SendArgs, server_transport: ServerTransport) -> Result
         ServerTransport::Tcp => 0,
         ServerTransport::Quic | ServerTransport::Both => qsync_core::resource::quic_overhead(
             args.parallel,
-            args.quic_connections,
+            quic_connections,
             args.quic_udp_buffer,
         ),
     };
@@ -622,6 +641,86 @@ fn validate_memory(args: &SendArgs, server_transport: ServerTransport) -> Result
         "memory budget"
     );
     Ok(())
+}
+
+fn validate_offered_quic_connections(connections: usize, parallel: usize) -> Result<()> {
+    if connections > parallel {
+        return Err(QsyncError::Config(format!(
+            "server offered {connections} QUIC connections but --parallel is {parallel}"
+        )));
+    }
+    Ok(())
+}
+
+/// Select a data transport when the server is already running. The startup
+/// `--transport` setting is authoritative, so validate QUIC and memory
+/// options against what `Ready` actually offers.
+fn select_persistent_transport(
+    host: &str,
+    args: &SendArgs,
+    protocol: Protocol,
+    auto_bbr: bool,
+    tcp_port: Option<u16>,
+    quic_info: Option<&QuicInfo>,
+    probed: &mut Option<quic::QuicSession>,
+) -> Result<Transport> {
+    if matches!(args.data_path, DataPath::Ssh | DataPath::Socks5) {
+        if tcp_port.is_none() {
+            return Err(QsyncError::Protocol(
+                "server did not offer tcp transport".into(),
+            ));
+        }
+        validate_memory(args, ServerTransport::Tcp, 1)?;
+        return Ok(Transport::Tcp);
+    }
+    match protocol {
+        Protocol::Tcp => {
+            if tcp_port.is_none() {
+                return Err(QsyncError::Protocol(
+                    "server did not offer tcp transport".into(),
+                ));
+            }
+            validate_memory(args, ServerTransport::Tcp, 1)?;
+            Ok(Transport::Tcp)
+        }
+        Protocol::Quic => {
+            let info = quic_info.ok_or_else(|| {
+                QsyncError::Protocol("server did not offer quic transport".into())
+            })?;
+            let connections = info.connections as usize;
+            validate_offered_quic_connections(connections, args.parallel)?;
+            validate_memory(args, ServerTransport::Quic, connections)?;
+            Ok(Transport::Quic)
+        }
+        Protocol::Auto => match (tcp_port, quic_info) {
+            (Some(_), None) => {
+                validate_memory(args, ServerTransport::Tcp, 1)?;
+                Ok(Transport::Tcp)
+            }
+            (None, Some(info)) => {
+                let connections = info.connections as usize;
+                validate_offered_quic_connections(connections, args.parallel)?;
+                validate_memory(args, ServerTransport::Quic, connections)?;
+                Ok(Transport::Quic)
+            }
+            (Some(_), Some(info)) => {
+                let connections = info.connections as usize;
+                if auto_bbr {
+                    // Auto policy keeps TCP+BBR on senders that support it,
+                    // even when the persistent server also offers QUIC.
+                    validate_memory(args, ServerTransport::Tcp, 1)?;
+                    Ok(Transport::Tcp)
+                } else {
+                    validate_offered_quic_connections(connections, args.parallel)?;
+                    validate_memory(args, ServerTransport::Both, connections)?;
+                    auto_select(host, args, tcp_port, quic_info, probed)
+                }
+            }
+            (None, None) => Err(QsyncError::Protocol(
+                "server offered neither tcp nor quic transport".into(),
+            )),
+        },
+    }
 }
 
 fn auto_select(
@@ -639,7 +738,7 @@ fn auto_select(
                 .first()
                 .ok_or_else(|| QsyncError::Protocol("ready.quic.ports is empty".into()))?;
             let udp_buffer =
-                quic_udp_buffer_per_connection(args.quic_udp_buffer, args.quic_connections);
+                quic_udp_buffer_per_connection(args.quic_udp_buffer, info.connections as usize);
             match quic::probe(
                 host,
                 port,
@@ -1445,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn server_socket_rejects_quic_and_server_side_knobs() {
+    fn server_socket_allows_quic_and_rejects_server_side_knobs() {
         use clap::Parser;
 
         let parse_send = |extra: &[&str]| {
@@ -1466,13 +1565,14 @@ mod tests {
         };
 
         assert_eq!(validate_args(&parse_send(&[])).unwrap(), Protocol::Auto);
-
-        let err = validate_args(&parse_send(&["--protocol", "quic"])).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("--server-socket"), "{err}");
+        assert_eq!(
+            validate_args(&parse_send(&["--protocol", "quic"])).unwrap(),
+            Protocol::Quic
+        );
 
         for extra in [
             &["--port-range", "41000-41010"][..],
+            &["--quic-connections", "2"][..],
             &["--checkpoint-bytes", "32MiB"][..],
             &["--checkpoint-interval", "500ms"][..],
             &["--idle-timeout", "30s"][..],

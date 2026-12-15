@@ -142,6 +142,16 @@ pub enum ServerTransport {
     Both,
 }
 
+impl ServerTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// Path used for the TCP data connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DataPath {
@@ -263,14 +273,39 @@ impl ServerArgs {
             ServerMode::Serve
         };
         if matches!(mode, ServerMode::Serve | ServerMode::Start)
-            && self.transport != ServerTransport::Tcp
+            && matches!(
+                self.transport,
+                ServerTransport::Quic | ServerTransport::Both
+            )
         {
-            return Err(QsyncError::Config(
-                "persistent qsync server supports --transport tcp only".into(),
-            ));
+            if let Some(range) = &self.port_range {
+                let available = port_range_len(range).map_err(QsyncError::Config)?;
+                if available < self.quic_connections {
+                    return Err(QsyncError::Config(format!(
+                        "port range {range} has {available} ports but --quic-connections {} requires {}",
+                        self.quic_connections, self.quic_connections
+                    )));
+                }
+            }
         }
         Ok(mode)
     }
+}
+
+fn port_range_len(range: &str) -> std::result::Result<usize, String> {
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| "port range must be A-B".to_string())?;
+    let start = start
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port range {range:?}"))?;
+    let end = end
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port range {range:?}"))?;
+    if start == 0 || start > end {
+        return Err(format!("invalid port range {range:?}"));
+    }
+    Ok(end as usize - start as usize + 1)
 }
 
 fn parse_chunk_size(input: &str) -> std::result::Result<u32, String> {
@@ -700,10 +735,31 @@ mod tests {
         assert!(
             Cli::try_parse_from(["qsync", "server", "--control-socket", "", "--stop"]).is_err()
         );
-        assert!(
+        assert_eq!(
             parse_server(&["--control-socket", "/tmp/qsync.sock", "--transport", "quic"])
                 .mode()
-                .is_err()
+                .unwrap(),
+            ServerMode::Serve
+        );
+        assert_eq!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--transport", "both"])
+                .mode()
+                .unwrap(),
+            ServerMode::Serve
+        );
+        assert!(
+            parse_server(&[
+                "--control-socket",
+                "/tmp/qsync.sock",
+                "--transport",
+                "quic",
+                "--port-range",
+                "41000-41000",
+                "--quic-connections",
+                "2",
+            ])
+            .mode()
+            .is_err()
         );
     }
 }

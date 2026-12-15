@@ -30,10 +30,15 @@ TCP 转发回退，控制协议不变；fake SSH e2e 通过，真实 OpenSSH/Pro
 容器 10 GiB 验证待执行。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 `--data-path socks5` + `--socks5`（可选认证），外部 SOCKS5 `CONNECT`、
 强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能基准待执行。
-常驻 TCP server 实现完成（2026-12-15）：`server --control-socket/--start/
+常驻 server 实现完成（2026-12-15）：`server --control-socket/--start/
 --stop` 与 `send --server-socket`，权限 0600 本机 Unix socket、无新增鉴权、
-TCP 串行会话，控制协议 v3 不变；fake SSH e2e 与真实 OpenSSH 跨机 10 GiB
-连续传输/busy/kill -9/stop 续传验证通过。设计见 `docs/persistent-server.md`。
+串行会话，控制协议 v3 不变；TCP 已通过 fake SSH e2e 与真实 OpenSSH 跨机
+10 GiB 连续传输/busy/kill -9/stop 续传验证；QUIC/`both` 扩展已实现并通过
+fake SSH e2e（每会话独立 QUIC endpoint、端口复用、both 传输切换、
+`--start` 参数转发）以及真实 OpenSSH 跨机 10 GiB QUIC 连续传输、busy、
+kill -9 sender/server、stop/restart 续传验证（10 GiB 约 212–230 MiB/s，
+SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6.0 ms
+（N=16），相对 45 s 传输可忽略。设计见 `docs/persistent-server.md`。
 
 ## 建议阅读顺序
 
@@ -83,8 +88,9 @@ TCP 串行会话，控制协议 v3 不变；fake SSH e2e 与真实 OpenSSH 跨�
   `--data-path` 行为、隧道生命周期和验收条件。
 - [SOCKS5 TCP 数据通道设计与边界](socks5-data-path.md)：`--data-path socks5`
   行为、SOCKS5 握手、性能/安全边界和待验证项。
-- [常驻 TCP server 设计与边界](persistent-server.md)：`--control-socket`/
-  `--start`/`--stop`、`send --server-socket`、串行会话、安全边界和待验证项。
+- [常驻 server 设计与边界（TCP / QUIC）](persistent-server.md)：
+  `--control-socket`/`--start`/`--stop`、`send --server-socket`、串行会话、
+  QUIC 会话生命周期、安全边界和待验证项。
 
 ## 背景
 
@@ -116,7 +122,7 @@ TCP 串行会话，控制协议 v3 不变；fake SSH e2e 与真实 OpenSSH 跨�
 | M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14）；W1-1 完成（2026-12-15，W1-2 未达标，分配器替换方向停止）；P6（W2）完成并停止（2026-12-15，主门槛未通过，继续 quinn） |
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
-| 常驻 TCP server | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话 | 实现完成（2026-12-15）；fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过 |
+| 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
 
 ## 实验报告
 

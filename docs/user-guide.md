@@ -16,8 +16,8 @@ qsync 用于**两个节点之间传输一个普通文件**，目标大小 10 GB 
 - 发送端和接收端都使用兼容版本的 `qsync`。
 
 v0.1 不做目录、多文件、压缩、增量、去重、自动重连、NAT 穿透、服务管理器
-或 Web UI。需要多次传输复用时可选用 3.7 节的 TCP 常驻 server；默认仍是一次性
-server。
+或 Web UI。需要多次传输复用时可选用 3.7 节的常驻 server（TCP/QUIC）；默认仍是
+一次性 server。
 
 ## 2. 运行模型
 
@@ -44,7 +44,7 @@ sender 容器                                receiver
   node-agent 代管。从协议顺序看，server 先启动并返回 `ready`，之后才建立数据
   通道；从命令入口看，这两步都由 `qsync send` 驱动，编排脚本不需要单独启动
   server。多次 `qsync send` 对应多个 SSH 会话和多个 server 进程。也可由
-  node-agent/外部程序或 SSH 控制信道启动常驻 TCP server，配合
+  node-agent/外部程序或 SSH 控制信道启动常驻 server（TCP/QUIC），配合
   `--server-socket` 串行复用；见 3.7 节。
 - **node-agent**：属于计算框架，不属于 qsync。qsync 只要求它提供可执行
   `qsync server --stdio` 的 SSH 端点，并放行数据端口段；qsync 不设计、
@@ -210,45 +210,59 @@ qsync send /data/source.bin node01:/data/dest.bin \
 - 只支持 SOCKS5 TCP `CONNECT`；不支持 `UDP ASSOCIATE`、QUIC/UDP、SOCKS4
   或 HTTP CONNECT。
 
-### 3.7 常驻 TCP server（多次传输）
+### 3.7 常驻 server（多次传输，TCP/QUIC）
 
 默认每次 `qsync send` 都会启动一次性 server。若希望由外部程序/控制信道
-启动一次 server，再串行服务多次传输，可使用常驻 TCP server：
+启动一次 server，再串行服务多次传输，可使用常驻 server：
 
 ```bash
-# 前台常驻，由 node-agent / systemd / 容器直接托管
+# 前台常驻（默认 TCP），由 node-agent / systemd / 容器直接托管
 qsync server --control-socket /run/user/$(id -u)/qsync.sock \
   --port-range 41000-41010
 
 # 或通过免密 SSH 一次启动后台常驻进程（setsid 脱离 SSH 会话）
+# --transport 支持 tcp|quic|both；QUIC 需要放行 UDP 端口范围
 ssh node01 "qsync server --start --control-socket /tmp/qsync.sock \
-  --port-range 41000-41010"
+  --transport both --port-range 41000-41010"
 
 # 发送端复用常驻 server；每次 send 仍经 SSH 控制信道 attach 到该 socket
 qsync send /data/source.bin node01:/data/dest.bin \
-  --server-socket /tmp/qsync.sock
+  --server-socket /tmp/qsync.sock --protocol quic
 qsync send /data/other.bin node01:/data/other.bin \
-  --server-socket /tmp/qsync.sock
+  --server-socket /tmp/qsync.sock --protocol auto
 
 # 通过控制信道停止
 ssh node01 "qsync server --stop --control-socket /tmp/qsync.sock"
 ```
 
-- 常驻 server 只支持 TCP（`--transport tcp`），不提供 QUIC 常驻；会话串行，
+- 常驻 server 支持 `--transport tcp|quic|both`，默认 `tcp`；会话串行，
   同一时间只处理一个传输。第二个并发 `send` 会立即收到 busy 错误（退出码 4），
   应在第一个传输完成并释放会话后重试。
+- TCP 会话按启动参数 `--port-range` 绑定 TCP listener；QUIC 会话为每个会话
+  绑定 `--quic-connections` 个 UDP socket、生成新证书和 token，并通过 `ready`
+  下发端口与证书指纹；`both` 同时提供 TCP 和 QUIC，供客户端选择。会话结束会
+  关闭并释放本会话的 listener、QUIC endpoint 和 runtime，同一端口范围可立即
+  被下一次会话复用。
+- QUIC 数据面只走直连 UDP：`--protocol quic` 不能与 `--data-path ssh`/
+  `socks5` 组合；`--data-path ssh`/`socks5` 配合 `--protocol auto` 时强制
+  TCP。只用 TCP 时不需要放行 UDP；使用 `both`/`quic` 时需放行 UDP
+  `--port-range`。SSH 只承载控制面，QUIC 数据不经过 SSH。
 - 控制入口仅为本机 Unix socket（权限 0600），不新增用户名/密码/token 鉴权；
   依赖 SSH 与本机用户权限隔离，node-agent 和 SSH 用户应使用同一 UID。不要把
-  socket 放到其他用户可写的目录。数据面仍使用每会话随机 token 的 `AUTH`。
+  socket 放到其他用户可写的目录。数据面使用每会话随机 token 的 `AUTH`。
 - server 侧参数以常驻进程启动时为准；`qsync send --server-socket` 传入非默认的
-  `--port-range`、`--checkpoint-bytes`、`--checkpoint-interval` 或
-  `--idle-timeout` 会报配置错误（退出码 2）。`--parallel`、`--chunk-size`、
-  `--overwrite`、`--blake3` 以及 `--data-path`/`--socks5*` 仍按会话生效；
-  `--protocol quic` 与 `--server-socket` 冲突。
-- 每个会话生成新 token 并重新绑定 `ready.tcp_port`（在 server 启动的
-  `--port-range` 内，端口可立即复用）；续传继续使用 `.part`/`.meta` 和 bitmap。
+  `--port-range`、`--quic-connections`、`--checkpoint-bytes`、
+  `--checkpoint-interval` 或 `--idle-timeout` 会报配置错误（退出码 2）。
+  `--parallel`、`--chunk-size`、`--overwrite`、`--blake3`、`--protocol` 以及
+  `--quic-udp-buffer`（发送端 UDP 缓冲预算）仍按会话生效；QUIC 连接数由
+  server 启动参数决定，`--parallel` 必须不少于该连接数。
+- `--protocol` 行为：服务端仅提供 TCP 时用 TCP（显式 `quic` 报错）；仅提供
+  QUIC 时用 QUIC（显式 `tcp` 报错）；`both` 下显式 `tcp`/`quic` 按指定传输，
+  `auto` 在发送端本机可用 BBR 时直接选 TCP，不可用 BBR 时沿用 QUIC 握手
+  RTT/丢包探测并回退 TCP。
+- 每个会话生成新 token 和独立数据面；续传继续使用 `.part`/`.meta` 和 bitmap。
 - 会话级错误只结束当前传输，server 继续服务下一个会话。客户端断开/控制通道
-  EOF 会取消当前会话。
+  EOF 会取消当前会话，`--stop` 会取消活动会话并等待清理完成。
 - `--stop` 停止接收新会话，取消当前活动会话（若有），清理 socket 后退出；
   被中断的传输保留 `.part`/`.meta`，重跑可续传。外部也可以直接结束前台进程；
   残留 socket 会在下一次 `--control-socket`/`--start` 时自动清理（路径不是
@@ -368,14 +382,14 @@ stderr，stdout 只有摘要行。
 
 ## 5. 多次传输与并发
 
-- **顺序多次 send**：每次启动新的 server，互不影响；也可用 3.7 节的常驻 TCP
-  server 复用同一个进程串行传输。
+- **顺序多次 send**：每次启动新的 server，互不影响；也可用 3.7 节的常驻
+  server（TCP/QUIC）复用同一个进程串行传输。
 - **不同目标并发**：可以并行；每个 server 使用自己的 token 和数据端口，
   需要足够的端口范围和系统资源。常驻 server 本身是串行的，并发传输请使用
   多个一次性 server 或多个常驻实例。
 - **同一目标并发**：会争用 `.qsync.part`/`.qsync.meta`，不要这样做；请串行，
   或改用不同目标路径。`--overwrite` 不是并发锁。
-- 默认仍是一次性 server 模型。常驻模式为可选能力，当前只支持 TCP 和串行
+- 默认仍是一次性 server 模型。常驻模式为可选能力，支持 TCP/QUIC 和串行
   会话；并发的第二个 attach 会立即返回 busy 错误而不排队。
 
 ## 6. 断点续传
@@ -581,7 +595,7 @@ qsync send <source> <user@host:path> [options]
 | `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算，按连接均分 | 64 MiB |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
-| `--server-socket PATH` | 远端常驻 qsync server 的控制 socket；经 SSH `server --attach` 控制，仅 TCP | 无 |
+| `--server-socket PATH` | 远端常驻 qsync server 的控制 socket；经 SSH `server --attach` 控制，支持 TCP/QUIC；服务端传输由启动参数决定 | 无 |
 | `--overwrite` | 覆盖目标或重建残留状态 | false |
 | `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
@@ -599,8 +613,10 @@ qsync send <source> <user@host:path> [options]
 `--protocol quic`（或 `auto` 最终选择 QUIC）不会回退到 SSH TCP 隧道。
 `--data-path socks5` 要求 `--socks5`，强制 TCP、不探测 QUIC；
 `--protocol quic --data-path socks5` 是参数错误；`--socks5` 相关参数只能
-与 `--data-path socks5` 一起使用。`--server-socket` 复用远端常驻 TCP server，
-与 `--protocol quic` 冲突；非默认 server 侧参数不能与它一起使用（见 3.7 节）。
+与 `--data-path socks5` 一起使用。`--server-socket` 复用远端常驻 server，
+支持 `--protocol tcp|quic|auto`；非默认 server 侧参数（含
+`--quic-connections`）不能与它一起使用，实际传输以 `ready` 中服务端提供的
+能力为准（见 3.7 节）。
 `--connect-timeout` 同时控制直连、SSH 隧道本地连接以及 SOCKS5 连接+握手的
 单次尝试超时。
 
@@ -613,9 +629,9 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
   [--port-range A-B] [--quic-connections N] [--quic-udp-buffer SIZE] \
   [--verbose]
 
-# 常驻 TCP 模式
-qsync server --control-socket PATH [--transport tcp] [server options]
-qsync server --start --control-socket PATH [server options]
+# 常驻模式（TCP/QUIC/both）
+qsync server --control-socket PATH [--transport tcp|quic|both] [server options]
+qsync server --start --control-socket PATH [--transport tcp|quic|both] [server options]
 qsync server --stop --control-socket PATH
 ```
 
@@ -624,10 +640,12 @@ qsync server --stop --control-socket PATH
 `--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 也由
 `qsync send` 自动传入，手工执行时才需要显式指定。
 
-`--control-socket` 启动前台常驻 TCP server；`--start` 派生后台常驻进程并在
-就绪后输出 pid/socket；`--stop` 通过控制 socket 停止并清理。常驻模式只支持
-TCP，`--start`/`--stop` 需要免密 SSH 或本机执行；`--attach` 是供
-`qsync send --server-socket` 使用的内部中继命令。
+`--control-socket` 启动前台常驻 server；`--start` 派生后台常驻进程并在
+就绪后输出 pid/socket；`--stop` 通过控制 socket 停止并清理。常驻模式支持
+`--transport tcp|quic|both`（默认 tcp），`--quic-connections` 等 server 侧
+参数在启动时固定；`--start`/`--stop` 需要免密 SSH 或本机执行；`--attach`
+是供 `qsync send --server-socket` 使用的内部中继命令。每次会话的 QUIC
+endpoint 和证书都会重建并在会话结束后释放。
 
 ### 内部常量
 
@@ -650,7 +668,9 @@ TCP，`--start`/`--stop` 需要免密 SSH 或本机执行；`--attach` 是供
 - 常驻 server 的控制入口只监听本机 Unix socket（权限 0600），不新增用户
   鉴权；能访问该 socket 或对应 SSH 账号的用户可提交传输、覆盖目标文件。
   node-agent/外部程序与 SSH 用户应使用同一 UID，不要把 socket 放在共享可写
-  目录。常驻模式只支持 TCP，默认不启用。
+  目录。常驻模式支持 TCP/QUIC，默认 `--transport tcp` 不额外开放 UDP 端口；
+  启用 QUIC 时需要按 3.7 节放行 UDP 数据端口。每个 QUIC 会话使用经 SSH
+  控制信道下发的临时证书指纹 pin，证书随会话销毁。
 - 证书指纹错误或 TLS alert 不会降级到 TCP；UDP 被挡、握手超时才会回退，
   因此需要强制加密时使用 `--protocol quic`，失败即失败。
 - 直连模式下 SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
@@ -673,9 +693,10 @@ TCP，`--start`/`--stop` 需要免密 SSH 或本机执行；`--attach` 是供
   可选用户名/密码；不支持 `UDP ASSOCIATE`、QUIC/UDP；代理不加密，吞吐受
   代理实现和路径限制）。该路径目前只经过 fake SOCKS5 e2e，真实代理和性能
   基准待执行。
-- 常驻 server 只支持 TCP 和串行会话（同一时间一个传输）；并发 attach 立即
-  返回 busy 错误，不排队。不做 QUIC 常驻、控制面用户鉴权、配置热加载或
-  服务管理器；`--start` 的后台日志丢弃，需要日志时使用前台托管。
+- 常驻 server 为串行会话（同一时间一个传输）；并发 attach 立即返回 busy
+  错误，不排队。支持 TCP/QUIC/both，但每次会话独立创建并销毁 QUIC
+  endpoint，不跨会话复用连接或长期持有 endpoint；不做控制面用户鉴权、配置
+  热加载或服务管理器；`--start` 的后台日志丢弃，需要日志时使用前台托管。
 - 显式 `--protocol quic` 的吞吐可能明显低于 TCP：10GE LAN 实测约
   65 MiB/s vs TCP 1100+，新内核 WAN 也低于 TCP+BBR。默认 `auto` 会在
   LAN 和新内核选 TCP；QUIC 主要用于无法启用内核 BBR 的 WAN 发送端，

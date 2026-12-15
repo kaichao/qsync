@@ -77,7 +77,9 @@ TCP+BBR；显式强制 QUIC 的新内核平替需在 Q4 再评估。静态 musl 
 - 不用 QUIC 替代新内核或 LAN 的 TCP。
 - 不做 UDP 打洞、NAT 穿透、中间盒探测或路径自动切换。
 - 不做 0-RTT、会话恢复、连接迁移。
-- 不做传输中途切换、自动重连或常驻 server。
+- 不做传输中途切换、自动重连；常驻 server 的 QUIC 支持见
+  [persistent-server.md](persistent-server.md)（每会话独立 endpoint，不跨
+  会话复用连接）。
 - 不把 QUIC 加密作为 `--encrypt` 的产品语义；`--encrypt` 仍只接受 `off`。
 - 不承诺 10/25/40/100GE WAN；高带宽用户态 QUIC 需单独评估。
 

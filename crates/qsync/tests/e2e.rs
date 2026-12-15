@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufReader, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -1858,6 +1858,19 @@ fn socks5_data_path_reports_proxy_failure() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+fn free_dual_protocol_port() -> u16 {
+    for _ in 0..100 {
+        let udp = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        drop(udp);
+        if let Ok(tcp) = TcpListener::bind(("0.0.0.0", port)) {
+            drop(tcp);
+            return port;
+        }
+    }
+    panic!("could not find a free TCP/UDP port");
+}
+
 fn ping_control_socket(socket: &Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket) else {
         return false;
@@ -1896,6 +1909,10 @@ struct ForegroundServer {
 
 impl ForegroundServer {
     fn start(dir: &Path, socket: &Path, extra: &[&str]) -> Self {
+        Self::start_with_transport(dir, socket, "tcp", extra)
+    }
+
+    fn start_with_transport(dir: &Path, socket: &Path, transport: &str, extra: &[&str]) -> Self {
         let log = dir.join("persistent-server.log");
         let log_file = fs::File::create(&log).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_qsync"));
@@ -1904,7 +1921,7 @@ impl ForegroundServer {
             "--control-socket",
             socket.to_str().unwrap(),
             "--transport",
-            "tcp",
+            transport,
         ]);
         command.args(extra);
         command
@@ -2251,5 +2268,266 @@ fn server_socket_send_reports_missing_control_socket() {
     assert!(stderr.contains("control socket"), "{stderr}");
     assert!(!dest.exists());
 
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn persistent_quic_server_serves_sequential_transfers_and_reuses_port() {
+    let dir = temp_dir();
+    let socket = dir.join("qsync.sock");
+    let fake_ssh = fake_ssh(&dir);
+    let port = free_dual_protocol_port();
+    let range = format!("{port}-{port}");
+    let mut server =
+        ForegroundServer::start_with_transport(&dir, &socket, "quic", &["--port-range", &range]);
+    assert_eq!(
+        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let socket_arg = socket.to_str().unwrap();
+
+    let source_one = dir.join("source-one.bin");
+    let dest_one = dir.join("dest-one.bin");
+    write_pattern(&source_one, 5 * 1024 * 1024 + 1234);
+    let output = send_command(
+        &dir,
+        &source_one,
+        &format!("fake@127.0.0.1:{}", dest_one.display()),
+        &fake_ssh,
+        &["--server-socket", socket_arg, "--protocol", "quic"],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source_one).unwrap(), fs::read(&dest_one).unwrap());
+    assert!(!sidecar(&dest_one, ".qsync.part").exists());
+    assert!(!sidecar(&dest_one, ".qsync.meta").exists());
+    assert!(server.child.try_wait().unwrap().is_none());
+
+    let source_two = dir.join("source-two.bin");
+    let dest_two = dir.join("dest-two.bin");
+    let chunk_size = 4 * 1024 * 1024;
+    write_pattern(&source_two, 9 * 1024 * 1024 + 1234);
+    let data = fs::read(&source_two).unwrap();
+    fs::write(sidecar(&dest_two, ".qsync.part"), &data).unwrap();
+    write_partial_meta(&source_two, &dest_two, chunk_size as u32, &[0, 1]);
+    let output = send_command(
+        &dir,
+        &source_two,
+        &format!("fake@127.0.0.1:{}", dest_two.display()),
+        &fake_ssh,
+        &["--server-socket", socket_arg, "--protocol", "quic"],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&dest_two).unwrap(), data);
+    assert!(!sidecar(&dest_two, ".qsync.part").exists());
+    assert!(!sidecar(&dest_two, ".qsync.meta").exists());
+    assert!(server.child.try_wait().unwrap().is_none());
+
+    // Stop while a QUIC session is waiting for file_info; the worker must
+    // close its endpoint and exit before --stop replies.
+    let mut active = UnixStream::connect(&socket).unwrap();
+    active.write_all(b"attach\n").unwrap();
+    active.flush().unwrap();
+    let mut reader = BufReader::new(active.try_clone().unwrap());
+    let ready = read_message(&mut reader).unwrap().expect("ready message");
+    match ready {
+        ControlMessage::Ready { tcp_port, quic, .. } => {
+            assert!(tcp_port.is_none());
+            let info = quic.expect("quic info");
+            assert_eq!(info.connections, 1);
+            assert_eq!(info.ports, vec![port]);
+        }
+        other => panic!("expected ready, got {other:?}"),
+    }
+    let output = server.stop();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr={stderr}");
+    server.assert_exited();
+    assert!(!socket.exists());
+    let mut buffer = [0u8; 64];
+    assert_eq!(reader.read(&mut buffer).unwrap_or(0), 0);
+    drop(active);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn persistent_both_server_switches_transports_and_releases_quic() {
+    let dir = temp_dir();
+    let socket = dir.join("qsync.sock");
+    let fake_ssh = fake_ssh(&dir);
+    let port = free_dual_protocol_port();
+    let range = format!("{port}-{port}");
+    let mut server =
+        ForegroundServer::start_with_transport(&dir, &socket, "both", &["--port-range", &range]);
+    let socket_arg = socket.to_str().unwrap();
+
+    for (index, protocol) in ["tcp", "quic", "auto"].into_iter().enumerate() {
+        let source = dir.join(format!("source-{index}.bin"));
+        let dest = dir.join(format!("dest-{index}.bin"));
+        write_pattern(&source, 3 * 1024 * 1024 + index + 100);
+        let output = send_command(
+            &dir,
+            &source,
+            &format!("fake@127.0.0.1:{}", dest.display()),
+            &fake_ssh,
+            &["--server-socket", socket_arg, "--protocol", protocol],
+        )
+        .output()
+        .unwrap();
+        let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "protocol={protocol} status={:?}\nstdout={}\nstderr={stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+        assert!(!sidecar(&dest, ".qsync.part").exists());
+        assert!(!sidecar(&dest, ".qsync.meta").exists());
+        assert!(server.child.try_wait().unwrap().is_none());
+    }
+
+    let output = server.stop();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr={stderr}");
+    server.assert_exited();
+    assert!(!socket.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn persistent_quic_start_forwards_quic_options() {
+    let dir = temp_dir();
+    let socket = dir.join("qsync.sock");
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .current_dir(&dir)
+        .args([
+            "server",
+            "--start",
+            "--control-socket",
+            socket.to_str().unwrap(),
+            "--transport",
+            "quic",
+            "--quic-connections",
+            "2",
+            "--quic-udp-buffer",
+            "32MiB",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstderr={stderr}\nstdout={stdout}",
+        output.status
+    );
+    let pid = stdout
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("pid="))
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("no pid in stdout: {stdout}"));
+
+    struct DetachedGuard {
+        pid: i32,
+        socket: PathBuf,
+    }
+    impl Drop for DetachedGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_qsync"))
+                .args([
+                    "server",
+                    "--stop",
+                    "--control-socket",
+                    self.socket.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new("kill")
+                .args(["-9", &self.pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let guard = DetachedGuard {
+        pid,
+        socket: socket.clone(),
+    };
+
+    let fake_ssh = fake_ssh(&dir);
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--server-socket",
+            socket.to_str().unwrap(),
+            "--protocol",
+            "quic",
+        ],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    let mut active = UnixStream::connect(&socket).unwrap();
+    active.write_all(b"attach\n").unwrap();
+    active.flush().unwrap();
+    let mut reader = BufReader::new(active);
+    let ready = read_message(&mut reader).unwrap().expect("ready message");
+    match ready {
+        ControlMessage::Ready { tcp_port, quic, .. } => {
+            assert!(tcp_port.is_none());
+            let info = quic.expect("quic info");
+            assert_eq!(info.connections, 2);
+            assert_eq!(info.ports.len(), 2);
+        }
+        other => panic!("expected ready, got {other:?}"),
+    }
+    drop(reader);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_qsync"))
+        .args([
+            "server",
+            "--stop",
+            "--control-socket",
+            socket.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr={stderr}");
+    assert!(!socket.exists());
+    std::mem::forget(guard);
     fs::remove_dir_all(&dir).unwrap();
 }
