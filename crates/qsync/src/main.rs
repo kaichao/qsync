@@ -1,5 +1,6 @@
 mod cli;
 mod client;
+mod persistent;
 mod quic;
 mod server;
 mod session;

@@ -25,7 +25,10 @@ use crate::cli::{DataPath, SendArgs, ServerTransport, parse_size};
 use crate::quic;
 use crate::session::ControlChannel;
 use crate::socks::{Socks5Auth, Socks5Proxy};
-use crate::ssh::{RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_command};
+use crate::ssh::{
+    RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_attach_command,
+    remote_command,
+};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,7 +52,11 @@ pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
     let socks5 = parse_socks5_config(&args)?;
     let auto_bbr = protocol == Protocol::Auto && args.data_path != DataPath::Ssh && bbr_available();
-    let server_transport = server_transport_for(protocol, auto_bbr, args.data_path);
+    let server_transport = if args.server_socket.is_some() {
+        ServerTransport::Tcp
+    } else {
+        server_transport_for(protocol, auto_bbr, args.data_path)
+    };
     validate_quic_options(&args, server_transport)?;
     validate_memory(&args, server_transport)?;
     let remote = parse_destination(&args.destination)?;
@@ -66,17 +73,20 @@ pub fn run(args: SendArgs) -> Result<()> {
     let file_size = metadata.len();
     let source = SourceIdentity::from_metadata(&metadata)?;
 
-    let command = remote_command(RemoteServerOptions {
-        remote_bin: &args.remote_bin,
-        transport: server_transport,
-        port_range: args.port_range.as_deref(),
-        quic_connections: args.quic_connections,
-        quic_udp_buffer: args.quic_udp_buffer,
-        verbose: args.verbose,
-        checkpoint_bytes: args.checkpoint_bytes,
-        checkpoint_interval: args.checkpoint_interval,
-        idle_timeout: args.idle_timeout,
-    });
+    let command = match &args.server_socket {
+        Some(socket) => remote_attach_command(&args.remote_bin, socket),
+        None => remote_command(RemoteServerOptions {
+            remote_bin: &args.remote_bin,
+            transport: server_transport,
+            port_range: args.port_range.as_deref(),
+            quic_connections: args.quic_connections,
+            quic_udp_buffer: args.quic_udp_buffer,
+            verbose: args.verbose,
+            checkpoint_bytes: args.checkpoint_bytes,
+            checkpoint_interval: args.checkpoint_interval,
+            idle_timeout: args.idle_timeout,
+        }),
+    };
     let mut channel = ControlChannel::spawn(&args.ssh, &remote.ssh_target, &command)?;
 
     let ready = channel.recv(READY_TIMEOUT).map_err(|err| match err {
@@ -459,6 +469,30 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
             "--protocol quic cannot be used with --data-path socks5; SOCKS5 CONNECT supports TCP only"
                 .into(),
         ));
+    }
+    if let Some(socket) = &args.server_socket {
+        if socket.is_empty() {
+            return Err(QsyncError::Config(
+                "--server-socket must not be empty".into(),
+            ));
+        }
+        if protocol == Protocol::Quic {
+            return Err(QsyncError::Config(
+                "--protocol quic cannot be used with --server-socket; persistent qsync server supports TCP only"
+                    .into(),
+            ));
+        }
+        let default_server_knobs = args.port_range.is_none()
+            && args.checkpoint_bytes == qsync_core::config::DEFAULT_CHECKPOINT_BYTES
+            && args.checkpoint_interval
+                == Duration::from_millis(qsync_core::config::DEFAULT_CHECKPOINT_INTERVAL_MS)
+            && args.idle_timeout == Duration::from_secs(60);
+        if !default_server_knobs {
+            return Err(QsyncError::Config(
+                "--port-range, --checkpoint-bytes, --checkpoint-interval and --idle-timeout apply at persistent server startup; do not pass non-default values with --server-socket"
+                    .into(),
+            ));
+        }
     }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
@@ -1408,6 +1442,51 @@ mod tests {
         ]);
         let config = parse_socks5_config(&args).unwrap().unwrap();
         assert!(config.auth.is_some());
+    }
+
+    #[test]
+    fn server_socket_rejects_quic_and_server_side_knobs() {
+        use clap::Parser;
+
+        let parse_send = |extra: &[&str]| {
+            let mut argv = vec![
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--server-socket",
+                "/tmp/qsync.sock",
+            ];
+            argv.extend_from_slice(extra);
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+            let crate::cli::Command::Send(args) = cli.command else {
+                panic!("expected send command");
+            };
+            args
+        };
+
+        assert_eq!(validate_args(&parse_send(&[])).unwrap(), Protocol::Auto);
+
+        let err = validate_args(&parse_send(&["--protocol", "quic"])).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--server-socket"), "{err}");
+
+        for extra in [
+            &["--port-range", "41000-41010"][..],
+            &["--checkpoint-bytes", "32MiB"][..],
+            &["--checkpoint-interval", "500ms"][..],
+            &["--idle-timeout", "30s"][..],
+        ] {
+            let err = validate_args(&parse_send(extra)).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{extra:?}");
+            assert!(err.to_string().contains("--server-socket"), "{err}");
+        }
+
+        let mut empty = parse_send(&[]);
+        empty.server_socket = Some(String::new());
+        let err = validate_args(&empty).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--server-socket"), "{err}");
     }
 
     #[test]

@@ -47,9 +47,11 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 - WAN 优先要求发送端内核 >= 4.9 并启用 BBR；CentOS 7（3.10）无 BBR，
   由 `auto` 选 QUIC，不作为默认 TCP WAN 目标平台。Q4 仍需在目标内核和
   真实 WAN 路径复核。
-- 不做常驻守护进程、Web UI、自动并行度探测或运行时自适应调参。
-- `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；多次 send 使用多个
-  server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
+- 不做服务管理器、Web UI、自动并行度探测或运行时自适应调参。
+- 默认每次 `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；可选常驻
+  TCP server（`--control-socket`/`--start`/`--stop`）通过权限 0600 本机 Unix
+  socket 控制，`send --server-socket` 经 SSH `server --attach` 串行复用，
+  不新增控制面鉴权。不做 QUIC 常驻、并发会话或排队。
 - 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得自定义
   代理数据面。默认直连；`--data-path auto` 在零条直连 TCP 连接成功时回退到
   独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道，`socks5`
@@ -195,6 +197,16 @@ QUIC、不自动回退，控制协议和 server 不变，支持续传。SOCKS5 �
 的 socket。fake SOCKS5 e2e 覆盖传输、续传、认证、参数错误和代理拒绝；
 真实代理与性能基准待执行。设计见 `docs/socks5-data-path.md`。
 
+常驻 TCP server 完成（2026-12-15）：新增 `qsync server --control-socket`
+前台常驻模式、`--start` 后台启动、`--stop` 停止和内部 `--attach` 中继，
+以及 `qsync send --server-socket`。控制入口仅权限 0600 的本机 Unix socket，
+无新增鉴权；TCP-only、串行会话，并发 attach 立即返回 busy，`--stop`
+取消活动会话并保留续传状态；控制协议仍为 v3，一次性 `--stdio` 和默认
+路径不变。fake SSH e2e 覆盖连续传输/续传、单端口复用、busy、stop、start
+清理残留 socket 和缺失 socket 错误；真实 OpenSSH 跨机验证已完成（连续两次
+10 GiB、busy、kill -9 sender/server 续传、stop 中断重启续传、一次性回归）。
+设计见 `docs/persistent-server.md`。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
@@ -224,6 +236,10 @@ M4/M5 已知限制：
   kill -9 续传和吞吐基准待执行。只支持 SOCKS5 TCP `CONNECT`，不做 UDP
   ASSOCIATE/QUIC/UDP；SOCKS5 不加密，代理到数据端口的可达性和出口拥塞控制
   由用户/代理负责。
+- 常驻 TCP server 已通过 fake SSH e2e 和真实 OpenSSH 跨机验证（连续传输/
+  续传、busy、kill -9 sender/server 续传、stop 中断重启续传、一次性回归）；
+  node-agent 托管、多实例和常驻模式性能对比待验证。只支持 TCP 串行会话，
+  不做 QUIC 常驻、并发/排队或控制面用户鉴权；`--start` 后台进程日志丢弃。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
   约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
@@ -297,10 +313,11 @@ python3 -I experiments/scripts/run_m3_resume.py \
   `hard_link` + `unlink`；两者同名同 inode 的崩溃残局必须按“已提交完成”
   清理 `.part`。
 - 已提交 chunk 再次到达时必须幂等：不重写数据，仍回 ACK。
-- `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后退出。
-  不要引入常驻 server、多传输复用或 node-agent 内部协议；node-agent 只提供
-  SSH 入口，不自定义代理数据面。默认数据面直连 qsync server；
-  `--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，
+- 默认 `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后
+  退出。可选常驻 TCP server 仅通过权限 0600 本机 Unix socket 控制，串行
+  会话且不新增控制面鉴权；不要引入 QUIC 常驻、并发会话或 node-agent 内部
+  协议。node-agent 只提供 SSH 入口，不自定义代理数据面。默认数据面直连
+  qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，
   `--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，均不改变控制协议、
   帧格式或恢复语义。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
@@ -361,3 +378,5 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - `experiments/reports/`：实验证据和结论，不是用户指南。
 - 不新增 `install`/`quickstart`/`container`/`faq` 等碎片文档；相关内容并入
   README 或用户指南。
+- `docs/persistent-server.md`：常驻 TCP server 的 CLI、控制 socket、串行
+  会话、安全和待验证项。

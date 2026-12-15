@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 常驻 TCP server：`qsync server --control-socket PATH` 前台监听本机 Unix
+  socket（权限 0600，无新增鉴权），`--start` 后台启动、`--stop` 停止；
+  `qsync send --server-socket PATH` 经 SSH `server --attach` 串行复用同一
+  server 多次传输。每次会话新 token/数据端口并支持续传；并发 attach 立即
+  返回 busy（退出码 4），`--stop` 取消活动会话并保留 `.part`/`.meta`。
+  只支持 TCP 和串行会话，控制协议 v3 和一次性 `qsync server --stdio` 不变。
+  见 `docs/persistent-server.md`。
+
 ## [0.3.0] - 2026-12-14
 
 ### 新增

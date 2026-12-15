@@ -69,6 +69,10 @@ pub struct SendArgs {
     /// Remote qsync executable.
     #[arg(long, default_value = "qsync")]
     pub remote_bin: String,
+    /// Remote Unix socket of a persistent qsync server; send controls the
+    /// transfer through SSH using `qsync server --attach`.
+    #[arg(long)]
+    pub server_socket: Option<String>,
     /// Allow replacing an existing destination or resetting residual state.
     #[arg(long)]
     pub overwrite: bool,
@@ -152,11 +156,37 @@ pub enum DataPath {
     Socks5,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    /// One-shot transfer over stdin/stdout, started by `qsync send`.
+    Stdio,
+    /// Foreground persistent server listening on a Unix control socket.
+    Serve,
+    /// Detached persistent server launcher (`--start`).
+    Start,
+    /// Stop a running persistent server (`--stop`).
+    Stop,
+    /// Internal stdio-to-Unix-socket relay (`--attach`).
+    Attach,
+}
+
 #[derive(Debug, clap::Args)]
 pub struct ServerArgs {
     /// Use stdin/stdout as the JSON Lines control channel.
     #[arg(long)]
     pub stdio: bool,
+    /// Unix socket used by the persistent multi-transfer server.
+    #[arg(long)]
+    pub control_socket: Option<PathBuf>,
+    /// Start a detached persistent server and wait until it is ready.
+    #[arg(long)]
+    pub start: bool,
+    /// Stop a running persistent server.
+    #[arg(long)]
+    pub stop: bool,
+    /// Internal stdio-to-socket relay used by `qsync send --server-socket`.
+    #[arg(long, hide = true)]
+    pub attach: bool,
     /// Data-plane transport to serve.
     #[arg(long, value_enum, default_value = "tcp")]
     pub transport: ServerTransport,
@@ -181,6 +211,66 @@ pub struct ServerArgs {
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
+}
+
+impl ServerArgs {
+    /// Resolve the server mode and reject conflicting CLI options.
+    pub fn mode(&self) -> std::result::Result<ServerMode, qsync_core::QsyncError> {
+        use qsync_core::QsyncError;
+
+        if self.stdio {
+            if self.control_socket.is_some() || self.start || self.stop || self.attach {
+                return Err(QsyncError::Config(
+                    "--stdio cannot be combined with --control-socket, --start, --stop or --attach"
+                        .into(),
+                ));
+            }
+            return Ok(ServerMode::Stdio);
+        }
+
+        let Some(socket) = &self.control_socket else {
+            if self.start || self.stop || self.attach {
+                return Err(QsyncError::Config(
+                    "--start, --stop and --attach require --control-socket".into(),
+                ));
+            }
+            return Err(QsyncError::Config(
+                "qsync server must be started with --stdio or --control-socket".into(),
+            ));
+        };
+        if socket.as_os_str().is_empty() {
+            return Err(QsyncError::Config(
+                "--control-socket must not be empty".into(),
+            ));
+        }
+        if self.start && self.stop {
+            return Err(QsyncError::Config(
+                "--start and --stop cannot be combined".into(),
+            ));
+        }
+        if self.attach && (self.start || self.stop) {
+            return Err(QsyncError::Config(
+                "--attach cannot be combined with --start or --stop".into(),
+            ));
+        }
+        let mode = if self.attach {
+            ServerMode::Attach
+        } else if self.start {
+            ServerMode::Start
+        } else if self.stop {
+            ServerMode::Stop
+        } else {
+            ServerMode::Serve
+        };
+        if matches!(mode, ServerMode::Serve | ServerMode::Start)
+            && self.transport != ServerTransport::Tcp
+        {
+            return Err(QsyncError::Config(
+                "persistent qsync server supports --transport tcp only".into(),
+            ));
+        }
+        Ok(mode)
+    }
 }
 
 fn parse_chunk_size(input: &str) -> std::result::Result<u32, String> {
@@ -546,6 +636,74 @@ mod tests {
                 "9",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn server_modes_validate_persistent_options() {
+        let parse_server = |args: &[&str]| {
+            let mut argv = vec!["qsync", "server"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            match cli.command {
+                Command::Server(args) => args,
+                _ => panic!("expected server command"),
+            }
+        };
+
+        assert_eq!(
+            parse_server(&["--stdio"]).mode().unwrap(),
+            ServerMode::Stdio
+        );
+        assert_eq!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock"])
+                .mode()
+                .unwrap(),
+            ServerMode::Serve
+        );
+        assert_eq!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--start"])
+                .mode()
+                .unwrap(),
+            ServerMode::Start
+        );
+        assert_eq!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--stop"])
+                .mode()
+                .unwrap(),
+            ServerMode::Stop
+        );
+        assert_eq!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--attach"])
+                .mode()
+                .unwrap(),
+            ServerMode::Attach
+        );
+
+        assert!(parse_server(&[]).mode().is_err());
+        assert!(
+            parse_server(&["--stdio", "--control-socket", "/tmp/qsync.sock"])
+                .mode()
+                .is_err()
+        );
+        assert!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--start", "--stop"])
+                .mode()
+                .is_err()
+        );
+        assert!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--attach", "--start"])
+                .mode()
+                .is_err()
+        );
+        assert!(parse_server(&["--start"]).mode().is_err());
+        assert!(
+            Cli::try_parse_from(["qsync", "server", "--control-socket", "", "--stop"]).is_err()
+        );
+        assert!(
+            parse_server(&["--control-socket", "/tmp/qsync.sock", "--transport", "quic"])
+                .mode()
+                .is_err()
         );
     }
 }

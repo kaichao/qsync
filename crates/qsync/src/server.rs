@@ -1,6 +1,6 @@
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::mem;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::TcpListener;
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,23 +10,27 @@ use std::thread;
 use std::time::Duration;
 
 use qsync_core::protocol::control::{
-    ControlMessage, PROTOCOL_VERSION, QuicInfo, ResultStatus, Transport, random_token,
+    ControlMessage, PROTOCOL_VERSION, QuicInfo, ResultStatus, TOKEN_BYTES, Transport, random_token,
     read_message, write_message,
 };
 use qsync_core::transfer::DataStream;
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{ServerArgs, ServerTransport};
+use crate::cli::{ServerArgs, ServerMode, ServerTransport};
 use crate::quic::{QuicServer, QuicSession, QuicShard};
 
 pub fn run(args: ServerArgs) -> Result<()> {
-    if !args.stdio {
-        return Err(QsyncError::Config(
-            "qsync server must be started with --stdio".into(),
-        ));
+    match args.mode()? {
+        ServerMode::Stdio => run_stdio(args),
+        ServerMode::Serve => crate::persistent::serve(args),
+        ServerMode::Start => crate::persistent::start(args),
+        ServerMode::Stop => crate::persistent::stop(&args),
+        ServerMode::Attach => crate::persistent::attach(&args),
     }
+}
 
+fn run_stdio(args: ServerArgs) -> Result<()> {
     let token = random_token()?;
     let mut output = BufWriter::new(std::io::stdout().lock());
 
@@ -100,7 +104,8 @@ pub fn run(args: ServerArgs) -> Result<()> {
         connections: server.connections() as u8,
     });
 
-    let control = ControlReader::spawn()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let control = ControlReader::spawn(std::io::stdin(), Arc::clone(&cancel))?;
     write_message(
         &mut output,
         &ControlMessage::Ready {
@@ -145,7 +150,29 @@ pub fn run(args: ServerArgs) -> Result<()> {
         None
     };
 
-    let file_info = control.recv_or_error(Duration::from_secs(30), &mut output)?;
+    serve_after_ready(
+        &args,
+        &control,
+        &mut output,
+        token,
+        listener,
+        quic.as_ref(),
+        accept_rx.as_ref(),
+    )
+}
+
+/// Handle one transfer after the server has sent `Ready`. Shared by the
+/// one-shot stdio server and the persistent TCP server.
+pub(crate) fn serve_after_ready<W: Write>(
+    args: &ServerArgs,
+    control: &ControlReader,
+    output: &mut W,
+    token: [u8; TOKEN_BYTES],
+    listener: Option<TcpListener>,
+    quic: Option<&QuicServer>,
+    accept_rx: Option<&MpscReceiver<Result<QuicShard>>>,
+) -> Result<()> {
+    let file_info = control.recv_or_error(Duration::from_secs(30), output)?;
     let ControlMessage::FileInfo {
         transport,
         dest_path,
@@ -158,18 +185,18 @@ pub fn run(args: ServerArgs) -> Result<()> {
     } = file_info
     else {
         let err = QsyncError::Protocol("expected file_info".into());
-        send_error(&mut output, &err);
+        send_error(output, &err);
         return Err(err);
     };
     let transport = match transport {
         Transport::Tcp if listener.is_none() => {
             let err = QsyncError::Protocol("tcp transport was not offered by this server".into());
-            send_error(&mut output, &err);
+            send_error(output, &err);
             return Err(err);
         }
         Transport::Quic if quic.is_none() => {
             let err = QsyncError::Protocol("quic transport was not offered by this server".into());
-            send_error(&mut output, &err);
+            send_error(output, &err);
             return Err(err);
         }
         other => other,
@@ -199,7 +226,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
     }) {
         Ok(receiver) => receiver,
         Err(err) => {
-            send_error(&mut output, &err);
+            send_error(output, &err);
             return Err(err);
         }
     };
@@ -212,7 +239,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
         "prepared receiver"
     );
     write_message(
-        &mut output,
+        output,
         &ControlMessage::Config {
             transfer_id: hex::encode(config.transfer_id),
             chunk_size: config.chunk_size,
@@ -223,7 +250,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
     .map_err(control_io)?;
 
     if transport == Transport::Tcp {
-        if let Some(quic) = &quic {
+        if let Some(quic) = quic {
             quic.close();
         }
     }
@@ -240,19 +267,14 @@ pub fn run(args: ServerArgs) -> Result<()> {
             drop(listener);
             if receiver.is_complete() {
                 // The client skips the data plane when the bitmap is complete.
-                if let Some(quic) = &quic {
+                if let Some(quic) = quic {
                     quic.close();
                 }
                 receiver.run_streams_with_cancel(Vec::new(), control.cancel())
             } else {
                 let cancel = control.cancel();
-                match accept_quic_session(
-                    quic.as_ref(),
-                    accept_rx.as_ref(),
-                    args.quic_connections,
-                    parallel,
-                    &cancel,
-                ) {
+                match accept_quic_session(quic, accept_rx, args.quic_connections, parallel, &cancel)
+                {
                     Ok((accepted, streams)) => {
                         session = Some(accepted);
                         receiver.run_streams_with_cancel(streams, cancel)
@@ -265,7 +287,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
     let run_stats = match run_stats {
         Ok(stats) => stats,
         Err(err) => {
-            send_error(&mut output, &err);
+            send_error(output, &err);
             return Err(err);
         }
     };
@@ -275,17 +297,17 @@ pub fn run(args: ServerArgs) -> Result<()> {
         "data phase complete"
     );
 
-    let finish_message = control.recv_or_error(Duration::from_secs(60), &mut output)?;
+    let finish_message = control.recv_or_error(Duration::from_secs(60), output)?;
     if !matches!(finish_message, ControlMessage::Finish) {
         let err = QsyncError::Protocol("expected finish".into());
-        send_error(&mut output, &err);
+        send_error(output, &err);
         return Err(err);
     }
 
     let finish_stats = match receiver.finish() {
         Ok(stats) => stats,
         Err(err) => {
-            send_error(&mut output, &err);
+            send_error(output, &err);
             return Err(err);
         }
     };
@@ -294,7 +316,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
         .as_millis()
         .min(u64::MAX as u128) as u64;
     write_message(
-        &mut output,
+        output,
         &ControlMessage::Result {
             status: ResultStatus::Ok,
             bytes_sent: finish_stats.bytes_received,
@@ -304,7 +326,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
     .map_err(control_io)?;
     output
         .flush()
-        .map_err(|err| QsyncError::Ssh(format!("flush control stdout: {err}")))?;
+        .map_err(|err| QsyncError::Ssh(format!("flush control channel: {err}")))?;
 
     tracing::info!(
         dest = %receiver.dest_path().display(),
@@ -371,20 +393,22 @@ impl Drop for EndpointGuard<'_> {
     }
 }
 
-struct ControlReader {
+pub(crate) struct ControlReader {
     rx: MpscReceiver<Result<ControlMessage>>,
     cancel: Arc<AtomicBool>,
 }
 
 impl ControlReader {
-    fn spawn() -> Result<Self> {
+    pub(crate) fn spawn<R>(input: R, cancel: Arc<AtomicBool>) -> Result<Self>
+    where
+        R: Read + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         thread::Builder::new()
             .name("qsync-control".into())
             .spawn(move || {
-                let mut input = BufReader::new(std::io::stdin());
+                let mut input = BufReader::new(input);
                 loop {
                     match read_message(&mut input) {
                         Ok(Some(message)) => {
@@ -395,7 +419,7 @@ impl ControlReader {
                         Ok(None) => {
                             thread_cancel.store(true, Ordering::SeqCst);
                             let _ = tx.send(Err(QsyncError::DataConnection(
-                                "control stdin closed".into(),
+                                "control channel closed".into(),
                             )));
                             break;
                         }
@@ -439,14 +463,14 @@ impl ControlReader {
     }
 }
 
-fn control_io(err: QsyncError) -> QsyncError {
+pub(crate) fn control_io(err: QsyncError) -> QsyncError {
     match err {
         QsyncError::Io(err) => QsyncError::DataConnection(format!("control channel: {err}")),
         other => other,
     }
 }
 
-fn send_error(output: &mut impl Write, err: &QsyncError) {
+pub(crate) fn send_error(output: &mut impl Write, err: &QsyncError) {
     let message = ControlMessage::Error {
         code: err.code().as_u32(),
         message: err.to_string(),
@@ -455,7 +479,7 @@ fn send_error(output: &mut impl Write, err: &QsyncError) {
     let _ = output.flush();
 }
 
-fn bind_listener(port_range: Option<&str>) -> Result<TcpListener> {
+pub(crate) fn bind_listener(port_range: Option<&str>) -> Result<TcpListener> {
     let ports: Vec<u16> = match port_range {
         Some(range) => {
             let (start, end) = parse_port_range(range)?;
@@ -479,7 +503,7 @@ fn bind_listener(port_range: Option<&str>) -> Result<TcpListener> {
     if ipv6_unavailable {
         tracing::debug!("IPv6 unavailable, listening on IPv4 only");
         for &port in &ports {
-            match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            match bind_ipv4(port) {
                 Ok(listener) => return Ok(listener),
                 Err(err) => last_error = Some(err),
             }
@@ -498,15 +522,29 @@ fn bind_listener(port_range: Option<&str>) -> Result<TcpListener> {
 }
 
 /// Bind an IPv6 wildcard socket with `IPV6_V6ONLY` cleared, so one listener
-/// accepts both IPv4 and IPv6 data connections.
+/// accepts both IPv4 and IPv6 data connections. `SO_REUSEADDR` lets the
+/// persistent server reuse a port range immediately after a session closes.
 fn bind_dual_stack(port: u16) -> io::Result<TcpListener> {
     // SAFETY: the socket is owned by this function until `from_raw_fd`
     // succeeds; every early return closes it. `sockaddr_in6` and the
-    // `setsockopt` value pointer are valid for their stated lengths.
+    // `setsockopt` value pointers are valid for their stated lengths.
     unsafe {
         let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, libc::IPPROTO_TCP);
         if fd < 0 {
             return Err(io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const libc::c_int as *const libc::c_void,
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
         }
         let v6only: libc::c_int = 0;
         if libc::setsockopt(
@@ -532,6 +570,53 @@ fn bind_dual_stack(port: u16) -> io::Result<TcpListener> {
             fd,
             &addr as *const libc::sockaddr_in6 as *const libc::sockaddr,
             mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::listen(fd, 128) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
+    }
+}
+
+fn bind_ipv4(port: u16) -> io::Result<TcpListener> {
+    // SAFETY: the socket is owned by this function until `from_raw_fd`
+    // succeeds; every early return closes it. `sockaddr_in` and the
+    // `setsockopt` value pointer are valid for their stated lengths.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const libc::c_int as *const libc::c_void,
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        if libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         ) < 0
         {
             let err = io::Error::last_os_error();
@@ -573,7 +658,7 @@ fn parse_port_range(range: &str) -> Result<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpStream;
+    use std::net::{Ipv4Addr, TcpStream};
 
     #[test]
     fn parses_port_ranges() {

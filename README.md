@@ -23,8 +23,10 @@ D3 发布验证完成（2026-12-14）：10GE LAN 新内核接收端 10 GiB N=8 �
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。
-`qsync send` 通过 SSH 启动一次性的 `qsync server`，传输结束后 server 退出；
-多次 send 对应多个 SSH 会话和多个 server 进程。
+默认 `qsync send` 通过 SSH 启动一次性的 `qsync server`，传输结束后 server
+退出；多次 send 对应多个 SSH 会话和多个 server 进程。可选常驻 TCP server
+通过本机 Unix socket 串行复用多次传输，见
+[常驻 TCP server](docs/persistent-server.md)。
 
 ## 安装
 
@@ -86,6 +88,7 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 
 - [用户指南](docs/user-guide.md)：容器部署、传输、续传、防火墙/NAT、故障排查。
 - [路线图与决策记录](docs/roadmap.md)：当前缺口、M6 计划、功能取舍。
+- [常驻 TCP server](docs/persistent-server.md)：控制 socket、串行会话和安全边界。
 - [完整文档索引](docs/README.md)：阅读顺序、文档分工和实验报告。
 - [v0.1 实现规格](docs/v0.1-implementation-spec.md)：协议、CLI、meta/checkpoint。
 - [项目目录规划](docs/project-layout.md)：目录边界和多阶段原型规则。

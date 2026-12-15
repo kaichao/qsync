@@ -252,6 +252,16 @@ pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
     command
 }
 
+/// Build the remote command that relays control messages from SSH stdio to a
+/// persistent server's local Unix socket.
+pub fn remote_attach_command(remote_bin: &str, socket: &str) -> String {
+    format!(
+        "{} server --attach --control-socket {}",
+        shell_escape(remote_bin),
+        shell_escape(socket)
+    )
+}
+
 fn format_duration(duration: Duration) -> String {
     format!("{}ms", duration.as_millis())
 }
@@ -311,6 +321,14 @@ mod tests {
         assert_eq!(
             command,
             "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --quic-connections '1' --quic-udp-buffer '67108864B' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
+        );
+    }
+
+    #[test]
+    fn builds_remote_attach_command_with_escaped_socket() {
+        assert_eq!(
+            remote_attach_command("/opt/q sync/qsync", "/run/q sync.sock"),
+            "'/opt/q sync/qsync' server --attach --control-socket '/run/q sync.sock'"
         );
     }
 

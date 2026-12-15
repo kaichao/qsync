@@ -31,7 +31,11 @@
 > 验证待执行。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 > `--data-path socks5` + `--socks5`，外部 SOCKS5 `CONNECT`（可选 RFC 1929
 > 认证），强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能
-> 基准待执行。
+> 基准待执行。常驻 TCP server 实现完成（2026-12-15）：`qsync server
+> --control-socket/--start/--stop` 与 `qsync send --server-socket`，Unix
+> socket 控制入口、无新增鉴权、TCP 串行会话，控制协议 v3 不变；fake SSH
+> e2e 通过，真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证
+> 完成。设计见 `docs/persistent-server.md`。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -107,9 +111,12 @@ qsync send
 - **多次 `qsync send` = 多次 SSH 会话 = 多个一次性 server 进程**。不同目标
   可以并发；同一目标会争用 `.qsync.part`/`.qsync.meta`，应串行或改用不同
   目标路径。
-- v0.1 **不实现常驻 qsync server**，也不支持“先预启动一个 server，再让多个
-  send 复用”。server 启动成本相对于 10 GiB 传输可以忽略，常驻复用会引入
-  多传输状态、隔离和配额问题，不值得。
+- 默认仍是一次性 server；2026-12-15 起新增可选的常驻 TCP server：
+  `qsync server --control-socket`/`--start`/`--stop` 通过权限 0600 的本机
+  Unix socket 控制，`qsync send --server-socket` 经 SSH `server --attach`
+  串行复用同一进程，不新增控制面鉴权、不改变控制协议，见
+  [persistent-server.md](persistent-server.md)。QUIC 常驻、并发会话和排队
+  不在当前范围内。
 - v0.1 **不实现 `qsync receive`**。node-agent 内置 sshd 已经覆盖“节点没有
   宿主 sshd”的场景；只有完全不允许 SSH 时，才需要独立的直连接收模式。
 
@@ -158,6 +165,11 @@ qsync send
    `--socks5`（可选 `--socks5-user`/`--socks5-password`），通过外部 SOCKS5
    代理的 TCP `CONNECT` 传输数据；强制 TCP、不探测/回退 QUIC，控制协议和
    server 不变。设计见 [socks5-data-path.md](socks5-data-path.md)。
+5. **常驻 server / 多次传输复用**（已解决 2026-12-15，TCP 串行）：
+   `--control-socket`/`--start`/`--stop` 与 `qsync send --server-socket`，
+   控制入口为权限 0600 的本机 Unix socket，不新增鉴权；会话串行、busy 立即
+   报错，`--stop` 取消活动会话并保留续传状态。设计见
+   [persistent-server.md](persistent-server.md)。
 
 ### 不属于缺口的明确边界
 
@@ -245,6 +257,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--data-path auto\|direct\|ssh\|socks5` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制 SSH 隧道；`socks5` 强制外部 SOCKS5 TCP 代理；`ssh`/`socks5` 只支持 TCP | auto | client |
 | `--socks5 HOST:PORT` | 外部 SOCKS5 代理地址；仅配合 `--data-path socks5` | 无 | client |
 | `--socks5-user USER` / `--socks5-password PASSWORD` | 可选 RFC 1929 认证；必须成对，长度 1～255 字节 | 无 | client |
+| `--server-socket PATH` | 远端常驻 TCP server 的 Unix socket；与 `--protocol quic` 冲突，非默认 server 侧参数不能传入 | 无 | client |
 | `--verbose` | 详细日志 | false | 双端 |
 
 约定：
@@ -264,6 +277,10 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 - `--data-path socks5` 要求 `--socks5`；与 `--protocol quic` 组合是参数
   错误；`--socks5*` 参数只能与 `--data-path socks5` 一起使用；该路径强制
   TCP、不探测 QUIC、不回退 SSH 隧道。
+- `qsync server --control-socket PATH` 为前台常驻 TCP server，
+  `--start`/`--stop` 通过控制信道启停，`--attach` 是内部中继；
+  `qsync send --server-socket PATH` 复用该 server，只支持 TCP 和串行会话，
+  server 侧参数由常驻进程启动时固定。
 
 ### 5.2 内存预算
 
@@ -313,7 +330,8 @@ required > budget => 退出码 2
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
 | QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2/Q3 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
 | 目录/多文件/增量/压缩/去重 | 不做 | 需要 manifest 层，超出单文件目标 |
-| 守护进程/Web UI/配置文件 | 不做 | 与一次性 SSH 启动模型冲突 |
+| 常驻 server（多次传输） | TCP 串行已实现（2026-12-15） | `--control-socket`/`--start`/`--stop` + `send --server-socket`，权限 0600 本机 Unix socket、无新增鉴权；不做 QUIC 常驻、并发/排队或服务管理器 |
+| 守护进程/Web UI/配置文件 | 不做 | 与一次性/最小常驻模型冲突；常驻仅提供控制 socket 能力 |
 | deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
 | `--json`/`--quiet` | 条件做 | 自动化场景需要时再加 |
 | 速率限制/多源/拉取模式 | 不做 | 非 v0.1 目标 |
@@ -448,6 +466,14 @@ required > budget => 退出码 2
   `CONNECT` 建立数据连接；强制 TCP、不探测 QUIC、不自动回退；SOCKS5
   不加密且性能受代理和其出口拥塞控制限制，仅定位为可达性/统一代理出口。
   设计见 [socks5-data-path.md](socks5-data-path.md)。
+- **2026-12-15**：新增常驻 TCP server（`server --control-socket`/
+  `--start`/`--stop`、`send --server-socket`），本机 Unix socket 权限 0600，
+  无新增控制面鉴权；串行会话、并发 attach 立即 busy、`--stop` 取消活动
+  会话并保留续传状态；控制协议仍为 v3，一次性 `--stdio` 行为和默认路径
+  不变。QUIC 常驻和并发会话不在首版范围。真实 OpenSSH 跨机 10 GiB 验证
+  完成（2026-12-15）：--start/--stop、连续传输、busy、kill -9 sender/server
+  续传、stop 中断重启续传和一次性回归全部通过。设计见
+  [persistent-server.md](persistent-server.md)。
 - **2026-12-15**：P6（W2）主 A/B 完成并停止。统一受控原型 harness
   在 10G WAN 10 GiB N=1/4/8、repeat 3 交错下：quinn 0.11.12 BBRv1
   中位数 122.1/281.8/343.0 MiB/s；noq 1.7.0 BBRv3 为
