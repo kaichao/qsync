@@ -36,7 +36,8 @@ sender 容器                                receiver
 
 - **控制面**：`qsync send` 通过 SSH 启动远端
   `qsync server --stdio`，交换 `ready`/`file_info`/`config`/`finish`/`result`。
-- **数据面**：独立 TCP 连接，传输帧、BLAKE3 校验、ACK 和 checkpoint。
+- **数据面**：独立 TCP 连接，传输帧、BLAKE3 校验、ACK 和 checkpoint；默认
+  直连，也可经 SSH TCP 隧道或外部 SOCKS5 代理（仅 TCP）。
 - **server 生命周期**：每次 `qsync send` 显式启动一个一次性的
   `qsync server`；本次传输结束后退出。server 启动由 qsync 负责，不交给
   node-agent 代管。从协议顺序看，server 先启动并返回 `ready`，之后才建立数据
@@ -132,7 +133,8 @@ QUIC 监听并做探测，因此建议同一端口段同时放行 TCP 和 UDP；
 `--protocol tcp` 只需 TCP，显式 `--protocol quic` 只需 UDP。
 `--quic-connections N` 要求范围至少包含 N 个 UDP 端口，否则参数错误。
 如果经过 NAT 或容器端口映射，还要把该范围映射到 receiver。qsync 不做
-NAT 穿透，也不做反向连接；只允许 SSH 可通过时使用下一节的 SSH 数据通道。
+NAT 穿透，也不做反向连接；只允许 SSH 可通过时使用下一节的 SSH 数据通道，
+需要统一代理出口时使用 3.6 节的 SOCKS5 数据通道。
 
 ### 3.5 SSH 数据通道（防火墙/NAT/ProxyJump 兜底）
 
@@ -143,6 +145,7 @@ NAT 穿透，也不做反向连接；只允许 SSH 可通过时使用下一节�
 | `auto`（默认） | TCP 时先直连；若**没有任何一条**直连数据连接建立成功，再回退到 SSH TCP 隧道。QUIC 不隧道 |
 | `direct` | 只允许直连，保持旧行为 |
 | `ssh` | 强制 TCP 数据面，直接建立 SSH TCP 隧道；不尝试直连，不探测 QUIC |
+| `socks5` | 强制 TCP 数据面，所有数据连接经外部 SOCKS5 代理；见 3.6 节 |
 
 ```bash
 qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
@@ -161,12 +164,54 @@ qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
 - 隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连，只作为可达性保底。
   隧道内的 TCP 数据由 SSH 加密；直连 TCP 仍是明文，QUIC 仍使用 TLS。
 
-### 3.6 目标路径
+### 3.6 SOCKS5 数据通道（外部代理）
+
+需要统一代理出口时，可让 TCP 数据连接通过外部 SOCKS5 代理：
+
+```bash
+qsync send /data/source.bin node01:/data/dest.bin \
+  --data-path socks5 --socks5 127.0.0.1:1080
+```
+
+代理需要用户名/密码认证时：
+
+```bash
+qsync send /data/source.bin node01:/data/dest.bin \
+  --data-path socks5 --socks5 127.0.0.1:1080 \
+  --socks5-user alice --socks5-password secret
+```
+
+- `--socks5 HOST:PORT`（IPv6 写成 `[addr]:port`）指定外部代理；qsync 不启动
+  或回收代理进程。
+- `--data-path socks5` 强制 TCP 数据面：不尝试直连、不探测 QUIC、不回退
+  SSH 隧道；server 以 `--transport tcp` 启动。`--protocol quic` 与
+  `--data-path socks5` 组合是参数错误（退出码 2）。
+- 每条 `--parallel` 数据连接都执行一次 SOCKS5 TCP `CONNECT`。目标 host 是
+  IP 字面量时发送 IPv4/IPv6 地址；否则作为域名交给代理解析，因此代理必须
+  能解析并访问接收端 host 的 `ready.tcp_port`。
+- `--socks5-user` 和 `--socks5-password` 必须成对提供，长度 1～255 字节；
+  `--socks5` 相关参数只能与 `--data-path socks5` 一起使用。
+- `--connect-timeout` 约束单条连接的代理 TCP 建连和 SOCKS5 握手；失败返回
+  数据连接错误（退出码 4），错误文本包含 SOCKS 应答描述，认证失败会提示
+  对应参数。部分连接建立后失败时重跑命令按 `.part`/`.meta` 续传。
+- 性能：SOCKS5 不改变 qsync 帧/校验/checkpoint 开销，但端到端变为“发送端
+  →代理→接收端”两段 TCP 加用户态转发。代理在本机时额外延迟较小，但吞吐
+  受代理 CPU/线程/拷贝限制；代理在远端时路径更长、不确定性更高。发送端的
+  BBR 只作用于发送端到代理的 socket，代理出口的拥塞控制由其自身/宿主机
+  决定；若出口在丢包 WAN 上使用 CUBIC，吞吐可能明显下降。该路径定位为
+  可达性/统一代理出口保底，不适合 100GE/200GE 线速目标。
+- 安全：SOCKS5 不加密，发送端到代理的 TCP 数据（含 token 和文件内容）为
+  明文；代理不在本机时应使用 VPN/受控隧道或改用加密路径。`--socks5-password`
+  会出现在命令行参数中，注意进程可见性。
+- 只支持 SOCKS5 TCP `CONNECT`；不支持 `UDP ASSOCIATE`、QUIC/UDP、SOCKS4
+  或 HTTP CONNECT。
+
+### 3.7 目标路径
 
 目标是**文件路径**，不能是目录或以 `/` 结尾。目标父目录必须存在且可写，
 qsync 不自动创建目录。目标、`.qsync.part`、`.qsync.meta` 不能是符号链接。
 
-### 3.7 IPv6
+### 3.8 IPv6
 
 数据监听是双栈的，IPv4 和 IPv6 使用同一端口。IPv6 字面量必须加方括号：
 
@@ -199,7 +244,8 @@ docker run --rm \
 - `node01` 的 SSH 端点允许执行
   `/usr/local/bin/qsync server --stdio`；
 - `41000-41010` 从 sender 可达；若只允许 SSH，使用 `--data-path ssh`
-  （需 sshd 允许 TCP 转发）。
+  （需 sshd 允许 TCP 转发）；若必须经统一出口代理，使用 3.6 节的
+  `--data-path socks5`。
 
 如果 receiver 是同一 Docker network 中的 node-agent 容器，可以直接使用
 服务名；如果 SSH 端口映射到宿主机，使用 `~/.ssh/config` 的 `Host/Port`。
@@ -226,7 +272,8 @@ server 只服务本次传输，完成后退出。计算框架只需要保证：
 1. SSH 端点可登录；
 2. `qsync` 可执行（或在 `--remote-bin` 指定路径）；
 3. 目标目录可写；
-4. 数据端口段从 sender 可达。
+4. 数据端口段从 sender 可达；仅使用 SSH 隧道时需允许 TCP 端口转发，
+   使用 SOCKS5 时需代理可达接收端数据端口。
 
 ### 4.4 进度输出
 
@@ -311,22 +358,26 @@ NAT/容器场景：
 - DNAT/端口映射必须覆盖数据端口段；`auto`/`both` 和 QUIC 还需放行 UDP；
 - 只映射 SSH 端口时，直连模式的数据连接会失败；可显式使用
   `--data-path ssh`，或保留默认 `auto` 在直连失败后回退 SSH TCP 隧道；
+  若存在统一出口 SOCKS5 代理，可使用 `--data-path socks5 --socks5 ...`；
 - node-agent 不应自定义代理数据面；默认数据连接直连 qsync server，
-  `--data-path ssh` 仅使用 sshd/OpenSSH 的 TCP 端口转发；
+  `--data-path ssh` 仅使用 sshd/OpenSSH 的 TCP 端口转发，
+  `--data-path socks5` 只使用外部 SOCKS5 代理的 TCP `CONNECT`；
 - 云安全组、物理防火墙和容器网络策略都要放行该范围。
 
 qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。仅 SSH 可达时可使用
-`--data-path ssh`（需要目标 sshd 允许 `AllowTcpForwarding`）；其他不可信
-网络应使用 VPN 或受控隧道承载整个连接，而不是只加密 SSH 控制面。
+`--data-path ssh`（需要目标 sshd 允许 `AllowTcpForwarding`）；需要统一
+代理出口时可使用 `--data-path socks5`（代理需能访问接收端数据端口，且
+SOCKS5 不加密）；其他不可信网络应使用 VPN 或受控隧道承载整个连接，而不是
+只加密 SSH 控制面。
 
 ## 8. 退出码与故障排查
 
 | 退出码 | 含义 | 常见处理 |
 |---:|---|---|
 | 0 | 成功 | 校验目标 SHA-256、确认无 sidecar 残留 |
-| 2 | 参数/用法错误 | 检查 `--parallel`、`--chunk-size`、`--port-range`、`--data-path` |
+| 2 | 参数/用法错误 | 检查 `--parallel`、`--chunk-size`、`--port-range`、`--data-path`、`--socks5*` |
 | 3 | SSH/启动失败 | 检查 `ssh -o BatchMode=yes host true`、key、`--remote-bin` |
-| 4 | 数据连接失败/中断 | 检查数据端口段、防火墙/NAT、端口范围；SSH 隧道模式检查 `AllowTcpForwarding` |
+| 4 | 数据连接失败/中断 | 检查数据端口段、防火墙/NAT、端口范围；SSH 隧道模式检查 `AllowTcpForwarding`；SOCKS5 模式检查代理地址、认证和代理到数据端口的可达性 |
 | 5 | 目标/文件系统/权限/空间 | 检查目标是否存在、父目录权限、磁盘空间 |
 | 6 | 校验/协议错误 | 重跑；持续出现时保留日志和 meta |
 | 7 | 源文件变化 | 确保源文件稳定后重跑 |
@@ -339,7 +390,9 @@ qsync 不会自动穿透 NAT、不会打洞、不会建立反向连接。仅 SSH
 
 - **SSH 成功但数据连接失败**：通常是数据端口段未放行，或 NAT 只映射了 SSH。
   可用 `--data-path ssh` 显式走 SSH TCP 隧道（或默认 `auto` 自动回退）；
-  若提示 `AllowTcpForwarding`，检查目标 sshd 是否禁用端口转发。
+  若提示 `AllowTcpForwarding`，检查目标 sshd 是否禁用端口转发。若使用
+  `--data-path socks5`，检查 SOCKS5 代理是否可达、认证参数是否正确，以及
+  代理能否连接接收端的 `ready.tcp_port`。
 - **`qsync: remote qsync exited with ...`**：远端 `qsync` 不存在、不可执行，
   或 `--remote-bin` 路径错误。
 - **目标已存在**：默认不覆盖；确认后加 `--overwrite`。
@@ -381,6 +434,12 @@ checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等�
 QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
 提交，吞吐明显下降。TCP 和磁盘目标已实测无回退，见
 [M9 Q5 报告](../experiments/reports/m9-q5.md)。
+
+`--data-path ssh` 和 `--data-path socks5` 是非直连可达性路径，不应作为
+高吞吐默认值：SSH 隧道受单个 SSH 连接和 SSH 加密吞吐限制；SOCKS5 受代理
+用户态转发和其出站 TCP 拥塞控制限制。使用 SOCKS5 时，发送端 `auto` 的 BBR
+只作用于发送端到代理的 socket，WAN 段由代理出口决定；代理本机/出口的
+拥塞控制和缓冲需要单独验证。
 
 25GE/40GE/100GE 不能只调大 `--checkpoint-interval`。两个阈值谁先到谁触发：
 10GE TCP 下 16 MiB 约每 15 ms 就触发一次，100 ms 上限根本不会生效；链路
@@ -463,7 +522,7 @@ qsync send <source> <user@host:path> [options]
 | `--checkpoint-bytes SIZE` | 接收端 checkpoint 字节阈值 | 16 MiB |
 | `--checkpoint-interval DURATION` | checkpoint 时间间隔 | 100 ms |
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 |
-| `--connect-timeout DURATION` | TCP connect / QUIC 握手超时 | 10 s |
+| `--connect-timeout DURATION` | TCP connect / SSH 隧道本地连接 / SOCKS5 建连与握手 / QUIC 握手超时 | 10 s |
 | `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
 | `--port-range A-B` | 数据端口范围；QUIC 至少包含 N 个端口 | 临时端口 |
 | `--quic-connections N` | 独立 QUIC 连接数；要求 N ≤ `--parallel` | 1，1～16 |
@@ -474,7 +533,10 @@ qsync send <source> <user@host:path> [options]
 | `--blake3` | 传输中计算源文件 BLAKE3-256，成功后输出 b3sum 兼容行 | false |
 | `--encrypt off` | v0.1 仅支持 off | off |
 | `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto |
-| `--data-path auto\|direct\|ssh` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制隧道且只支持 TCP | auto |
+| `--data-path auto\|direct\|ssh\|socks5` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制隧道；`socks5` 强制外部 SOCKS5 TCP 代理；`ssh`/`socks5` 只支持 TCP | auto |
+| `--socks5 HOST:PORT` | 外部 SOCKS5 代理地址；仅配合 `--data-path socks5`，IPv6 写成 `[addr]:port` | 无 |
+| `--socks5-user USER` | SOCKS5 用户名（RFC 1929）；与 `--socks5-password` 成对 | 无 |
+| `--socks5-password PASSWORD` | SOCKS5 密码（RFC 1929）；与 `--socks5-user` 成对 | 无 |
 | `--verbose` | 详细日志到 stderr | false |
 
 `SIZE` 支持 `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` 等后缀；`DURATION` 支持
@@ -482,7 +544,11 @@ qsync send <source> <user@host:path> [options]
 `auto` 的选择日志会输出 RTT、握手丢包数和最终 transport；低 RTT 误判时用
 `--protocol quic` 覆盖。`--data-path ssh` 与 `--protocol quic` 组合是参数错误；
 `--protocol quic`（或 `auto` 最终选择 QUIC）不会回退到 SSH TCP 隧道。
-`--connect-timeout` 同时控制直连和隧道本地连接的单次尝试超时。
+`--data-path socks5` 要求 `--socks5`，强制 TCP、不探测 QUIC；
+`--protocol quic --data-path socks5` 是参数错误；`--socks5` 相关参数只能
+与 `--data-path socks5` 一起使用。
+`--connect-timeout` 同时控制直连、SSH 隧道本地连接以及 SOCKS5 连接+握手的
+单次尝试超时。
 
 ### `qsync server`
 
@@ -513,6 +579,9 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 - `--data-path ssh`（或 `auto` 回退到隧道）时，TCP 数据连接经 SSH `-L`
   转发，隧道内的数据由 SSH 加密；直连 TCP 仍是明文。SSH 隧道只支持 TCP，
   吞吐受单个 SSH 连接限制。
+- `--data-path socks5` 的数据连接经外部 SOCKS5 代理的 TCP `CONNECT`；SOCKS5
+  不加密，发送端到代理的链路和文件内容为明文，代理不在本机时不要用于
+  不可信网络。该模式只支持 TCP，不支持 QUIC/UDP。
 - 证书指纹错误或 TLS alert 不会降级到 TCP；UDP 被挡、握手超时才会回退，
   因此需要强制加密时使用 `--protocol quic`，失败即失败。
 - 直连模式下 SSH 只保护控制面；TCP 数据连接的 token 也以明文传输。
@@ -531,6 +600,10 @@ qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透、反向连接或服务发现；仅 SSH 可达时使用 `--data-path ssh`
   TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，吞吐低于直连）。
+- 需要统一代理出口时使用 `--data-path socks5`（SOCKS5 TCP `CONNECT`，支持
+  可选用户名/密码；不支持 `UDP ASSOCIATE`、QUIC/UDP；代理不加密，吞吐受
+  代理实现和路径限制）。该路径目前只经过 fake SOCKS5 e2e，真实代理和性能
+  基准待执行。
 - 不支持预先启动一个 server 供多个 send 复用。
 - 显式 `--protocol quic` 的吞吐可能明显低于 TCP：10GE LAN 实测约
   65 MiB/s vs TCP 1100+，新内核 WAN 也低于 TCP+BBR。默认 `auto` 会在

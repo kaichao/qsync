@@ -3,6 +3,7 @@ mod client;
 mod quic;
 mod server;
 mod session;
+mod socks;
 mod ssh;
 
 use clap::Parser;

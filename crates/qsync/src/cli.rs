@@ -82,9 +82,19 @@ pub struct SendArgs {
     /// Data transport: auto, tcp or quic.
     #[arg(long, default_value = "auto")]
     pub protocol: String,
-    /// Data channel path: auto, direct or ssh.
+    /// Data channel path: auto, direct, ssh or socks5.
     #[arg(long, value_enum, default_value = "auto")]
     pub data_path: DataPath,
+    /// SOCKS5 proxy host:port for TCP data connections; requires
+    /// --data-path socks5.
+    #[arg(long)]
+    pub socks5: Option<String>,
+    /// SOCKS5 username (RFC 1929); requires --socks5-password.
+    #[arg(long)]
+    pub socks5_user: Option<String>,
+    /// SOCKS5 password (RFC 1929); requires --socks5-user.
+    #[arg(long)]
+    pub socks5_password: Option<String>,
     /// Independent QUIC connections, 1..=16; only used for QUIC.
     #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
     pub quic_connections: usize,
@@ -114,6 +124,8 @@ pub enum DataPath {
     Direct,
     /// Always forward the TCP data connection through SSH.
     Ssh,
+    /// Always connect to the TCP data port through an external SOCKS5 proxy.
+    Socks5,
 }
 
 #[derive(Debug, clap::Args)]
@@ -455,6 +467,29 @@ mod tests {
             panic!("expected send command");
         };
         assert_eq!(args.data_path, DataPath::Direct);
+
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+            "--socks5-user",
+            "alice",
+            "--socks5-password",
+            "secret",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.data_path, DataPath::Socks5);
+        assert_eq!(args.socks5.as_deref(), Some("127.0.0.1:1080"));
+        assert_eq!(args.socks5_user.as_deref(), Some("alice"));
+        assert_eq!(args.socks5_password.as_deref(), Some("secret"));
 
         assert!(
             Cli::try_parse_from([

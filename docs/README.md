@@ -27,7 +27,9 @@ noq BBRv3 为 96.6/201.7/243.8（回退约 21–29%），s2n BBRv2 为
 停止 P6，继续 quinn，默认和 `auto` 不变，不启动 P5。SSH 数据通道保底
 实现完成（2026-12-15）：`--data-path auto|direct|ssh`，独立 `ssh -N -L`
 TCP 转发回退，控制协议不变；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/
-容器 10 GiB 验证待执行。
+容器 10 GiB 验证待执行。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
+`--data-path socks5` + `--socks5`（可选认证），外部 SOCKS5 `CONNECT`、
+强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能基准待执行。
 
 ## 建议阅读顺序
 
@@ -75,6 +77,8 @@ TCP 转发回退，控制协议不变；fake SSH e2e 通过，真实 OpenSSH/Pro
   v2/v3、传输映射、TLS、多连接阶段和验收标准。
 - [SSH 数据通道保底设计](ssh-data-channel.md)：SSH TCP 端口转发回退、
   `--data-path` 行为、隧道生命周期和验收条件。
+- [SOCKS5 TCP 数据通道设计与边界](socks5-data-path.md)：`--data-path socks5`
+  行为、SOCKS5 握手、性能/安全边界和待验证项。
 
 ## 背景
 
@@ -105,6 +109,7 @@ TCP 转发回退，控制协议不变；fake SSH e2e 通过，真实 OpenSSH/Pro
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
 | M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14）；W1-1 完成（2026-12-15，W1-2 未达标，分配器替换方向停止）；P6（W2）完成并停止（2026-12-15，主门槛未通过，继续 quinn） |
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
+| SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 
 ## 实验报告
 

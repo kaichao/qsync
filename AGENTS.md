@@ -33,7 +33,8 @@ ACK 丢失和最终 rename 故障的自动化测试。
 主要运行形式是容器内的 qsync 进程。计算框架的 node-agent 属于外部组件：
 qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync 只要求 receiver
 的 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段；仅 SSH 可达时
-还需允许 TCP 端口转发（`AllowTcpForwarding`）。
+还需允许 TCP 端口转发（`AllowTcpForwarding`）；使用外部 SOCKS5 代理时，
+代理需能访问接收端数据端口并允许 TCP `CONNECT`。
 
 必须保持的边界：
 
@@ -51,8 +52,9 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   server 进程，不做常驻多传输 server，也不支持预启动 server 复用。
 - 控制面/数据面分离：控制走 SSH stdio，数据走独立 TCP；node-agent 不得自定义
   代理数据面。默认直连；`--data-path auto` 在零条直连 TCP 连接成功时回退到
-  独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道；隧道只支持
-  TCP，`--protocol quic --data-path ssh` 为参数错误，QUIC 不经 SSH 隧道。
+  独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道，`socks5`
+  强制经外部 SOCKS5 TCP 代理（可选用户名/密码认证）；`ssh`/`socks5` 只支持
+  TCP，`--protocol quic` 与二者组合为参数错误，QUIC 不经隧道或代理。
   控制协议、帧格式和恢复语义不变。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
@@ -185,6 +187,14 @@ SSH 数据通道保底完成（2026-12-15）：新增 `--data-path auto|direct|s
 清理和隧道路径续传；真实 OpenSSH/ProxyJump/仅 SSH 防火墙与容器 10 GiB
 验证待执行。设计见 `docs/ssh-data-channel.md`。
 
+SOCKS5 TCP 数据通道完成（2026-12-15）：新增 `--data-path socks5`、
+`--socks5 HOST:PORT` 及可选 `--socks5-user`/`--socks5-password`（RFC 1928
+`CONNECT` / RFC 1929 认证），外部代理不归 qsync 管理；强制 TCP、不探测
+QUIC、不自动回退，控制协议和 server 不变，支持续传。SOCKS5 不加密且
+性能受代理转发和其出口拥塞控制限制，`auto` 的 BBR 只作用于发送端到代理
+的 socket。fake SOCKS5 e2e 覆盖传输、续传、认证、参数错误和代理拒绝；
+真实代理与性能基准待执行。设计见 `docs/socks5-data-path.md`。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
@@ -210,6 +220,10 @@ M4/M5 已知限制：
   直连；不做 UDP/QUIC 隧道、stdio 复用、`--data-host` 或 NAT 打洞。
 - 自动回退只在零条直连 TCP 连接建立成功时触发；部分直连连接已建立后失败
   不会混用隧道，直接报错，重跑命令按 `.part`/`.meta` 续传。
+- `--data-path socks5` 目前只在 fake SOCKS5 e2e 验证；真实代理、跨机 10 GiB/
+  kill -9 续传和吞吐基准待执行。只支持 SOCKS5 TCP `CONNECT`，不做 UDP
+  ASSOCIATE/QUIC/UDP；SOCKS5 不加密，代理到数据端口的可达性和出口拥塞控制
+  由用户/代理负责。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
   约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR
@@ -286,7 +300,8 @@ python3 -I experiments/scripts/run_m3_resume.py \
 - `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；server 完成后退出。
   不要引入常驻 server、多传输复用或 node-agent 内部协议；node-agent 只提供
   SSH 入口，不自定义代理数据面。默认数据面直连 qsync server；
-  `--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，不改变控制协议、
+  `--data-path ssh`/`auto` 回退只使用 OpenSSH TCP 端口转发，
+  `--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，均不改变控制协议、
   帧格式或恢复语义。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。

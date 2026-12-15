@@ -1,11 +1,15 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qsync_core::checkpoint::{SourceIdentity, TransferMeta};
 use qsync_core::checksum::{ChunkHasher, frame_checksum};
@@ -169,6 +173,230 @@ exec sh -c "$*"
     permissions.set_mode(0o755);
     fs::set_permissions(&fake_ssh, permissions).unwrap();
     fake_ssh
+}
+
+#[derive(Clone)]
+struct FakeSocks5Options {
+    auth: Option<(String, String)>,
+    reject: bool,
+}
+
+struct FakeSocks5 {
+    address: SocketAddr,
+    targets: Arc<Mutex<Vec<(String, u16)>>>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl FakeSocks5 {
+    fn start() -> Self {
+        Self::start_with(FakeSocks5Options {
+            auth: None,
+            reject: false,
+        })
+    }
+
+    fn start_authenticated(username: &str, password: &str) -> Self {
+        Self::start_with(FakeSocks5Options {
+            auth: Some((username.to_string(), password.to_string())),
+            reject: false,
+        })
+    }
+
+    fn start_rejecting() -> Self {
+        Self::start_with(FakeSocks5Options {
+            auth: None,
+            reject: true,
+        })
+    }
+
+    fn start_with(options: FakeSocks5Options) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let targets_for_thread = Arc::clone(&targets);
+        let stop_for_thread = Arc::clone(&stop);
+        let accept_thread = thread::spawn(move || {
+            while !stop_for_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let targets = Arc::clone(&targets_for_thread);
+                        let options = options.clone();
+                        thread::spawn(move || handle_fake_socks5(stream, options, targets));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            address,
+            targets,
+            stop,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn address(&self) -> String {
+        self.address.to_string()
+    }
+
+    fn targets(&self) -> Vec<(String, u16)> {
+        self.targets.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeSocks5 {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.accept_thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+fn handle_fake_socks5(
+    mut client: TcpStream,
+    options: FakeSocks5Options,
+    targets: Arc<Mutex<Vec<(String, u16)>>>,
+) {
+    let _ = client.set_nonblocking(false);
+    let mut greeting = [0u8; 2];
+    if client.read_exact(&mut greeting).is_err() || greeting[0] != 5 {
+        return;
+    }
+    let mut methods = vec![0u8; usize::from(greeting[1])];
+    if client.read_exact(&mut methods).is_err() {
+        return;
+    }
+
+    if let Some((expected_user, expected_password)) = &options.auth {
+        if !methods.contains(&0x02) {
+            let _ = client.write_all(&[5, 0xff]);
+            return;
+        }
+        if client.write_all(&[5, 0x02]).is_err() {
+            return;
+        }
+        let mut auth_header = [0u8; 2];
+        if client.read_exact(&mut auth_header).is_err() || auth_header[0] != 1 {
+            return;
+        }
+        let mut username = vec![0u8; usize::from(auth_header[1])];
+        if client.read_exact(&mut username).is_err() {
+            return;
+        }
+        let mut password_length = [0u8; 1];
+        if client.read_exact(&mut password_length).is_err() {
+            return;
+        }
+        let mut password = vec![0u8; usize::from(password_length[0])];
+        if client.read_exact(&mut password).is_err() {
+            return;
+        }
+        let ok = username == expected_user.as_bytes() && password == expected_password.as_bytes();
+        let status = u8::from(!ok);
+        if client.write_all(&[1, status]).is_err() || !ok {
+            return;
+        }
+    } else {
+        if !methods.contains(&0x00) {
+            let _ = client.write_all(&[5, 0xff]);
+            return;
+        }
+        if client.write_all(&[5, 0x00]).is_err() {
+            return;
+        }
+    }
+
+    let mut request_header = [0u8; 4];
+    if client.read_exact(&mut request_header).is_err() {
+        return;
+    }
+    if request_header[0] != 5 || request_header[1] != 1 {
+        let _ = client.write_all(&[5, 0x07, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return;
+    }
+    let target_host = match request_header[3] {
+        0x01 => {
+            let mut octets = [0u8; 4];
+            if client.read_exact(&mut octets).is_err() {
+                return;
+            }
+            Ipv4Addr::from(octets).to_string()
+        }
+        0x04 => {
+            let mut octets = [0u8; 16];
+            if client.read_exact(&mut octets).is_err() {
+                return;
+            }
+            Ipv6Addr::from(octets).to_string()
+        }
+        0x03 => {
+            let mut length = [0u8; 1];
+            if client.read_exact(&mut length).is_err() {
+                return;
+            }
+            let mut host = vec![0u8; usize::from(length[0])];
+            if client.read_exact(&mut host).is_err() {
+                return;
+            }
+            String::from_utf8_lossy(&host).into_owned()
+        }
+        _ => {
+            let _ = client.write_all(&[5, 0x08, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
+    };
+    let mut port_bytes = [0u8; 2];
+    if client.read_exact(&mut port_bytes).is_err() {
+        return;
+    }
+    let target_port = u16::from_be_bytes(port_bytes);
+    targets
+        .lock()
+        .unwrap()
+        .push((target_host.clone(), target_port));
+
+    if options.reject {
+        let _ = client.write_all(&[5, 0x02, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return;
+    }
+    let peer = match TcpStream::connect((target_host.as_str(), target_port)) {
+        Ok(peer) => peer,
+        Err(_) => {
+            let _ = client.write_all(&[5, 0x05, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
+    };
+    if client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
+        return;
+    }
+    relay_fake_socks5(client, peer);
+}
+
+fn relay_fake_socks5(client: TcpStream, peer: TcpStream) {
+    let mut client_reader = match client.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let mut peer_writer = match peer.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let upstream = thread::spawn(move || {
+        let _ = std::io::copy(&mut client_reader, &mut peer_writer);
+        let _ = peer_writer.shutdown(Shutdown::Write);
+    });
+    let mut peer_reader = peer;
+    let mut client_writer = client;
+    let _ = std::io::copy(&mut peer_reader, &mut client_writer);
+    let _ = client_writer.shutdown(Shutdown::Write);
+    let _ = upstream.join();
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -1358,6 +1586,272 @@ fn ssh_data_path_reports_denied_forwarding() {
         "missing tunnel invocation: {lines:?}"
     );
     assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_transfers_over_socks5_data_path() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let proxy = FakeSocks5::start();
+    let proxy_address = proxy.address();
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            &proxy_address,
+            "--blake3",
+            "--verbose",
+        ],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let expected = qsync_core::summary::hash_file(&source).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("{expected}  {}", source.display()).as_str())
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    assert!(stderr.contains("transport=Tcp"), "{stderr}");
+    assert!(!stderr.contains("auto selected data transport"), "{stderr}");
+
+    let targets = proxy.targets();
+    assert_eq!(targets.len(), 2, "unexpected SOCKS5 targets: {targets:?}");
+    let data_port = targets[0].1;
+    assert_ne!(data_port, 0);
+    assert!(
+        targets
+            .iter()
+            .all(|(host, port)| host == "127.0.0.1" && *port == data_port),
+        "unexpected SOCKS5 targets: {targets:?}"
+    );
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 1, "unexpected fake ssh log: {lines:?}");
+    assert!(!lines.iter().any(|(_, args)| is_tunnel_invocation(args)));
+    assert_logged_processes_exited(&lines);
+    drop(proxy);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_resumes_over_socks5_data_path() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    let chunk_size = 4 * 1024 * 1024;
+    let size = 9 * 1024 * 1024 + 1234;
+    write_pattern(&source, size);
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_partial_meta(&source, &dest, chunk_size as u32, &[0, 1]);
+    let proxy = FakeSocks5::start();
+    let proxy_address = proxy.address();
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            &proxy_address,
+            "--verbose",
+        ],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    let targets = proxy.targets();
+    assert_eq!(targets.len(), 2, "unexpected SOCKS5 targets: {targets:?}");
+    let lines = ssh_log_lines(&log);
+    assert!(!lines.iter().any(|(_, args)| is_tunnel_invocation(args)));
+    assert_logged_processes_exited(&lines);
+    drop(proxy);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_transfers_over_authenticated_socks5_proxy() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let proxy = FakeSocks5::start_authenticated("alice", "secret");
+    let proxy_address = proxy.address();
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            &proxy_address,
+            "--socks5-user",
+            "alice",
+            "--socks5-password",
+            "secret",
+        ],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    assert_eq!(proxy.targets().len(), 2);
+    let lines = ssh_log_lines(&log);
+    assert_logged_processes_exited(&lines);
+    drop(proxy);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn socks5_data_path_rejects_quic_and_missing_proxy() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 1024 * 1024);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--protocol",
+            "quic",
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+        ],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("--data-path socks5"), "{stderr}");
+    assert!(!log.exists());
+    assert!(!dest.exists());
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "socks5"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("--socks5"), "{stderr}");
+    assert!(!log.exists());
+    assert!(!dest.exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn socks5_data_path_reports_proxy_failure() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let proxy = FakeSocks5::start_rejecting();
+    let proxy_address = proxy.address();
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            &proxy_address,
+            "--connect-timeout",
+            "2s",
+        ],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "stderr={stderr}");
+    assert!(stderr.contains("SOCKS5 proxy"), "{stderr}");
+    assert!(
+        stderr.contains("connection not allowed by ruleset"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("reply 0x02"), "{stderr}");
+    assert!(!dest.exists());
+    assert_eq!(proxy.targets().len(), 1);
+
+    let lines = ssh_log_lines(&log);
+    assert!(!lines.iter().any(|(_, args)| is_tunnel_invocation(args)));
+    assert_logged_processes_exited(&lines);
+    drop(proxy);
 
     fs::remove_dir_all(&dir).unwrap();
 }

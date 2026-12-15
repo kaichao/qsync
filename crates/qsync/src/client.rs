@@ -24,6 +24,7 @@ use qsync_core::{QsyncError, Result};
 use crate::cli::{DataPath, SendArgs, ServerTransport, parse_size};
 use crate::quic;
 use crate::session::ControlChannel;
+use crate::socks::{Socks5Auth, Socks5Proxy};
 use crate::ssh::{RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_command};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +47,7 @@ enum Protocol {
 
 pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
+    let socks5 = parse_socks5_config(&args)?;
     let auto_bbr = protocol == Protocol::Auto && args.data_path != DataPath::Ssh && bbr_available();
     let server_transport = server_transport_for(protocol, auto_bbr, args.data_path);
     validate_quic_options(&args, server_transport)?;
@@ -110,7 +112,7 @@ pub fn run(args: SendArgs) -> Result<()> {
         }
     }
     let mut probed = None;
-    let transport = if args.data_path == DataPath::Ssh {
+    let transport = if matches!(args.data_path, DataPath::Ssh | DataPath::Socks5) {
         if tcp_port.is_none() {
             return Err(QsyncError::Protocol(
                 "server did not offer tcp transport".into(),
@@ -215,7 +217,14 @@ pub fn run(args: SendArgs) -> Result<()> {
     let mut tunnel = None;
     let send_result = match transport {
         Transport::Tcp => match tcp_port {
-            Some(port) => match connect_tcp_for_path(&args, &remote, port, auto_bbr, &mut tunnel) {
+            Some(port) => match connect_tcp_for_path(
+                &args,
+                &remote,
+                port,
+                auto_bbr,
+                socks5.as_ref(),
+                &mut tunnel,
+            ) {
                 Ok(streams) => send(options, streams),
                 Err(err) => Err(err),
             },
@@ -445,6 +454,12 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
                 .into(),
         ));
     }
+    if args.data_path == DataPath::Socks5 && protocol == Protocol::Quic {
+        return Err(QsyncError::Config(
+            "--protocol quic cannot be used with --data-path socks5; SOCKS5 CONNECT supports TCP only"
+                .into(),
+        ));
+    }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -542,7 +557,7 @@ fn server_transport_for(
     bbr_available: bool,
     data_path: DataPath,
 ) -> ServerTransport {
-    if data_path == DataPath::Ssh {
+    if matches!(data_path, DataPath::Ssh | DataPath::Socks5) {
         return ServerTransport::Tcp;
     }
     match protocol {
@@ -647,6 +662,40 @@ fn parse_memory_limit(value: &str) -> Result<Option<u64>> {
     parse_size(value).map(Some).map_err(QsyncError::Config)
 }
 
+#[derive(Debug)]
+struct Socks5Config {
+    proxy: Socks5Proxy,
+    auth: Option<Socks5Auth>,
+}
+
+fn parse_socks5_config(args: &SendArgs) -> Result<Option<Socks5Config>> {
+    let has_proxy_options =
+        args.socks5.is_some() || args.socks5_user.is_some() || args.socks5_password.is_some();
+    if args.data_path != DataPath::Socks5 {
+        if has_proxy_options {
+            return Err(QsyncError::Config(
+                "--socks5, --socks5-user and --socks5-password require --data-path socks5".into(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    let proxy_value = args.socks5.as_deref().ok_or_else(|| {
+        QsyncError::Config("--data-path socks5 requires --socks5 host:port".into())
+    })?;
+    let proxy = Socks5Proxy::parse(proxy_value)?;
+    let auth = match (args.socks5_user.as_deref(), args.socks5_password.as_deref()) {
+        (None, None) => None,
+        (Some(user), Some(password)) => Some(Socks5Auth::new(user, password)?),
+        _ => {
+            return Err(QsyncError::Config(
+                "--socks5-user and --socks5-password must be provided together".into(),
+            ));
+        }
+    };
+    Ok(Some(Socks5Config { proxy, auth }))
+}
+
 enum DirectConnectFailure {
     NoneEstablished(QsyncError),
     Partial {
@@ -666,6 +715,7 @@ fn connect_tcp_for_path(
     remote: &RemoteSpec,
     port: u16,
     auto_bbr: bool,
+    socks5: Option<&Socks5Config>,
     tunnel: &mut Option<SshTunnel>,
 ) -> Result<Vec<TcpStream>> {
     match args.data_path {
@@ -690,6 +740,19 @@ fn connect_tcp_for_path(
             )?;
             *tunnel = Some(started);
             Ok(streams)
+        }
+        DataPath::Socks5 => {
+            let config = socks5.ok_or_else(|| {
+                QsyncError::Config("--data-path socks5 requires --socks5 host:port".into())
+            })?;
+            connect_socks5_streams(
+                &remote.connect_host,
+                port,
+                config,
+                args.parallel,
+                args.connect_timeout,
+                auto_bbr,
+            )
         }
         DataPath::Auto => match connect_streams(
             &remote.connect_host,
@@ -851,6 +914,46 @@ fn connect_tunnel_streams(
             }
         };
         stream.set_nodelay(true).ok();
+        streams.push(stream);
+    }
+    Ok(streams)
+}
+
+fn connect_socks5_streams(
+    target_host: &str,
+    target_port: u16,
+    config: &Socks5Config,
+    count: usize,
+    timeout: Duration,
+    bbr: bool,
+) -> Result<Vec<TcpStream>> {
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let stream = match crate::socks::connect(
+            &config.proxy,
+            target_host,
+            target_port,
+            config.auth.as_ref(),
+            timeout,
+        ) {
+            Ok(stream) => stream,
+            Err(err) => {
+                return Err(match err {
+                    QsyncError::DataConnection(message) if !streams.is_empty() => {
+                        QsyncError::DataConnection(format!(
+                            "{message}; established {} of {count} SOCKS5 data connections",
+                            streams.len()
+                        ))
+                    }
+                    other => other,
+                });
+            }
+        };
+        if bbr {
+            if let Err(err) = set_tcp_bbr(&stream) {
+                tracing::warn!(error = %err, "failed to enable BBR on data socket");
+            }
+        }
         streams.push(stream);
     }
     Ok(streams)
@@ -1167,6 +1270,14 @@ mod tests {
             ServerTransport::Tcp
         );
         assert_eq!(
+            server_transport_for(Protocol::Auto, false, DataPath::Socks5),
+            ServerTransport::Tcp
+        );
+        assert_eq!(
+            server_transport_for(Protocol::Quic, false, DataPath::Socks5),
+            ServerTransport::Tcp
+        );
+        assert_eq!(
             server_transport_for(Protocol::Tcp, true, DataPath::Direct),
             ServerTransport::Tcp
         );
@@ -1209,6 +1320,82 @@ mod tests {
             panic!("expected send command");
         };
         assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
+    }
+
+    #[test]
+    fn socks5_data_path_rejects_quic_and_validates_proxy_options() {
+        use clap::Parser;
+
+        let parse_send = |extra: &[&str]| {
+            let mut argv = vec!["qsync", "send", "source.bin", "host:/dest.bin"];
+            argv.extend_from_slice(extra);
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+            let crate::cli::Command::Send(args) = cli.command else {
+                panic!("expected send command");
+            };
+            args
+        };
+
+        let args = parse_send(&[
+            "--protocol",
+            "quic",
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+        ]);
+        let err = validate_args(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--data-path socks5"), "{err}");
+
+        let args = parse_send(&[
+            "--protocol",
+            "auto",
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+        ]);
+        assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
+        let config = parse_socks5_config(&args).unwrap().unwrap();
+        assert_eq!(config.proxy.host, "127.0.0.1");
+        assert_eq!(config.proxy.port, 1080);
+        assert!(config.auth.is_none());
+
+        let args = parse_send(&["--data-path", "socks5"]);
+        let err = parse_socks5_config(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--socks5"), "{err}");
+
+        let args = parse_send(&["--socks5", "127.0.0.1:1080"]);
+        let err = parse_socks5_config(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--data-path socks5"), "{err}");
+
+        let args = parse_send(&[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+            "--socks5-user",
+            "alice",
+        ]);
+        let err = parse_socks5_config(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("provided together"), "{err}");
+
+        let args = parse_send(&[
+            "--data-path",
+            "socks5",
+            "--socks5",
+            "127.0.0.1:1080",
+            "--socks5-user",
+            "alice",
+            "--socks5-password",
+            "secret",
+        ]);
+        let config = parse_socks5_config(&args).unwrap().unwrap();
+        assert!(config.auth.is_some());
     }
 
     #[test]
