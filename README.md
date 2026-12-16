@@ -20,6 +20,13 @@ D3 发布验证完成（2026-12-14）：10GE LAN 新内核接收端 10 GiB N=8 �
 物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。
+高带宽测试 10GE 阶段完成（2026-12-16，v0.3.0 发布二进制、10 GiB tmpfs）：
+LAN TCP+BBR/`auto` 约 1115–1121 MiB/s，QUIC N=1 为 216.5/229.0 MiB/s；
+WAN 正向 6 条件结果见
+[M9 高带宽 10GE 报告](experiments/reports/m9-hb-10ge.md)。
+常驻 server 与一次性 server 的 10GE 完整对照完成（2026-12-16）：
+72/72 正式测量通过，逐项吞吐中位数变化的中位数为 -0.06%，无系统性差异，
+详见 [常驻 server 对照报告](experiments/reports/m9-hb-10ge-persistent.md)。
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。

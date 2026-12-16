@@ -1,6 +1,14 @@
-# 高带宽 LAN 与仿真 WAN 测试计划（草案）
+# 高带宽 LAN 与仿真 WAN 测试计划
 
-- **状态**：草案，尚未执行；正式测试前再细化为可操作的配置、脚本和操作文档。
+- **状态**：10GE 阶段已执行（2026-12-16），LAN 双向和 WAN 正向 6 条件
+  结果见 [10GE 基线报告](m9-hb-10ge.md)；常驻 server 与一次性 server
+  的 10GE 对照也已完成（2026-12-16），见
+  [常驻 server 对照报告](m9-hb-10ge-persistent.md)；WAN 反向/老内核
+  CUBIC 慢速点、10GE 扩展扫描和 50GE/200GE 阶段待执行。
+- **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
+  `experiments/scripts/run_m9_hb.py`；使用 v0.3.0 发布二进制、10 GiB
+  非周期随机 tmpfs 数据和一次性 `server --stdio` 路径；WAN 正向沿用
+  W1-0 的 `netem ... rate 10gbit` 约定。
 - **目标**：围绕 10 GiB 以上单文件传输，验证 qsync 在 10GE/50GE/200GE LAN
   以及仿真 WAN 条件下的基线、扩展性和通用性。
 - **范围边界**：小文件不作为优化或验收场景；1 GiB 只用于开发短测和快速
@@ -126,8 +134,11 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
 
 ### 3.4 执行阶段
 
-1. **烟测**：1 GiB，验证 bond、MTU、二进制部署、netem 清理和 SHA 校验。
-2. **10GE 基线**：10 GiB，完成 LAN 与完整 WAN 6 条件矩阵，确认现有产品基线。
+1. **烟测**：1 GiB，验证 bond、MTU、二进制部署、netem 清理和 SHA 校验
+   （2026-12-16 完成，9/9 通过）。
+2. **10GE 基线**：10 GiB，完成 LAN 与完整 WAN 6 条件矩阵，确认现有产品基线
+   （2026-12-16 完成 LAN 双向与 WAN 正向 6 条件；WAN 反向/老内核 CUBIC 和
+   10GE 扩展扫描待续；结果见 [10GE 报告](m9-hb-10ge.md)）。
 3. **50GE 扩展**：先做链路/iperf3 基线和 netem 可行性，再跑 qsync LAN 矩阵，
    使用 32–64 GiB 文件；按结果决定是否补 WAN 条件。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试
@@ -138,6 +149,8 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
 
 ## 4. 正式测试前待细化项
 
+- 10GE 阶段已细化为 `m9-hb-10ge.json`/`run_m9_hb.py` 并完成 LAN 双向与
+  WAN 正向；以下条目主要针对 WAN 反向/扩展扫描和 50GE/200GE 阶段。
 - 硬件/交换机实际能力盘点和 LACP、MTU、哈希配置命令。
 - bond 接口发现、netem 端口过滤和每 slave/网卡统计的 harness 适配。
 - 测试文件大小和生成/校验方式（受 `tmpfs` 容量约束）。

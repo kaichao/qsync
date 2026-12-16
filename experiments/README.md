@@ -230,6 +230,53 @@ python3 -I experiments/scripts/run_m9_w1.py \
 后台队列输出 `results.csv`、`results.jsonl`、采样器指标和 perf 文本报告；
 原始结果在 `experiments/results/m9-w1/`，结论见 `reports/m9-w1.md`。
 
+## M9 high-bandwidth 10GE tests
+
+高带宽测试计划的 10GE 阶段配置为 `experiments/configs/m9-hb-10ge.json`
+（继承 `m9-d3.json` 的主机、接口、数据端口和 TCP 默认值，不新增部署细节），
+runner 为 `experiments/scripts/run_m9_hb.py`。runner 在控制端建立远端全后台
+队列，支持链路基线、warm-up、协议交错、SHA 校验和 `auto` 实际 transport
+记录：
+
+```bash
+python3 -I experiments/scripts/run_m9_hb.py --dry-run
+python3 -I experiments/scripts/run_m9_hb.py --launch --link-baseline
+python3 -I experiments/scripts/run_m9_hb.py --launch --cases HB10-SMOKE
+python3 -I experiments/scripts/run_m9_hb.py --launch --cases HB10-LAN
+python3 -I experiments/scripts/run_m9_hb.py \
+  --launch --cases HB10-WAN --timeout 1200
+python3 -I experiments/scripts/run_m9_hb.py --status
+python3 -I experiments/scripts/run_m9_hb.py \
+  --fetch experiments/results/m9-hb-10ge-lan-<timestamp>
+```
+
+`--launch` 会清空远端输出目录，执行完后先 `--fetch` 再启动下一个阶段。
+原始结果在 `experiments/results/m9-hb-10ge-*`（不入库）；10GE 一次性结果见
+`reports/m9-hb-10ge.md`，常驻 server 对照见
+`reports/m9-hb-10ge-persistent.md`，测试计划见
+`reports/m9-high-bandwidth-plan.md`。
+
+常驻 server 对照使用 `experiments/configs/m9-hb-10ge-persistent.json`
+（继承 10GE 配置，`server_mode=persistent`；需要含常驻实现的静态 musl
+二进制）。runner 按接收端和固定 `--transport` 分组启动/停止常驻 server，
+每组内通过 `--server-socket` 串行复用，命令示例：
+
+```bash
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-10ge-persistent.json --dry-run
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-10ge-persistent.json \
+  --launch --cases HB10-SMOKE
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-10ge-persistent.json \
+  --launch --cases HB10-LAN,HB10-WAN --timeout 1200
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-10ge-persistent.json --status
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-10ge-persistent.json \
+  --fetch experiments/results/m9-hb-10ge-persistent-<timestamp>
+```
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

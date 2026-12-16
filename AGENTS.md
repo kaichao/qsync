@@ -218,6 +218,29 @@ fake SSH e2e 覆盖连续 QUIC 传输/续传、单 UDP 端口复用、`both` 传
 QUIC endpoint 创建实测约 0.8 ms（N=1）到 3.5–6.0 ms（N=16）。设计见
 `docs/persistent-server.md`。
 
+高带宽测试计划 10GE 阶段完成（2026-12-16）：使用 v0.3.0 发布二进制、
+10 GiB 非周期随机 tmpfs 数据和一次性 `server --stdio` 路径（不是常驻
+server）。10GE LAN 双向 TCP+BBR/`auto` 中位数 1121.1/1121.3（正向）和
+1115.1/1114.9（反向）MiB/s，接近 iperf3 的 1122–1128；QUIC N=1 为
+216.5/229.0。10G WAN 正向 6 条件（100/200 ms × 0.01/0.1/1%，netem
+10gbit、10 GiB）TCP 为 203.4/188.2/128.4/97.4/86.0/56.6 MiB/s，
+QUIC N=1 为 169.0/141.6/110.1/97.7/80.0/62.9；`auto` 在新内核发送端
+全部选择 TCP+BBR。全部 72 次正式测量 `rc=0`、size/SHA-256 通过、
+UDP 错误为 0；未改代码或默认值。WAN 反向/老内核 CUBIC、10GE 扩展扫描
+和 50GE/200GE 待执行。详见
+`experiments/reports/m9-hb-10ge.md`（配置 `m9-hb-10ge.json`，runner
+`run_m9_hb.py`）。
+
+常驻 server 与一次性 server 的 10GE 对照完成（2026-12-16）：常驻端使用
+HEAD `9de8845` 静态 musl（SHA-256 `b34bce22...`），一次性参照为 v0.3.0。
+按接收端/固定 transport 分组启动常驻 server 并串行复用，完成 LAN 双向 +
+WAN 正向 6 条件（最大一组 56 个连续会话），72/72 正式测量 `rc=0`、
+size/SHA-256 通过、UDP 错误 0；24 组中位数变化的中位数为 -0.06%
+（范围 -5.56% 到 +1.48%），未发现系统性吞吐差异；完整队列约 3 小时
+01 分 55 秒，与一次性两阶段活动耗时几乎相同。注意两臂二进制版本不同。
+详见 `experiments/reports/m9-hb-10ge-persistent.md`（配置
+`m9-hb-10ge-persistent.json`）。
+
 M4/M5 已知限制：
 
 - 数据面目前是每连接一个阻塞线程，控制面也是 std 阻塞 I/O；尚未按 spec §4
@@ -250,8 +273,14 @@ M4/M5 已知限制：
 - 常驻 server 的 TCP/QUIC 路径均已通过 fake SSH e2e 和真实 OpenSSH 跨机
   10 GiB 验证（QUIC 约 212–230 MiB/s）；每会话 QUIC endpoint 创建/清理开销
   已实测（N=1 创建约 0.8 ms，N=16 约 3.5–6.0 ms），相对 10 GiB 传输可忽略。
-  node-agent 托管、多实例和常驻模式与一次性 server 的同轮 A/B 对比待验证。
+  node-agent 托管、多实例待验证；与一次性 server 的完整 10GE 对照已完成
+  且吞吐无显著差异（但常驻端 HEAD 与一次性参照 v0.3.0 二进制不同）。
   只支持串行会话，不做并发/排队或控制面用户鉴权；`--start` 后台日志丢弃。
+- 高带宽测试目前只完成 10GE LAN 双向和 WAN 正向（新内核 5.4/BBR 发送端）
+  默认参数；WAN 反向/老内核 CUBIC、10GE 扩展扫描（QUIC N=4/8、TCP
+  parallel=8/32）以及 50GE/200GE 未执行。一次性基线使用 v0.3.0 一次性
+  `server --stdio`，常驻对照使用 HEAD 常驻 server；50GE/200GE 需独立
+  bond 和 netem 可行性验证。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
   约 227（未调 rmem_max 时约 200–206；老内核 LAN 139–145）vs TCP
   约 1121（`auto` 仍选 TCP）；10 GiB WAN 新内核 103.3 vs TCP+BBR

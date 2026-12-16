@@ -2,8 +2,9 @@
 
 - **状态**：TCP 串行会话已实现并通过 fake SSH e2e 与真实 OpenSSH 跨机 10 GiB
   验证；QUIC / `both` 扩展已实现（2026-12-15），fake SSH e2e 与真实 OpenSSH
-  跨机 QUIC 10 GiB 验证通过，每会话 QUIC endpoint 开销已实测；node-agent
-  托管与常驻模式 A/B 对比待执行。
+  跨机 QUIC 10 GiB 验证通过，每会话 QUIC endpoint 开销已实测；常驻模式与
+  一次性 server 的完整 10GE LAN+WAN 正向对照完成（2026-12-16，吞吐无显著
+  差异）；node-agent 托管待执行。
 - **目标**：允许通过控制信道（免密 SSH）或外部进程启动一个常驻
   `qsync server`，串行服务多次 `qsync send`，再通过控制信道停止；不改变
   一次性 `qsync server --stdio` 的行为、控制协议和恢复语义。
@@ -209,10 +210,18 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
   `attach`→`Ready` 实测 p50 约 10 ms，主要受控制 socket accept 轮询间隔
   10 ms 影响，无法分辨亚毫秒级差异，因此以插桩计时为准。N=1 创建约
   0.8 ms，N=16 约 3.5–6.0 ms，相对 45 s 的 10 GiB 传输可忽略。
+- 常驻模式与一次性 server 的 10GE 端到端对照（2026-12-16）：使用 HEAD
+  `9de8845` 静态 musl 二进制，按接收端/固定 transport 分组启动常驻
+  server（`--start`/`--stop`，控制 socket 权限 0600），组内通过
+  `--server-socket` 串行复用，完成 10GE LAN 双向 + WAN 正向 6 条件
+  （24 warm-up + 72 正式测量；最大一组 56 个连续会话）。72/72 正式测量
+  `rc=0`、size/SHA-256 通过、UDP 错误 0；与一次性 v0.3.0 结果相比，
+  24 组中位数变化的**中位数为 -0.06%**（范围 -5.56% 到 +1.48%），
+  未发现系统性吞吐差异；常驻完整队列约 3 小时 01 分 55 秒，与一次性两阶段
+  活动耗时几乎相同。注意两臂二进制版本不同（常驻 HEAD vs 一次性 v0.3.0）。
+  详见 [10GE 常驻对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
 - 文档同步：用户指南、实现规格、路线图、AGENTS、文档索引和 CHANGELOG。
 
 待执行：
 
-- node-agent 进程托管与并发 server 实例（不同 socket/端口范围）的场景验证；
-- 常驻模式与一次性 server 的端到端 A/B 对比（本次 QUIC 10 GiB 实测约
-  212–230 MiB/s，未做同轮对照）。
+- node-agent 进程托管与并发 server 实例（不同 socket/端口范围）的场景验证。

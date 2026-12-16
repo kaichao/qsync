@@ -39,6 +39,22 @@ fake SSH e2e（每会话独立 QUIC endpoint、端口复用、both 传输切换�
 kill -9 sender/server、stop/restart 续传验证（10 GiB 约 212–230 MiB/s，
 SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6.0 ms
 （N=16），相对 45 s 传输可忽略。设计见 `docs/persistent-server.md`。
+高带宽测试计划 10GE 阶段完成（2026-12-16）：使用 v0.3.0 发布二进制和
+10 GiB 非周期随机 tmpfs 数据；10GE LAN TCP+BBR/`auto` 正向中位数
+1121.1/1121.3、反向 1115.1/1114.9 MiB/s（接近 10GE 线速），QUIC N=1
+正向 216.5、反向 229.0 MiB/s；10G WAN 正向 6 条件（100/200 ms ×
+0.01/0.1/1%，netem 10gbit）TCP 为 203.4/188.2/128.4/97.4/86.0/56.6
+MiB/s、QUIC N=1 为 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s，`auto` 在
+支持 BBR 的新内核发送端全部选 TCP；全部 72 次正式测量 SHA-256 通过、
+UDP 错误为 0。本轮使用一次性 `server --stdio`，不是常驻 server；
+WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
+[10GE 基线报告](../experiments/reports/m9-hb-10ge.md)。
+常驻 server 对照完成（2026-12-16）：HEAD `9de8845` 二进制在完整
+10GE LAN 双向 + WAN 正向 6 条件上复用常驻 server，72/72 正式测量
+`rc=0`、size/SHA 通过；与一次性 v0.3.0 结果相比，24 组中位数变化的
+中位数为 -0.06%（范围 -5.56% 到 +1.48%），未发现系统性吞吐差异；
+常驻总耗时与一次性两阶段活动耗时几乎相同（约 3 小时 02 分）。详见
+[常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
 
 ## 建议阅读顺序
 
@@ -79,6 +95,10 @@ SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6
     UDP 缓冲扫描、锁/Futex 归因、分配观测和 mimalloc/jemalloc 通用回归。
 22. [M9 W2/P6 QUIC 拥塞控制与库选型 A/B 报告](../experiments/reports/m9-w2-p6.md)：
     统一受控原型 harness 下 quinn/noq/s2n-quic 10G WAN 主 A/B 和负结果。
+23. [M9 高带宽 10GE 基线报告](../experiments/reports/m9-hb-10ge.md)：
+    10GE LAN 双向、WAN 正向 6 条件、1 GiB 烟测和链路基线。
+24. [M9 高带宽 10GE 常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)：
+    常驻 server 完整 10GE 矩阵、与一次性 server 的逐项吞吐对照和连续会话验证。
 
 ## 设计与计划
 
@@ -123,6 +143,7 @@ SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
+| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；WAN 反向/老内核 CUBIC、扩展扫描和 50GE/200GE 待执行 |
 
 ## 实验报告
 
@@ -144,6 +165,8 @@ SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6
 - [M9 W1-0 10G WAN baseline profiling](../experiments/reports/m9-w1.md)
 - [M9 W1-1 10G WAN receiver buffer, lock attribution and allocator experiments](../experiments/reports/m9-w1-1.md)
 - [M9 W2/P6 QUIC congestion control and library selection A/B](../experiments/reports/m9-w2-p6.md)
+- [M9 high-bandwidth 10GE baseline](../experiments/reports/m9-hb-10ge.md)
+- [M9 high-bandwidth 10GE persistent-server comparison](../experiments/reports/m9-hb-10ge-persistent.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

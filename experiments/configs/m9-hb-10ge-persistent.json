@@ -1,0 +1,7 @@
+{
+  "description": "M9 high-bandwidth 10GE stage using the persistent server path (server --start/--stop + send --server-socket) with the HEAD 9de8845 static musl binary. Inherits all cases and host/interface defaults from m9-hb-10ge.json; persistent server transport and port range are fixed per (receiver, transport) group.",
+  "base_config": "m9-hb-10ge.json",
+  "server_mode": "persistent",
+  "qsync_bin": "/root/m9/qsync-hb-p",
+  "proc_name": "qsync-hb-p"
+}

@@ -41,6 +41,20 @@
 > busy、kill -9 sender/server、stop/restart 续传，约 212–230 MiB/s，
 > SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6.0 ms
 > （N=16）。设计见 `docs/persistent-server.md`。
+> 高带宽测试 10GE 阶段完成（2026-12-16）：使用 v0.3.0 发布二进制和
+> 10 GiB 非周期随机 tmpfs 数据（一次性 `server --stdio`，非常驻 server）；
+> 10GE LAN TCP+BBR/`auto` 正向 1121.1/1121.3、反向 1115.1/1114.9
+> MiB/s，QUIC N=1 216.5/229.0 MiB/s；10G WAN 正向 6 条件 TCP
+> 203.4/188.2/128.4/97.4/86.0/56.6、QUIC N=1
+> 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s，`auto` 在新内核发送端全选
+> TCP；全部正式测量 SHA-256 通过、UDP 错误 0。WAN 反向/老内核 CUBIC
+> 与 50GE/200GE 待执行。详见
+> [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
+> 常驻 server 与一次性 server 的 10GE 对照完成（2026-12-16）：HEAD
+> `9de8845` 常驻端完成 LAN 双向 + WAN 正向 6 条件，72/72 正式测量通过；
+> 24 组中位数变化中位数 -0.06%（范围 -5.56% 到 +1.48%），无系统性吞吐
+> 差异；完整队列约 3 小时 02 分，与一次性两阶段活动耗时几乎相同。
+> 详见 [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -502,6 +516,26 @@ required > budget => 退出码 2
   条件不运行回归矩阵、继续 quinn、不改产品代码/默认值/`auto`，
   不启动 P5。详见
   [P6 报告](../experiments/reports/m9-w2-p6.md)。
+- **2026-12-16**：高带宽测试计划 10GE 阶段完成（v0.3.0 发布二进制、
+  10 GiB 非周期随机 tmpfs 数据、一次性 `server --stdio`）：10GE LAN
+  TCP+BBR/`auto` 正向 1121.1/1121.3、反向 1115.1/1114.9 MiB/s
+  （接近 10GE 线速），QUIC N=1 216.5/229.0 MiB/s；10G WAN 正向
+  6 条件（100/200 ms × 0.01/0.1/1%，netem 10gbit）TCP
+  203.4/188.2/128.4/97.4/86.0/56.6、QUIC N=1
+  169.0/141.6/110.1/97.7/80.0/62.9 MiB/s；`auto` 在新内核发送端
+  全选 TCP+BBR；18/18 LAN 与 54/54 WAN 正式测量 `rc=0`、size/SHA
+  通过、UDP 错误 0。未改产品代码/默认值；WAN 反向/老内核 CUBIC、
+  10GE 扩展扫描和 50GE/200GE 待执行。详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
+- **2026-12-16**：常驻 server 与一次性 server 的 10GE 完整对照完成：
+  常驻端使用 HEAD `9de8845` 静态 musl，按接收端/固定 transport 分组
+  启动并串行复用，完成 LAN 双向 + WAN 正向 6 条件；常驻烟测 9/9、
+  完整矩阵 72/72 正式测量 `rc=0`、size/SHA-256 通过、UDP 错误 0。
+  与一次性 v0.3.0 结果相比，24 组中位数变化的中位数为 -0.06%
+  （范围 -5.56% 到 +1.48%），无系统性吞吐差异；完整队列约 3 小时
+  01 分 55 秒，与一次性两阶段活动耗时几乎相同。两臂二进制版本不同，
+  严格同二进制配对 A/B 未执行；未改代码或默认值。详见
+  [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 
@@ -670,6 +704,24 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   122.1/281.8/343.0 MiB/s，noq BBRv3 回退 20.9–28.9%，s2n BBRv2
   回退 19.8–30.6% 且 N=8 0/3 成功；P6 停止，继续 quinn。10G WAN
   仍是探索性专项，不承诺 10G 线速。
+- **高带宽 10GE 基线（2026-12-16）**：10 GiB 非周期随机 tmpfs 数据、
+  v0.3.0 发布二进制默认一次性 `server --stdio` 路径（不是常驻 server）。
+  10GE LAN TCP+BBR/`auto` 正向 1121.1/1121.3、反向 1115.1/1114.9
+  MiB/s（iperf3 1122–1128），QUIC N=1 正向 216.5、反向 229.0；
+  10G WAN 正向 6 条件（100/200 ms × 0.01/0.1/1%，netem 10gbit）
+  TCP 为 203.4/188.2/128.4/97.4/86.0/56.6 MiB/s，QUIC N=1 为
+  169.0/141.6/110.1/97.7/80.0/62.9；`auto` 在新内核发送端全部选
+  TCP+BBR。72 次正式测量全部 SHA-256 通过、UDP 错误 0；未改代码或
+  默认值。WAN 反向/老内核 CUBIC、10GE 扩展扫描与 50GE/200GE 待执行。
+  详见 [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
+- **常驻 server 10GE 对照（2026-12-16）**：常驻端 HEAD `9de8845`
+  静态 musl，一次性参照 v0.3.0；按接收端/固定 transport 分组
+  `--start`/`--stop` 并串行复用，完成 LAN 双向 + WAN 正向 6 条件，
+  72/72 正式测量 `rc=0`、size/SHA 通过；24 组中位数变化中位数
+  -0.06%（范围 -5.56% 到 +1.48%），无系统性吞吐差异；完整队列约
+  3 小时 02 分，与一次性两阶段活动耗时几乎相同。两臂二进制版本不同，
+  严格同二进制配对 A/B 未做。详见
+  [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
   后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
   必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
