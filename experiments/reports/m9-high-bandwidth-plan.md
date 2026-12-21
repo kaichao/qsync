@@ -3,12 +3,24 @@
 - **状态**：10GE 阶段已执行（2026-12-16），LAN 双向和 WAN 正向 6 条件
   结果见 [10GE 基线报告](m9-hb-10ge.md)；常驻 server 与一次性 server
   的 10GE 对照也已完成（2026-12-16），见
-  [常驻 server 对照报告](m9-hb-10ge-persistent.md)；WAN 反向/老内核
-  CUBIC 慢速点、10GE 扩展扫描和 50GE/200GE 阶段待执行。
+  [常驻 server 对照报告](m9-hb-10ge-persistent.md)；50GE LAN 阶段已完成
+  （2026-12-18，常驻单 server 多连接、32 GiB），见
+  [50GE 报告](m9-hb-50ge.md)；netem 可行性 v2（2026-12-21）显示 GSO
+  流量下 qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在
+  源端口均衡流 + UDP GRO 下取得 47.0Gbps（约 48.4Gbps wire）、0–0.002%
+  丢包的干净基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外
+  0.03–0.2%（47Gbps 报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，
+  且 GSO 丢包粒度仍为 46 个分段，50GE WAN 正式矩阵暂不启动。
+  WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描和 200GE 阶段待执行。
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
   `experiments/scripts/run_m9_hb.py`；使用 v0.3.0 发布二进制、10 GiB
   非周期随机 tmpfs 数据和一次性 `server --stdio` 路径；WAN 正向沿用
   W1-0 的 `netem ... rate 10gbit` 约定。
+- **50GE 执行入口**：`experiments/configs/m9-hb-50ge.json`、
+  `experiments/scripts/run_m9_hb.py`；使用 HEAD `5cd8678` 静态 musl、
+  32 GiB 非周期随机 tmpfs 数据、常驻单 server `--transport both` 串行
+  复用（QUIC N=4/8/16 按 N 分组启动）、CPU 绑定到 NIC 所在 NUMA，测试
+  期间临时将 bond `xmit_hash_policy` 设为 `layer3+4` 并在结束后恢复。
 - **目标**：围绕 10 GiB 以上单文件传输，验证 qsync 在 10GE/50GE/200GE LAN
   以及仿真 WAN 条件下的基线、扩展性和通用性。
 - **范围边界**：小文件不作为优化或验收场景；1 GiB 只用于开发短测和快速
@@ -140,7 +152,14 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    （2026-12-16 完成 LAN 双向与 WAN 正向 6 条件；WAN 反向/老内核 CUBIC 和
    10GE 扩展扫描待续；结果见 [10GE 报告](m9-hb-10ge.md)）。
 3. **50GE 扩展**：先做链路/iperf3 基线和 netem 可行性，再跑 qsync LAN 矩阵，
-   使用 32–64 GiB 文件；按结果决定是否补 WAN 条件。
+   使用 32–64 GiB 文件；按结果决定是否补 WAN 条件。2026-12-18 完成
+   32 GiB LAN 矩阵（常驻单 server 多连接），结果见
+   [50GE 报告](m9-hb-50ge.md)；netem v2（2026-12-21）显示 GSO 流量下
+   qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在源端口均衡
+   流 + UDP GRO 下取得 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包的
+   无 netem 基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外
+   0.03–0.2%（47Gbps 报价）及约 2.2%（52Gbps 报价）发送侧/链路损失，
+   且 GSO 丢包粒度为 46 个分段，50GE WAN 正式矩阵暂不启动。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试
    文件跑 LAN 基线。若确认受 P5、窗口或并发架构限制，再另行立项改造。
 5. **结果复测与收敛**：只对稳定复现的瓶颈做产品改动；改动后必须回归
@@ -154,5 +173,16 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
 - 硬件/交换机实际能力盘点和 LACP、MTU、哈希配置命令。
 - bond 接口发现、netem 端口过滤和每 slave/网卡统计的 harness 适配。
 - 测试文件大小和生成/校验方式（受 `tmpfs` 容量约束）。
-- 50GE/200GE 下 netem 可行性实测结果。
+- 50GE/200GE 下 netem 可行性实测结果：2026-12-18 初测使用 4 个 UDP
+  iperf3 进程无 netem 1.29 GiB/s、加 netem 0.39 GiB/s，未通过；2026-12-21
+  v2 用自写 UDP GSO 生成器（16 进程、64.4KB GSO 包拆 46×1400B）验证
+  `netem delay 100ms loss 0.01% limit 1000000 rate 50gbit` 在 qdisc 层
+  可承载约 50Gbps（发送 51.6Gbps、qdisc 约 50Gbps、87 丢弃）；同日
+  接收端诊断（`m9-hb-50ge-rxdiag-20261221/`）在源端口均衡流 + UDP GRO
+  下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线；
+  但 netem 50Gbit delay/rate 下仍有 qdisc 之外约 0.03–0.2%（47Gbps
+  报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，且 GSO 丢包粒度为
+  46 个分段（低速率验证 506 分段=11×46）。仍需定位/消除发送侧突发
+  丢包并确认 GSO 丢包语义，或改用硬件损伤仪/更高性能仿真；200GE
+  尚未评估。
 - 各阶段预注册的判定/停止条件，以及原始结果目录和报告命名。

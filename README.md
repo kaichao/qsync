@@ -27,6 +27,15 @@ WAN 正向 6 条件结果见
 常驻 server 与一次性 server 的 10GE 完整对照完成（2026-12-16）：
 72/72 正式测量通过，逐项吞吐中位数变化的中位数为 -0.06%，无系统性差异，
 详见 [常驻 server 对照报告](experiments/reports/m9-hb-10ge-persistent.md)。
+高带宽测试 50GE 阶段完成（2026-12-18，常驻单 server 多连接，32 GiB tmpfs）：
+LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s（全部选 TCP+BBR），
+反向 TCP 2182.6；QUIC N=1 正向 494.1、N=8 多连接 2098.8 MiB/s；
+39/39 正式测量通过。接收端诊断与 netem v3（2026-12-21）：源端口均衡流 +
+UDP GRO 的无 netem 接收基线达到 47.0Gbps（约 48.4Gbps wire）、0–0.002%
+丢包，但 netem 50Gbit delay/rate 下仍有 qdisc 之外发送侧/链路损失
+（约 0.03–0.2% @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段丢包
+粒度，50GE WAN 正式矩阵暂未启动。详见
+[M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。

@@ -47,7 +47,8 @@ SHA-256 一致）；每会话 QUIC endpoint 创建约 0.8 ms（N=1）到 3.5–6
 MiB/s、QUIC N=1 为 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s，`auto` 在
 支持 BBR 的新内核发送端全部选 TCP；全部 72 次正式测量 SHA-256 通过、
 UDP 错误为 0。本轮使用一次性 `server --stdio`，不是常驻 server；
-WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
+WAN 反向/老内核 CUBIC、10GE 扩展扫描和 200GE 待执行；50GE LAN 已于
+2026-12-18 完成，见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
 [10GE 基线报告](../experiments/reports/m9-hb-10ge.md)。
 常驻 server 对照完成（2026-12-16）：HEAD `9de8845` 二进制在完整
 10GE LAN 双向 + WAN 正向 6 条件上复用常驻 server，72/72 正式测量
@@ -55,6 +56,16 @@ WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
 中位数为 -0.06%（范围 -5.56% 到 +1.48%），未发现系统性吞吐差异；
 常驻总耗时与一次性两阶段活动耗时几乎相同（约 3 小时 02 分）。详见
 [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+高带宽 50GE 阶段完成（2026-12-18，常驻单 server 多连接，32 GiB）：
+LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s，反向 TCP 2182.6；
+QUIC N=1 正向 494.1、N=8 多连接 2098.8 MiB/s；39/39 正式测量通过。
+正向 TCP 受 LACP slave 偏斜、单连接约 1 GiB/s 和接收端扩展限制，
+未达 50GE 线速；接收端诊断与 netem v3（2026-12-21）在源端口均衡流 +
+UDP GRO 下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包
+基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外发送侧/链路损失
+（约 0.03–0.2% @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段丢包
+粒度，50GE WAN 正式矩阵暂不启动。详见
+[50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 建议阅读顺序
 
@@ -99,6 +110,8 @@ WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
     10GE LAN 双向、WAN 正向 6 条件、1 GiB 烟测和链路基线。
 24. [M9 高带宽 10GE 常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)：
     常驻 server 完整 10GE 矩阵、与一次性 server 的逐项吞吐对照和连续会话验证。
+25. [M9 高带宽 50GE 基线报告](../experiments/reports/m9-hb-50ge.md)：
+    常驻单 server 多连接 32 GiB LAN 矩阵、链路/NUMA/netem 可行性和瓶颈分析。
 
 ## 设计与计划
 
@@ -143,7 +156,7 @@ WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
-| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；WAN 反向/老内核 CUBIC、扩展扫描和 50GE/200GE 待执行 |
+| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线，但 netem 50Gbit 仍有 qdisc 外发送侧损失和 GSO 46 分段粒度，50GE WAN 暂不启动；WAN 反向/老内核 CUBIC、10GE 扩展扫描、50GE WAN 和 200GE 待执行 |
 
 ## 实验报告
 
@@ -167,6 +180,7 @@ WAN 反向/老内核 CUBIC 和 50GE/200GE 待执行。详见
 - [M9 W2/P6 QUIC congestion control and library selection A/B](../experiments/reports/m9-w2-p6.md)
 - [M9 high-bandwidth 10GE baseline](../experiments/reports/m9-hb-10ge.md)
 - [M9 high-bandwidth 10GE persistent-server comparison](../experiments/reports/m9-hb-10ge-persistent.md)
+- [M9 high-bandwidth 50GE baseline](../experiments/reports/m9-hb-50ge.md)
 
 实验配置和运行脚本在 [`experiments/`](../experiments/README.md)；原始结果在
 `experiments/results/`，不入库；测试数据在 `testdata/`，不入库。

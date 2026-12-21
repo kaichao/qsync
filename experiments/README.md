@@ -277,6 +277,34 @@ python3 -I experiments/scripts/run_m9_hb.py \
   --fetch experiments/results/m9-hb-10ge-persistent-<timestamp>
 ```
 
+## M9 high-bandwidth 50GE tests
+
+高带宽测试计划的 50GE 阶段配置为 `experiments/configs/m9-hb-50ge.json`
+（占位主机和不含部署细节；实际主机端点、工作目录和 affinity 由未入库的
+本地 override 提供），复用 `experiments/scripts/run_m9_hb.py`。该阶段
+固定使用常驻单 server 多连接路径（`server_mode=persistent`、
+`persistent_transport_mode=both`，`--transport both` 串行复用；QUIC
+N=4/8/16 按 N 分组启动），测试期临时把 bond `xmit_hash_policy` 设为
+`layer3+4`，队列结束恢复：
+
+```bash
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-50ge.json --dry-run
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-50ge.json --launch --cases HB50-SMOKE
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-50ge.json \
+  --launch --cases HB50-LAN,HB50-SCAN --timeout 1200
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-50ge.json --status
+python3 -I experiments/scripts/run_m9_hb.py \
+  --config experiments/configs/m9-hb-50ge.json \
+  --fetch experiments/results/m9-hb-50ge-formal-<timestamp>
+```
+
+原始结果在 `experiments/results/m9-hb-50ge-*`（不入库）；50GE 报告见
+`reports/m9-hb-50ge.md`，测试计划见 `reports/m9-high-bandwidth-plan.md`。
+
 ## Report template
 
 Copy `reports/TEMPLATE.md` to `reports/<experiment>.md` and fill it in after the

@@ -220,6 +220,15 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
   未发现系统性吞吐差异；常驻完整队列约 3 小时 01 分 55 秒，与一次性两阶段
   活动耗时几乎相同。注意两臂二进制版本不同（常驻 HEAD vs 一次性 v0.3.0）。
   详见 [10GE 常驻对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+- 常驻 server 50GE 阶段验证（2026-12-18）：同一 HEAD `5cd8678` 二进制
+  通过 `server --transport both` 串行复用完成 32 GiB LAN 矩阵（5 组
+  server：接收端 A/B N=1、接收端 B N=4/8/16；控制 socket 权限 0600）；
+  烟测 9/9、probe 12/12、正式 39/39 `rc=0`、size/SHA-256 通过，所有组
+  正常 `--start`/`--stop` 且 socket 清理。50GE 正向 TCP/`auto` 中位数
+  3678.5/3213.7 MiB/s，反向 TCP 2182.6；QUIC N=1/4/8/16 正向为
+  494.1/1695.4/2098.8/1916.1 MiB/s。吞吐仍未用满 50GE，瓶颈在 LACP
+  分流和接收端处理，不在常驻控制路径。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 - 文档同步：用户指南、实现规格、路线图、AGENTS、文档索引和 CHANGELOG。
 
 待执行：

@@ -140,6 +140,8 @@ FIELDS = [
     "recv_nic_tx_drops",
     "recv_nic_missed_irqs",
     "recv_nic_rx_l4_csum_errors",
+    "sender_slave_netdev",
+    "recv_slave_netdev",
     "note",
 ]
 
@@ -155,6 +157,8 @@ LINK_FIELDS = [
     "mib_s_received",
     "retransmits",
     "bytes",
+    "sender_slave_netdev",
+    "receiver_slave_netdev",
     "error",
 ]
 
@@ -191,24 +195,45 @@ read_snmp_udp() {
   }}' /proc/net/snmp
 }
 
-read_netdev() {
-  local suffix="$1"
-  awk -v dev="$iface" '{line=$0; sub(/^[ \t]+/, "", line);
+read_netdev_one() {
+  local dev="$1" suffix="$2" prefix="$3"
+  awk -v dev="$dev" '{line=$0; sub(/^[ \t]+/, "", line);
     if (index(line, dev ":") == 1) {sub(/^[^:]*:/, "", line); print line}}' /proc/net/dev |
-  awk -v s="$suffix" '{
-    print "iface_rx_bytes" s "=" $1;
-    print "iface_rx_packets" s "=" $2;
-    print "iface_rx_errs" s "=" $3;
-    print "iface_rx_drop" s "=" $4;
-    print "iface_tx_bytes" s "=" $9;
-    print "iface_tx_packets" s "=" $10;
-    print "iface_tx_errs" s "=" $11;
-    print "iface_tx_drop" s "=" $12
+  awk -v s="$suffix" -v p="$prefix" '{
+    print p "rx_bytes" s "=" $1;
+    print p "rx_packets" s "=" $2;
+    print p "rx_errs" s "=" $3;
+    print p "rx_drop" s "=" $4;
+    print p "tx_bytes" s "=" $9;
+    print p "tx_packets" s "=" $10;
+    print p "tx_errs" s "=" $11;
+    print p "tx_drop" s "=" $12
   }'
 }
 
+read_netdev() {
+  local suffix="$1"
+  read_netdev_one "$iface" "$suffix" "iface_"
+  if [ -r "/sys/class/net/$iface/bonding/slaves" ]; then
+    for dev in $(cat "/sys/class/net/$iface/bonding/slaves"); do
+      read_netdev_one "$dev" "$suffix" "slave_${dev}_"
+    done
+  fi
+}
+
 read_irq() {
-  grep -i "$iface" /proc/interrupts 2>/dev/null |
+  local devs="$iface"
+  if [ -r "/sys/class/net/$iface/bonding/slaves" ]; then
+    devs=$(cat "/sys/class/net/$iface/bonding/slaves")
+  fi
+  for dev in $devs; do
+    pci=$(basename "$(readlink -f "/sys/class/net/$dev/device" 2>/dev/null)")
+    if [ -n "$pci" ] && [ "$pci" != "." ]; then
+      grep -F "pci:$pci" /proc/interrupts 2>/dev/null
+    else
+      grep -i "$dev" /proc/interrupts 2>/dev/null
+    fi
+  done |
     awk '{s=0; for (i=2; i<=NF; i++) {
       if ($i ~ /^[0-9]+$/) s+=$i; else break
     } print s}' |
@@ -217,7 +242,13 @@ read_irq() {
 
 read_nic_stats() {
   local suffix="$1"
-  ethtool -S "$iface" 2>/dev/null | awk -v s="$suffix" -F': ' '
+  local devs="$iface"
+  if [ -r "/sys/class/net/$iface/bonding/slaves" ]; then
+    devs=$(cat "/sys/class/net/$iface/bonding/slaves")
+  fi
+  for dev in $devs; do
+    ethtool -S "$dev" 2>/dev/null
+  done | awk -v s="$suffix" -F': ' '
     { n=$2; sub(/^[ \t]+/, "", n); sub(/[ \t]+$/, "", n);
       v=$3; sub(/[ \t]+$/, "", v);
       if (n ~ /^(rx_discards|rx_errors|rx_drops|rx_buf_errors|missed_irqs|tx_errors|tx_discards|tx_drops|rx_l4_csum_errors|rx_ucast_bytes|tx_ucast_bytes)$/ && v ~ /^[0-9]+$/) {
@@ -322,6 +353,7 @@ CONTROL_HOST = ""
 HOSTS = []
 ORIG_CC = {}
 ORIG_SYSCTL = {}
+ORIG_BOND = {}
 SOURCE_HASH = {}
 
 
@@ -461,7 +493,15 @@ def persistent_mode():
     return CFG.get("server_mode", "oneshot") == "persistent"
 
 
+def cpu_prefix(cpus):
+    if not cpus:
+        return ""
+    return f"taskset -c {shlex.quote(str(cpus))} "
+
+
 def persistent_transport(case, protocol):
+    if CFG.get("persistent_transport_mode") == "both":
+        return "both"
     if protocol in ("tcp", "quic"):
         return protocol
     if protocol == "auto":
@@ -469,8 +509,13 @@ def persistent_transport(case, protocol):
     raise RuntimeError(f"unsupported protocol {protocol!r} in persistent mode")
 
 
-def control_socket_path(receiver, transport):
-    return f"{workdir()}/control-{receiver}-{transport}.sock"
+def control_socket_path(receiver, transport, connections=1):
+    suffix = "" if connections == 1 else f"-n{connections}"
+    return f"{workdir()}/control-{receiver}-{transport}{suffix}.sock"
+
+
+def case_quic_connections(case):
+    return max(int(case.get("quic_connections", 1)), 1)
 
 
 def build_persistent_groups(cases):
@@ -480,7 +525,8 @@ def build_persistent_groups(cases):
         for protocol in case["protocols"]:
             receiver = other_host(case["sender"])
             transport = persistent_transport(case, protocol)
-            key = (receiver, transport)
+            connections = case_quic_connections(case) if transport in ("quic", "both") else 1
+            key = (receiver, transport, connections)
             if key not in members:
                 members[key] = []
                 order.append(key)
@@ -489,12 +535,13 @@ def build_persistent_groups(cases):
             members[key].append(item)
     groups = []
     for key in order:
-        receiver, transport = key
+        receiver, transport, connections = key
         warmups, measured = build_schedule(members[key])
         groups.append(
             {
                 "receiver": receiver,
                 "transport": transport,
+                "quic_connections": connections,
                 "warmups": warmups,
                 "measured": measured,
             }
@@ -502,9 +549,10 @@ def build_persistent_groups(cases):
     return groups
 
 
-def start_persistent_server(receiver, transport, socket_path):
+def start_persistent_server(receiver, transport, socket_path, quic_connections=1):
     qbin = CFG["qsync_bin"]
-    port = CFG["data_port"]
+    port = int(CFG["data_port"])
+    connections = int(quic_connections) if transport in ("quic", "both") else 1
     parent = str(Path(socket_path).parent)
     call_on(
         receiver,
@@ -514,10 +562,11 @@ def start_persistent_server(receiver, transport, socket_path):
         timeout=60,
     )
     command = (
+        f"{cpu_prefix(CFG.get('receiver_cpu_affinity') or CFG.get('cpu_affinity'))}"
         f"{shlex.quote(qbin)} server --start "
         f"--control-socket {shlex.quote(socket_path)} "
-        f"--transport {transport} --port-range {port}-{port} "
-        "--quic-connections 1 --quic-udp-buffer 67108864B "
+        f"--transport {transport} --port-range {port}-{port + connections - 1} "
+        f"--quic-connections {connections} --quic-udp-buffer 67108864B "
         "--checkpoint-bytes 16777216B --checkpoint-interval 100ms "
         "--idle-timeout 60000ms"
     )
@@ -534,7 +583,7 @@ def start_persistent_server(receiver, transport, socket_path):
     ).stdout.strip()
     print(
         f"PERSISTENT server started receiver={receiver} transport={transport} "
-        f"socket={socket_path} mode={mode}",
+        f"quic_connections={connections} socket={socket_path} mode={mode}",
         flush=True,
     )
 
@@ -597,21 +646,22 @@ def ensure_source(host, size_mib):
 def source_sha256(host, size_mib):
     key = (host, size_mib)
     if key not in SOURCE_HASH:
-        path = source_path(size_mib)
-        result = call_on(
-            host, f"sha256sum {shlex.quote(path)} 2>/dev/null || true", timeout=300
-        )
-        fields = result.stdout.split()
-        SOURCE_HASH[key] = fields[0] if fields else ""
+        SOURCE_HASH[key] = sha256_on(host, source_path(size_mib))
     return SOURCE_HASH[key]
 
 
 def sha256_on(host, path):
-    result = call_on(
-        host, f"sha256sum {shlex.quote(path)} 2>/dev/null || true", timeout=300
+    quoted = shlex.quote(path)
+    command = (
+        "if command -v openssl >/dev/null 2>&1; then "
+        f"openssl dgst -sha256 {quoted} 2>/dev/null; "
+        f"else sha256sum {quoted} 2>/dev/null; fi; true"
     )
-    fields = result.stdout.split()
-    return fields[0] if fields else ""
+    result = call_on(host, command, timeout=300)
+    for token in result.stdout.split():
+        if len(token) == 64 and all(c in "0123456789abcdefABCDEF" for c in token):
+            return token.lower()
+    return ""
 
 
 def collect_env(host):
@@ -634,6 +684,30 @@ def collect_env(host):
         f"grep -i {shlex.quote(iface)} /proc/interrupts 2>/dev/null || true",
         timeout=30,
     ).stdout
+    bond_slaves = call_on(
+        host,
+        f"cat /sys/class/net/{shlex.quote(iface)}/bonding/slaves 2>/dev/null || true",
+        timeout=30,
+    ).stdout.split()
+    bonding = call_on(
+        host,
+        f"cat /proc/net/bonding/{shlex.quote(iface)} 2>/dev/null || true",
+        timeout=30,
+    ).stdout
+    bond_hash = call_on(
+        host,
+        f"awk '{{print $1}}' "
+        f"/sys/class/net/{shlex.quote(iface)}/bonding/xmit_hash_policy "
+        "2>/dev/null || true",
+        timeout=30,
+    ).stdout.strip()
+    slave_ethtool = {}
+    for slave in bond_slaves:
+        slave_ethtool[slave] = call_on(
+            host,
+            f"ethtool -k {shlex.quote(slave)} 2>&1 || true",
+            timeout=30,
+        ).stdout
     return {
         "kernel": call_on(host, "uname -r", timeout=30, check=True).stdout.strip(),
         "nproc": call_on(
@@ -666,7 +740,73 @@ def collect_env(host):
         "ethtool_g": ethtool_g,
         "ethtool_x": ethtool_x,
         "interrupts": interrupts,
+        "bond_slaves": bond_slaves,
+        "bonding": bonding,
+        "bond_xmit_hash_policy": bond_hash,
+        "slave_ethtool_k": slave_ethtool,
     }
+
+
+def bond_hash_path():
+    return (
+        f"/sys/class/net/{shlex.quote(CFG['iface'])}/bonding/xmit_hash_policy"
+    )
+
+
+def tune_bond(host):
+    wanted = CFG.get("bond_xmit_hash_policy")
+    if not wanted:
+        return None
+    path = bond_hash_path()
+    original = call_on(
+        host,
+        f"awk '{{print $1}}' {path} 2>/dev/null || true",
+        timeout=30,
+    ).stdout.strip()
+    if not original:
+        raise RuntimeError(f"{host}: no {path}; not a bond interface")
+    ORIG_BOND[host] = original
+    if original != wanted:
+        call_on(
+            host,
+            f"printf '%s\\n' {shlex.quote(wanted)} > {path}",
+            timeout=30,
+            check=True,
+        )
+        actual = call_on(
+            host, f"awk '{{print $1}}' {path}", timeout=30, check=True
+        ).stdout.strip()
+        if actual != wanted:
+            raise RuntimeError(
+                f"{host}: bond xmit_hash_policy is {actual}, wanted {wanted}"
+            )
+        print(
+            f"BOND tuned host={host} xmit_hash_policy {original} -> {actual}",
+            flush=True,
+        )
+    return original
+
+
+def restore_bond(host):
+    original = ORIG_BOND.pop(host, None)
+    if not original:
+        return
+    path = bond_hash_path()
+    try:
+        call_on(
+            host,
+            f"printf '%s\\n' {shlex.quote(original)} > {path}",
+            timeout=30,
+        )
+        current = call_on(
+            host, f"awk '{{print $1}}' {path} 2>/dev/null || true", timeout=30
+        ).stdout.strip()
+        print(
+            f"BOND restored host={host} xmit_hash_policy={current}",
+            flush=True,
+        )
+    except Exception as error:
+        print(f"BOND restore failed host={host}: {error}", flush=True)
 
 
 def prepare(cases, out_dir):
@@ -690,7 +830,10 @@ def prepare(cases, out_dir):
             timeout=30,
             check=True,
         )
+        bond_initial = tune_bond(host)
         env[host] = collect_env(host)
+        if bond_initial:
+            env[host]["bond_xmit_hash_policy_initial"] = bond_initial
         qsha[host] = env[host]["qsync_sha256"]
         ORIG_SYSCTL[host] = call_on(
             host,
@@ -719,8 +862,23 @@ def prepare(cases, out_dir):
     sizes_by_host = {}
     for case in cases:
         sizes_by_host.setdefault(case["sender"], set()).add(case["size_mib"])
-    for host, sizes in sizes_by_host.items():
-        for size_mib in sorted(sizes):
+    source_jobs = [
+        (host, size_mib)
+        for host, sizes in sizes_by_host.items()
+        for size_mib in sorted(sizes)
+    ]
+    if len(source_jobs) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(source_jobs)) as pool:
+            futures = [
+                pool.submit(ensure_source, host, size_mib)
+                for host, size_mib in source_jobs
+            ]
+            for future in futures:
+                future.result()
+    else:
+        for host, size_mib in source_jobs:
             ensure_source(host, size_mib)
 
     (out_dir / "env.json").write_text(json.dumps(env, indent=2))
@@ -809,9 +967,9 @@ def qsync_command(case, protocol, src, dst, persistent_socket=None):
     width = 1 if protocol == "tcp" else connections
     parallel = int(case.get("parallel", CFG["tcp"]["parallel"]))
     if persistent_socket:
-        if connections != 1:
+        if connections > parallel:
             raise RuntimeError(
-                "persistent server matrix currently requires quic_connections=1"
+                f"persistent quic_connections={connections} exceeds parallel={parallel}"
             )
         values = [
             CFG["qsync_bin"],
@@ -854,7 +1012,11 @@ def qsync_command(case, protocol, src, dst, persistent_socket=None):
         values.extend(
             ["--quic-udp-buffer", f"{int(case['quic_udp_buffer_mib'])}MiB"]
         )
-    return " ".join(shlex.quote(value) for value in values)
+    command = " ".join(shlex.quote(value) for value in values)
+    sender_cpus = CFG.get("sender_cpu_affinity") or CFG.get("cpu_affinity")
+    if sender_cpus:
+        command = cpu_prefix(sender_cpus) + command
+    return command
 
 
 def start_sampler(host, tag):
@@ -981,6 +1143,42 @@ def parse_cpu_metrics(values, prefix):
                     result[prefix + "nic_" + nic_key] = diff
         except ValueError:
             pass
+    slave_values = {}
+    for key, value in values.items():
+        match = re.match(
+            r"^slave_(.+)_(rx_bytes|rx_packets|rx_errs|rx_drop|"
+            r"tx_bytes|tx_packets|tx_errs|tx_drop)_(start|end)$",
+            key,
+        )
+        if match:
+            dev, field, pos = match.groups()
+            slave_values.setdefault(dev, {})[f"{field}_{pos}"] = value
+    slaves = {}
+    for dev in sorted(slave_values):
+        raw = slave_values[dev]
+        deltas = {}
+        for field in (
+            "rx_bytes",
+            "rx_packets",
+            "rx_errs",
+            "rx_drop",
+            "tx_bytes",
+            "tx_packets",
+            "tx_errs",
+            "tx_drop",
+        ):
+            start = raw.get(field + "_start")
+            end = raw.get(field + "_end")
+            try:
+                diff = int(end) - int(start)
+            except (TypeError, ValueError):
+                continue
+            if diff >= 0:
+                deltas[field] = diff
+        if deltas:
+            slaves[dev] = deltas
+    if slaves:
+        result[prefix + "slave_netdev"] = json.dumps(slaves, sort_keys=True)
     return result
 
 
@@ -1145,7 +1343,14 @@ def run_case(case, protocol, run_index, phase, out_dir, args, persistent_socket=
             timeout=60,
         ).stdout.strip()
         row["size_ok"] = stat.isdigit() and int(stat) == size_bytes
-        if phase == "measured" and case.get("verify") and row["size_ok"]:
+        verify_runs = case.get("verify_runs")
+        should_verify = verify_runs is None or run_index in verify_runs
+        if (
+            phase == "measured"
+            and case.get("verify")
+            and should_verify
+            and row["size_ok"]
+        ):
             source_hash = source_sha256(sender, size_mib)
             dest_hash = sha256_on(receiver, dst)
             row["sha_ok"] = bool(source_hash) and source_hash == dest_hash
@@ -1196,6 +1401,7 @@ def update_status(out_dir, state, **extra):
 def restore_all():
     for host in HOSTS:
         clear_netem(host)
+        restore_bond(host)
         if host in ORIG_CC and ORIG_CC[host]:
             try:
                 call_on(
@@ -1238,10 +1444,58 @@ def parse_iperf_json(text):
     }
 
 
+def read_netdev_counters(host):
+    iface = CFG["iface"]
+    command = (
+        f"devs=$(cat /sys/class/net/{shlex.quote(iface)}/bonding/slaves 2>/dev/null); "
+        f"[ -z \"$devs\" ] && devs={shlex.quote(iface)}; "
+        "for d in $devs; do "
+        "awk -v d=\"$d\" '{line=$0; sub(/^[ \\t]+/, \"\", line); "
+        "if (index(line, d \":\") == 1) {sub(/^[^:]*:/, \"\", line); "
+        "print d, line}}' /proc/net/dev; "
+        "done"
+    )
+    result = call_on(host, command, timeout=30)
+    values = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 13:
+            continue
+        try:
+            values[parts[0]] = {
+                "rx_bytes": int(parts[1]),
+                "rx_packets": int(parts[2]),
+                "rx_drop": int(parts[4]),
+                "tx_bytes": int(parts[9]),
+                "tx_packets": int(parts[10]),
+                "tx_drop": int(parts[12]),
+            }
+        except ValueError:
+            continue
+    return values
+
+
+def netdev_delta(before, after):
+    delta = {}
+    for dev, cur in sorted(after.items()):
+        prev = before.get(dev)
+        if not prev:
+            continue
+        entry = {}
+        for key in ("rx_bytes", "rx_packets", "rx_drop", "tx_bytes", "tx_packets", "tx_drop"):
+            diff = cur.get(key, 0) - prev.get(key, 0)
+            if diff >= 0:
+                entry[key] = diff
+        if entry:
+            delta[dev] = entry
+    return delta
+
+
 def run_link_baseline(out_dir, args):
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "link-baseline").mkdir(exist_ok=True)
     iperf = CFG.get("iperf3", {})
+    iperf_cpus = iperf.get("cpu_affinity")
     port = int(iperf.get("port", 4433))
     seconds = int(iperf.get("seconds", 8))
     omit = int(iperf.get("omit", 2))
@@ -1266,7 +1520,10 @@ def run_link_baseline(out_dir, args):
     try:
         for host in HOSTS:
             clear_netem(host)
+            bond_initial = tune_bond(host)
             env[host] = collect_env(host)
+            if bond_initial:
+                env[host]["bond_xmit_hash_policy_initial"] = bond_initial
             env[host]["iperf3_version"] = call_on(
                 host, "iperf3 --version 2>&1 | head -1", timeout=30
             ).stdout.strip()
@@ -1281,8 +1538,8 @@ def run_link_baseline(out_dir, args):
             )
             start = call_on(
                 receiver,
-                f"nohup iperf3 -s -p {port} > {shlex.quote(log_path)} 2>&1 "
-                "< /dev/null & echo $!",
+                f"nohup {cpu_prefix(iperf_cpus)}iperf3 -s -p {port} "
+                f"> {shlex.quote(log_path)} 2>&1 < /dev/null & echo $!",
                 timeout=30,
                 check=True,
             )
@@ -1301,10 +1558,15 @@ def run_link_baseline(out_dir, args):
                         mode="link-baseline",
                     )
                     cmd = (
-                        f"iperf3 -c {shlex.quote(target_ip)} -p {port} "
+                        f"{cpu_prefix(iperf_cpus)}iperf3 -c "
+                        f"{shlex.quote(target_ip)} -p {port} "
                         f"-P {parallel} -t {seconds} -O {omit} -J"
                     )
+                    sender_before = read_netdev_counters(sender)
+                    receiver_before = read_netdev_counters(receiver)
                     result = call_on(sender, cmd, timeout=seconds + 60)
+                    sender_after = read_netdev_counters(sender)
+                    receiver_after = read_netdev_counters(receiver)
                     raw_name = f"{direction}-p{parallel}.json"
                     (out_dir / "link-baseline" / raw_name).write_text(
                         result.stdout + result.stderr
@@ -1321,6 +1583,14 @@ def run_link_baseline(out_dir, args):
                         "mib_s_received": "",
                         "retransmits": "",
                         "bytes": "",
+                        "sender_slave_netdev": json.dumps(
+                            netdev_delta(sender_before, sender_after),
+                            sort_keys=True,
+                        ),
+                        "receiver_slave_netdev": json.dumps(
+                            netdev_delta(receiver_before, receiver_after),
+                            sort_keys=True,
+                        ),
                         "error": "",
                     }
                     try:
@@ -1334,7 +1604,9 @@ def run_link_baseline(out_dir, args):
                     )
                     print(
                         f"LINK {direction} p={parallel}: "
-                        f"{row['mib_s_received'] or '-'} MiB/s rc={row['rc']}",
+                        f"{row['mib_s_received'] or '-'} MiB/s rc={row['rc']} "
+                        f"sender_slaves={row['sender_slave_netdev']} "
+                        f"receiver_slaves={row['receiver_slave_netdev']}",
                         flush=True,
                     )
             finally:
@@ -1373,6 +1645,9 @@ def run_link_baseline(out_dir, args):
             mode="link-baseline",
         )
         raise
+    finally:
+        for host in HOSTS:
+            restore_bond(host)
 
 
 def remote_main(args):
@@ -1421,7 +1696,8 @@ def remote_main(args):
             for group in groups:
                 receiver = group["receiver"]
                 transport = group["transport"]
-                socket_path = control_socket_path(receiver, transport)
+                connections = int(group.get("quic_connections", 1))
+                socket_path = control_socket_path(receiver, transport, connections)
                 update_status(
                     out_dir,
                     "running",
@@ -1429,6 +1705,7 @@ def remote_main(args):
                     current_action="start_server",
                     group_receiver=receiver,
                     group_transport=transport,
+                    group_quic_connections=connections,
                     completed_rows=len(rows),
                     total_runs=total_runs,
                     total_warmup=total_warmup,
@@ -1436,7 +1713,9 @@ def remote_main(args):
                     server_mode=server_mode,
                 )
                 try:
-                    start_persistent_server(receiver, transport, socket_path)
+                    start_persistent_server(
+                        receiver, transport, socket_path, connections
+                    )
                     for case, protocol, run_index, phase in group["warmups"]:
                         update_status(
                             out_dir,
@@ -1631,7 +1910,8 @@ def local_dry_run(args):
         for group in build_persistent_groups(cases):
             print(
                 f"GROUP receiver={group['receiver']} "
-                f"transport={group['transport']}"
+                f"transport={group['transport']} "
+                f"quic_connections={group.get('quic_connections', 1)}"
             )
             items = group["warmups"] + group["measured"]
             for case, protocol, run_index, phase in items:
@@ -1653,23 +1933,30 @@ def local_dry_run(args):
     return 0
 
 
+def remote_dirs(cfg):
+    rdir = cfg.get("remote_dir") or REMOTE_DIR
+    rout = cfg.get("remote_out") or f"{rdir}/out"
+    return rdir, rout
+
+
 def local_launch(args):
     cfg = load_merged_config(args.config)
     control = cfg.get("control_host") or list(cfg["hosts"].keys())[0]
     target = cfg["hosts"][control]["ssh"]
+    remote_dir, remote_out = remote_dirs(cfg)
     script_text = Path(__file__).read_text()
     merged_text = json.dumps(cfg, indent=2)
-    local_ssh(target, f"mkdir -p {shlex.quote(REMOTE_DIR)}", timeout=60, check=True)
+    local_ssh(target, f"mkdir -p {shlex.quote(remote_dir)}", timeout=60, check=True)
     local_ssh(
         target,
-        f"cat > {shlex.quote(REMOTE_DIR + '/run_m9_hb.py')}",
+        f"cat > {shlex.quote(remote_dir + '/run_m9_hb.py')}",
         timeout=60,
         input_data=script_text,
         check=True,
     )
     local_ssh(
         target,
-        f"cat > {shlex.quote(REMOTE_DIR + '/config.json')}",
+        f"cat > {shlex.quote(remote_dir + '/config.json')}",
         timeout=60,
         input_data=merged_text,
         check=True,
@@ -1679,7 +1966,7 @@ def local_launch(args):
         "--config",
         "config.json",
         "--out-dir",
-        shlex.quote(REMOTE_OUT),
+        shlex.quote(remote_out),
         "--timeout",
         str(args.timeout),
     ]
@@ -1693,8 +1980,8 @@ def local_launch(args):
         remote_args.append("--keep-outputs")
     args_text = " ".join(remote_args)
     launch = (
-        f"cd {shlex.quote(REMOTE_DIR)} && rm -f run.pid run.log && "
-        f"rm -rf {shlex.quote(REMOTE_OUT)} && mkdir -p {shlex.quote(REMOTE_OUT)}; "
+        f"cd {shlex.quote(remote_dir)} && rm -f run.pid run.log && "
+        f"rm -rf {shlex.quote(remote_out)} && mkdir -p {shlex.quote(remote_out)}; "
         "(if command -v setsid >/dev/null 2>&1; then "
         f"nohup setsid /usr/bin/python run_m9_hb.py {args_text} "
         "> run.log 2>&1 < /dev/null & "
@@ -1705,7 +1992,7 @@ def local_launch(args):
     )
     result = local_ssh(target, launch, timeout=60, check=True)
     pid = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
-    print(f"launched remote queue pid={pid} dir={REMOTE_DIR} out={REMOTE_OUT}")
+    print(f"launched remote queue pid={pid} dir={remote_dir} out={remote_out}")
     return 0
 
 
@@ -1713,12 +2000,13 @@ def local_status(args):
     cfg = load_merged_config(args.config)
     control = cfg.get("control_host") or list(cfg["hosts"].keys())[0]
     target = cfg["hosts"][control]["ssh"]
+    remote_dir, remote_out = remote_dirs(cfg)
     command = (
-        f"if [ -f {shlex.quote(REMOTE_OUT + '/status.json')} ]; then "
-        f"cat {shlex.quote(REMOTE_OUT + '/status.json')}; "
+        f"if [ -f {shlex.quote(remote_out + '/status.json')} ]; then "
+        f"cat {shlex.quote(remote_out + '/status.json')}; "
         "else echo '{\"state\":\"no-status\"}'; fi; "
         "echo '--- log tail ---'; "
-        f"tail -n {int(args.tail)} {shlex.quote(REMOTE_DIR + '/run.log')} "
+        f"tail -n {int(args.tail)} {shlex.quote(remote_dir + '/run.log')} "
         "2>/dev/null || true"
     )
     result = local_ssh(target, command, timeout=60)
@@ -1730,7 +2018,8 @@ def local_fetch(args):
     cfg = load_merged_config(args.config)
     control = cfg.get("control_host") or list(cfg["hosts"].keys())[0]
     target = cfg["hosts"][control]["ssh"]
-    command = f"tar -C {shlex.quote(REMOTE_OUT)} -czf - ."
+    remote_dir, remote_out = remote_dirs(cfg)
+    command = f"tar -C {shlex.quote(remote_out)} -czf - ."
     result = subprocess.run(
         ["ssh", *SSH_OPTS, target, command],
         stdout=subprocess.PIPE,
@@ -1742,7 +2031,7 @@ def local_fetch(args):
     dest.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
         archive.extractall(dest)
-    print(f"fetched {REMOTE_OUT} -> {dest}")
+    print(f"fetched {remote_out} -> {dest}")
     return 0
 
 

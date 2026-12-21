@@ -1224,7 +1224,8 @@ D3（发布验证，已完成 2026-12-14）：
   0.01/0.1/1%，netem 10gbit）TCP 203.4/188.2/128.4/97.4/86.0/56.6、
   QUIC N=1 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s；`auto` 在新内核
   发送端全选 TCP+BBR。全部 72 次正式测量 SHA-256 通过、UDP 错误 0；
-  未改代码或默认值。WAN 反向/老内核 CUBIC 与 50GE/200GE 待执行。详见
+  未改代码或默认值。WAN 反向/老内核 CUBIC 与 200GE 待执行；50GE LAN
+  于 2026-12-18 完成，见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
   [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **2026-12-16**：常驻 server 与一次性 server 的 10GE 完整对照完成：
   常驻端使用 HEAD `9de8845` 静态 musl，按接收端/固定 transport 分组
@@ -1234,6 +1235,26 @@ D3（发布验证，已完成 2026-12-14）：
   到 +1.48%），无系统性吞吐差异；完整队列约 3 小时 02 分，与一次性
   两阶段活动耗时几乎相同。详见
   [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+- **2026-12-18**：高带宽 50GE LAN 阶段完成（32 GiB tmpfs、常驻单
+  server `--transport both` 串行复用、CPU 绑定 NIC 所在 NUMA、测试期
+  bond `layer3+4`）。QUIC N=1 正向中位数 494.1 MiB/s、反向 420.7；
+  正向扩展扫描 N=1/4/8/16 为 505.1/1695.4/2098.8/1916.1 MiB/s
+  （P=32，N=8 为最优点）；N=16 接收端 `UdpRcvbufErrors` 约
+  77k–88k、采样 CPU 约 757%，说明 64 MiB 总 UDP 缓冲预算和接收端
+  CPU 是后续优化点。TCP 正向/反向中位数 3678.5/2182.6 MiB/s，仍未
+  用满 50GE；50GE WAN 因软件 netem 初测未通过暂不启动。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-21**：50GE netem 可行性 v2 和接收端可行性诊断完成。
+  v2 用 UDP GSO 生成器验证 `netem delay 100ms loss 0.01% limit
+  1000000 rate 50gbit` 在 qdisc 层可承载约 50Gbps（发送 51.6Gbps、
+  qdisc 87 丢弃）；接收端诊断发现无 GRO/未均衡流时接收端在约
+  42–44Gbps 饱和，源端口均衡流 + UDP GRO 下无 netem 基线达到
+  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包。但 netem 50Gbit
+  delay/rate 下仍有 qdisc 之外约 0.03–0.2%（47Gbps 报价）和约
+  2.2%（52Gbps 报价）发送侧/链路损失，且丢包以约 64KB GSO 聚合包
+  为单位（46 分段；低速率验证 506 分段=11×46）。50GE WAN 正式
+  矩阵暂不启动，需先定位发送侧突发丢包并确认丢包语义。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 15. 参考
 
@@ -1248,6 +1269,7 @@ D3（发布验证，已完成 2026-12-14）：
 - [M9 W2/P6 QUIC 拥塞控制与库选型 A/B 报告](../experiments/reports/m9-w2-p6.md)
 - [M9 高带宽 10GE 基线报告](../experiments/reports/m9-hb-10ge.md)
 - [M9 高带宽 10GE 常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)
+- [M9 高带宽 50GE 基线报告](../experiments/reports/m9-hb-50ge.md)
 - [路线图](roadmap.md) §9、§10
 - [v0.1 实现规格](v0.1-implementation-spec.md)
 - quinn BBR 实现：<https://github.com/quinn-rs/quinn/tree/main/quinn-proto/src/congestion>

@@ -47,14 +47,26 @@
 > MiB/s，QUIC N=1 216.5/229.0 MiB/s；10G WAN 正向 6 条件 TCP
 > 203.4/188.2/128.4/97.4/86.0/56.6、QUIC N=1
 > 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s，`auto` 在新内核发送端全选
-> TCP；全部正式测量 SHA-256 通过、UDP 错误 0。WAN 反向/老内核 CUBIC
-> 与 50GE/200GE 待执行。详见
+> TCP；全部正式测量 SHA-256 通过、UDP 错误 0。WAN 反向/老内核 CUBIC、
+> 10GE 扩展扫描与 200GE 待执行；50GE LAN 已于 2026-12-18 完成，见
+> [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
 > [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 > 常驻 server 与一次性 server 的 10GE 对照完成（2026-12-16）：HEAD
 > `9de8845` 常驻端完成 LAN 双向 + WAN 正向 6 条件，72/72 正式测量通过；
 > 24 组中位数变化中位数 -0.06%（范围 -5.56% 到 +1.48%），无系统性吞吐
 > 差异；完整队列约 3 小时 02 分，与一次性两阶段活动耗时几乎相同。
 > 详见 [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+> 高带宽测试 50GE 阶段完成（2026-12-18）：HEAD `5cd8678` 静态 musl、
+> 32 GiB tmpfs、常驻单 server `--transport both` 串行复用，39/39 正式
+> 测量通过；LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s，反向 TCP
+> 2182.6；QUIC N=1 494.1，N=8 多连接 2098.8 MiB/s。正向受 LACP slave
+> 偏斜（最忙 20.3–24.2 Gbps）、单连接约 1 GiB/s 和接收端扩展限制，未达
+> 50GE 线速；接收端诊断与 netem v3（2026-12-21）在源端口均衡流 +
+> UDP GRO 下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包
+> 基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外发送侧/链路损失
+> （约 0.03–0.2% @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段丢包
+> 粒度，50GE WAN 正式矩阵暂不启动。详见
+> [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -525,7 +537,8 @@ required > budget => 退出码 2
   169.0/141.6/110.1/97.7/80.0/62.9 MiB/s；`auto` 在新内核发送端
   全选 TCP+BBR；18/18 LAN 与 54/54 WAN 正式测量 `rc=0`、size/SHA
   通过、UDP 错误 0。未改产品代码/默认值；WAN 反向/老内核 CUBIC、
-  10GE 扩展扫描和 50GE/200GE 待执行。详见
+  10GE 扩展扫描和 200GE 待执行；50GE LAN 于 2026-12-18 完成，见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
   [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **2026-12-16**：常驻 server 与一次性 server 的 10GE 完整对照完成：
   常驻端使用 HEAD `9de8845` 静态 musl，按接收端/固定 transport 分组
@@ -536,6 +549,28 @@ required > budget => 退出码 2
   01 分 55 秒，与一次性两阶段活动耗时几乎相同。两臂二进制版本不同，
   严格同二进制配对 A/B 未执行；未改代码或默认值。详见
   [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+- **2026-12-18**：高带宽测试 50GE LAN 阶段完成（HEAD `5cd8678` 静态
+  musl、32 GiB 非周期随机 tmpfs、常驻单 server `--transport both`
+  串行复用；测试期 bond `xmit_hash_policy=layer3+4`、CPU 绑定 NIC
+  所在 NUMA，结束后恢复）。烟测 9/9、probe 12/12、正式 39/39 全部
+  `rc=0`、size/SHA 通过；LAN 正向 TCP/`auto` 中位数 3678.5/3213.7
+  MiB/s，反向 TCP 2182.6；QUIC N=1 正向 494.1，扩展扫描 N=1/4/8/16
+  为 505.1/1695.4/2098.8/1916.1（N=16 出现大量 `UdpRcvbufErrors`）。
+  4 个 pinned iperf3 进程链路基线 5616.7 MiB/s（约 47.1 Gbps），qsync
+  尚未用满 50GE；正向 LACP slave 偏斜、单连接约 1 GiB/s、P32 接收端
+  扩展为后续 profiling 方向；50GE 软件 netem 初测未通过（4 个 UDP
+  iperf3 进程无 netem 1.29 GiB/s、加 netem 0.39 GiB/s）。未改产品
+  代码或默认值。详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-21**：50GE netem 可行性 v2 和接收端可行性诊断完成。v2 用
+  自写 UDP GSO 生成器验证 `netem delay 100ms loss 0.01% limit 1000000
+  rate 50gbit` 在 qdisc 层可承载约 50Gbps（发送 51.6Gbps、qdisc 87
+  丢弃）；接收端诊断发现无 GRO/未均衡流时接收端在约 42–44Gbps 饱和，
+  源端口均衡流 + UDP GRO 下无 netem 基线达到 47.0Gbps（约 48.4Gbps
+  wire）、0–0.002% 丢包。但 netem 50Gbit delay/rate 下仍有 qdisc 之外
+  约 0.03–0.2%（47Gbps 报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，
+  且丢包以约 64KB GSO 聚合包为单位（46 分段；低速率 506 分段=11×46）。
+  50GE WAN 正式矩阵暂不启动，需先定位发送侧突发丢包并确认丢包语义。
+  详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 
@@ -712,8 +747,10 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   TCP 为 203.4/188.2/128.4/97.4/86.0/56.6 MiB/s，QUIC N=1 为
   169.0/141.6/110.1/97.7/80.0/62.9；`auto` 在新内核发送端全部选
   TCP+BBR。72 次正式测量全部 SHA-256 通过、UDP 错误 0；未改代码或
-  默认值。WAN 反向/老内核 CUBIC、10GE 扩展扫描与 50GE/200GE 待执行。
-  详见 [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
+  默认值。WAN 反向/老内核 CUBIC、10GE 扩展扫描与 200GE 待执行；
+  50GE LAN 于 2026-12-18 完成，见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **常驻 server 10GE 对照（2026-12-16）**：常驻端 HEAD `9de8845`
   静态 musl，一次性参照 v0.3.0；按接收端/固定 transport 分组
   `--start`/`--stop` 并串行复用，完成 LAN 双向 + WAN 正向 6 条件，
@@ -722,6 +759,20 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   3 小时 02 分，与一次性两阶段活动耗时几乎相同。两臂二进制版本不同，
   严格同二进制配对 A/B 未做。详见
   [常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+- **高带宽 50GE 基线（2026-12-18）**：HEAD `5cd8678` 静态 musl、
+  32 GiB 非周期随机 tmpfs，常驻单 server `--transport both` 串行复用；
+  烟测 9/9、probe 12/12、正式 39/39 全部 `rc=0`、size/SHA 通过。
+  LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s，反向 TCP 2182.6；
+  QUIC N=1 正向 494.1，扩展扫描 N=1/4/8/16 为
+  505.1/1695.4/2098.8/1916.1 MiB/s。4 个 pinned iperf3 进程链路
+  基线 5616.7 MiB/s（约 47.1 Gbps），qsync 未用满 50GE；正向受
+  LACP slave 偏斜、单连接约 1 GiB/s 和接收端扩展限制。接收端诊断与
+  netem v3（2026-12-21）在源端口均衡流 + UDP GRO 下取得无 netem
+  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线，但 netem 50Gbit
+  delay/rate 下仍有 qdisc 之外发送侧/链路损失（约 0.03–0.2%
+  @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段粒度，50GE WAN
+  正式矩阵暂不启动；未改产品代码或默认值。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
   后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
   必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
