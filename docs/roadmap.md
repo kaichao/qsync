@@ -63,9 +63,15 @@
 > 偏斜（最忙 20.3–24.2 Gbps）、单连接约 1 GiB/s 和接收端扩展限制，未达
 > 50GE 线速；接收端诊断与 netem v3（2026-12-21）在源端口均衡流 +
 > UDP GRO 下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包
-> 基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外发送侧/链路损失
-> （约 0.03–0.2% @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段丢包
-> 粒度，50GE WAN 正式矩阵暂不启动。详见
+> 基线；txdiag（2026-12-21）将发送侧突发丢包定位为 A bond slave 叶子
+> `fq_codel` 的 CoDel AQM（bigfq 无效，aqmoff/pfifo 叶子可消除），
+> 剩余为 netem 0.01% GSO 46 分段粒度丢包和 B `rx_discards_phy`
+> （0.014–0.019%，baseline 0.037–0.076%），50GE WAN 正式矩阵暂不
+> 启动。2026-12-22 完成 50GE LAN profiling、tmpfs mmap 写路径、
+> 磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层 bond 自适应
+> 流均衡（均衡后 slave 约 50/50，FWD-P16 中位 5234.2 MiB/s，REV-P8
+> +26.4%）；当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续
+> 需本地 NVMe。详见
 > [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -569,7 +575,41 @@ required > budget => 退出码 2
   wire）、0–0.002% 丢包。但 netem 50Gbit delay/rate 下仍有 qdisc 之外
   约 0.03–0.2%（47Gbps 报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，
   且丢包以约 64KB GSO 聚合包为单位（46 分段；低速率 506 分段=11×46）。
-  50GE WAN 正式矩阵暂不启动，需先定位发送侧突发丢包并确认丢包语义。
+  50GE WAN 正式矩阵暂不启动，当时待定位发送侧突发丢包并确认丢包语义
+  （同日 txdiag 已完成定位，见下条）。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-21（TX 定位）**：对 50GE netem 发送侧突发丢包做完整
+  qdisc/ethtool/sysfs 账目定位。8 个试例账目闭合：总丢失 = netem
+  0.01% 配置的 GSO skb×46 + A 叶子 `fq_codel` CoDel AQM 丢弃
+  skb×46 + B `rx_discards_phy`（残差 0/-1 分段）。叶子丢弃
+  `drop_overlimit=0`/`drop_overmemory=0`/`ecn_mark=0`，分布在 A 全部
+  16 个活跃 TX queue（tx-0..15）；A mlx5 TX 驱动丢弃/错误均为 0。
+  `limit=100000`/`memory_limit=512MB` 仍有 230 个 skb 丢弃，
+  `target=50ms`/`interval=500ms` 或 `pfifo` 叶子丢弃为 0；关闭 AQM 后
+  剩余 0.025–0.029% 为 netem GSO 46 分段丢包 + B PHY 丢弃
+  （0.014–0.019%），baseline 亦有 0.037–0.076% B PHY 丢弃；B 主机栈
+  UDP/softnet/rx_dropped 为 0。50GE WAN 正式矩阵仍暂不启动。未改
+  产品代码/默认值。详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-22（50GE LAN 性能优化）**：完成基线复现与插桩 profiling、
+  tmpfs 4 GiB 微基准、8/32 GiB ext4/tmpfs mmap 写路径对照、checkpoint
+  16/64/256 MiB 对照、本地存储评估及 32 GiB tmpfs bond 流均衡实验
+  （raw 见 `m9-hb-50ge-perfdiag-20261221/`、`...-prof/`、
+  `m9-hb-50ge-perfbench-20261222/`、`m9-hb-50ge-diskopt-20261222/`、
+  `m9-hb-50ge-diskopt2-20261222/`、`m9-hb-50ge-balance-20261222/`）。
+  profiling 确认 tmpfs 端到端固定开销为 32 GiB `fallocate` 预分配
+  （7.7–10.7 s），高并行主瓶颈是接收端同 inode 并发 pwrite 争用
+  （P16/P32 `write_data` 占 worker 约 79%/90%）；微基准同文件 pwrite
+  平台 3.5–3.7 GiB/s、独立文件 7.5–8.2 GiB/s、mmap memcpy T8–16
+  10.4–10.8 GiB/s。产品新增 mmap 写路径（`fileio.rs`/`receiver.rs`；
+  ext4 回退 6–9%，需补 tmpfs/ramfs 门控）和直连 TCP bond 自适应流均衡
+  （`flow_balance.rs`/`client.rs`；按 hash policy 自适应源端口/源地址，
+  非适用环境回退）。32 GiB tmpfs 均衡后 FWD-F4/P8/P16/P32 中位
+  3193.9/4881.2/5234.2/4278.3 MiB/s（较基线 +7.9%/+6.4%/+4.2%/+6.4%），
+  REV-P8 4382.0（+26.4%），slave 占比约 50/50；P16 约 iperf3 基线
+  5616.7 MiB/s 的 93%。当前节点为 SATA/SAS-RAID 盘阵（写 0.4–0.6 GB/s），
+  无本地 NVMe/网络存储，不适合 50GE 存储到存储测试；cp16/cp64 交错
+  重复、P1 commit 重叠、mmap 门控和 `layer2+3` 多源 IP 硬件验证待做。
+  协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
@@ -768,9 +808,10 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   基线 5616.7 MiB/s（约 47.1 Gbps），qsync 未用满 50GE；正向受
   LACP slave 偏斜、单连接约 1 GiB/s 和接收端扩展限制。接收端诊断与
   netem v3（2026-12-21）在源端口均衡流 + UDP GRO 下取得无 netem
-  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线，但 netem 50Gbit
-  delay/rate 下仍有 qdisc 之外发送侧/链路损失（约 0.03–0.2%
-  @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段粒度，50GE WAN
+  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线；txdiag 将发送侧
+  突发丢包定位为 A bond slave 叶子 `fq_codel` CoDel AQM（bigfq 无效，
+  aqmoff/pfifo 叶子可消除），剩余 netem 0.01% GSO 46 分段粒度丢包和
+  B `rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%），50GE WAN
   正式矩阵暂不启动；未改产品代码或默认值。详见
   [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；

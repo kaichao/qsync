@@ -30,12 +30,19 @@ WAN 正向 6 条件结果见
 高带宽测试 50GE 阶段完成（2026-12-18，常驻单 server 多连接，32 GiB tmpfs）：
 LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s（全部选 TCP+BBR），
 反向 TCP 2182.6；QUIC N=1 正向 494.1、N=8 多连接 2098.8 MiB/s；
-39/39 正式测量通过。接收端诊断与 netem v3（2026-12-21）：源端口均衡流 +
-UDP GRO 的无 netem 接收基线达到 47.0Gbps（约 48.4Gbps wire）、0–0.002%
-丢包，但 netem 50Gbit delay/rate 下仍有 qdisc 之外发送侧/链路损失
-（约 0.03–0.2% @47Gbps、约 2.2% @52Gbps 报价）和 GSO 46 分段丢包
-粒度，50GE WAN 正式矩阵暂未启动。详见
-[M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
+39/39 正式测量通过。接收端诊断、netem v3 与发送侧突发丢包定位
+（2026-12-21）：源端口均衡流 + UDP GRO 的无 netem 接收基线达到 47.0Gbps
+（约 48.4Gbps wire）、0–0.002% 丢包；netem 下发送侧突发丢包已定位为
+A bond slave 叶子 `fq_codel` 的 CoDel AQM 丢弃（增大 limit/memory 无效，
+放宽/关闭 CoDel 或改用 `pfifo` 叶子可消除），剩余为 netem 0.01% 的
+GSO 46 分段粒度丢包和 B 端 NIC `rx_discards_phy`（0.014–0.019%，无
+netem baseline 0.037–0.076%）；50GE WAN 正式矩阵暂未启动。
+50GE LAN 性能优化阶段（2026-12-22）完成 profiling、tmpfs 微基准、
+mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层
+bond 自适应流均衡：32 GiB tmpfs 下均衡后各并行度 slave 约 50/50，
+FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
+当前节点磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
+详见 [M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。

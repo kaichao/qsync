@@ -1125,6 +1125,30 @@ fn connect_streams(
         ));
     }
 
+    if count > 1 {
+        if let Some(outcome) = crate::flow_balance::connect(&addresses, count, timeout) {
+            match outcome {
+                crate::flow_balance::Outcome::Connected(streams) => {
+                    for stream in &streams {
+                        configure_direct_socket(stream, bbr);
+                    }
+                    return Ok(streams);
+                }
+                crate::flow_balance::Outcome::Failed { established, error } => {
+                    if established > 0 || addresses.len() == 1 {
+                        let error =
+                            QsyncError::DataConnection(format!("connect {host}:{port}: {error}"));
+                        return Err(if established == 0 {
+                            DirectConnectFailure::NoneEstablished(error)
+                        } else {
+                            DirectConnectFailure::Partial { established, error }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     collect_direct_streams(host, port, count, bbr, || {
         let mut last_error = None;
         for address in &addresses {
@@ -1135,6 +1159,15 @@ fn connect_streams(
         }
         Err(last_error.unwrap_or_else(|| std::io::Error::other("no address")))
     })
+}
+
+fn configure_direct_socket(stream: &TcpStream, bbr: bool) {
+    stream.set_nodelay(true).ok();
+    if bbr {
+        if let Err(err) = set_tcp_bbr(stream) {
+            tracing::warn!(error = %err, "failed to enable BBR on data socket");
+        }
+    }
 }
 
 fn collect_direct_streams<F>(
@@ -1163,12 +1196,7 @@ where
                 });
             }
         };
-        stream.set_nodelay(true).ok();
-        if bbr {
-            if let Err(err) = set_tcp_bbr(&stream) {
-                tracing::warn!(error = %err, "failed to enable BBR on data socket");
-            }
-        }
+        configure_direct_socket(&stream, bbr);
         streams.push(stream);
     }
     Ok(streams)

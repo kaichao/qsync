@@ -20,7 +20,7 @@ use crate::config::{
     MIN_PARALLEL,
 };
 use crate::error::{ErrorCode, QsyncError, Result};
-use crate::fileio::{preallocate, write_all_at};
+use crate::fileio::{OutputWriter, preallocate};
 use crate::protocol::control::{TOKEN_BYTES, TRANSFER_ID_BYTES, random_transfer_id};
 use crate::protocol::frame::{self, FrameReader, FrameType, MAX_FRAME_PAYLOAD};
 
@@ -95,6 +95,7 @@ struct CommitState {
 pub struct Receiver {
     plan: ChunkPlan,
     file: Arc<File>,
+    writer: OutputWriter,
     dest_path: PathBuf,
     part_path: PathBuf,
     meta_path: PathBuf,
@@ -569,9 +570,13 @@ impl Receiver {
         already_committed: bool,
     ) -> Result<Self> {
         let state = Arc::new(ReceiverState::new(plan, meta.clone(), options.parallel)?);
+        let file = Arc::new(file);
+        let allow_mmap = !already_committed && options.parallel > 1;
+        let writer = OutputWriter::new(Arc::clone(&file), options.file_size, allow_mmap);
         Ok(Self {
             plan,
-            file: Arc::new(file),
+            file,
+            writer,
             dest_path,
             part_path,
             meta_path,
@@ -680,7 +685,7 @@ impl Receiver {
         let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
         let mut handles = Vec::with_capacity(self.parallel);
         for stream in streams {
-            let file = Arc::clone(&self.file);
+            let writer = self.writer.clone();
             let state = Arc::clone(&self.state);
             let token = self.token;
             let transfer_id = self.meta.transfer_id;
@@ -689,7 +694,7 @@ impl Receiver {
                     state: Arc::clone(&state),
                 };
                 match panic::catch_unwind(AssertUnwindSafe(|| {
-                    handle_connection(stream, file, Arc::clone(&state), transfer_id, token)
+                    handle_connection(stream, writer, Arc::clone(&state), transfer_id, token)
                 })) {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(err)) => {
@@ -864,7 +869,7 @@ impl Receiver {
 
 fn handle_connection(
     stream: DataStream,
-    file: Arc<File>,
+    output: OutputWriter,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
@@ -991,7 +996,7 @@ fn handle_connection(
             .ok_or_else(|| internal("current chunk missing"))?
         {
             ActiveChunk::Write(open) => {
-                write_all_at(&file, frame.payload, open.next_offset)?;
+                output.write_all_at(frame.payload, open.next_offset)?;
                 open.hasher.update_frame(&frame.header.checksum);
                 open.next_offset += frame.payload.len() as u64;
                 state

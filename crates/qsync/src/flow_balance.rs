@@ -1,0 +1,904 @@
+//! Linux bond-aware source selection for direct TCP data connections.
+//!
+//! A Linux bond with an L3/L4 hash policy can place several concurrent TCP
+//! connections on the same slave when they use ephemeral source ports. This
+//! module detects an egress bond and probes candidate source tuples against
+//! the live slave TX counters, then binds each connection to a source port
+//! (and, when available, a source address) chosen to spread the connections
+//! across slaves. Policies that cannot be influenced by L3/L4 fields or
+//! environments where the bond is not visible fall back to the regular
+//! connector.
+
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+pub(crate) enum Outcome {
+    Connected(Vec<TcpStream>),
+    Failed {
+        established: usize,
+        error: io::Error,
+    },
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn connect(
+    addresses: &[SocketAddr],
+    count: usize,
+    timeout: Duration,
+) -> Option<Outcome> {
+    linux::connect(addresses, count, timeout)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn connect(
+    _addresses: &[SocketAddr],
+    _count: usize,
+    _timeout: Duration,
+) -> Option<Outcome> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::Outcome;
+    use std::ffi::CStr;
+    use std::fs;
+    use std::io;
+    use std::mem;
+    use std::net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket,
+    };
+    use std::os::fd::FromRawFd;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const PORT_POOL_START: u16 = 20_000;
+    const PORT_POOL_SIZE: usize = 10_000;
+    const MAX_SOURCE_IPS: usize = 8;
+    const PROBE_PAYLOAD: &[u8] = &[0u8; 512];
+    const PROBE_MIN_TX_BYTES: u64 = 256;
+    const PROBE_POLL: Duration = Duration::from_micros(200);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(20);
+    const MAX_PROBES_LIMIT: usize = 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HashPolicy {
+        Layer34,
+        Layer23,
+        Layer2Only,
+        Unknown,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Strategy {
+        Port,
+        Ip,
+    }
+
+    impl Strategy {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Port => "source_port",
+                Self::Ip => "source_address",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FlowSpec {
+        src: SocketAddr,
+        dst: SocketAddr,
+    }
+
+    struct BondContext {
+        iface: String,
+        policy_name: String,
+        policy: HashPolicy,
+        slaves: Vec<String>,
+        /// Interface addresses in the destination family; the route source
+        /// address is first.
+        local_ips: Vec<(IpAddr, u32)>,
+    }
+
+    pub(super) fn connect(
+        addresses: &[SocketAddr],
+        count: usize,
+        timeout: Duration,
+    ) -> Option<Outcome> {
+        if count < 2 {
+            return None;
+        }
+        for (address_index, dst) in addresses.iter().enumerate() {
+            let Some(ctx) = detect_bond(dst) else {
+                continue;
+            };
+            let strategies = strategies_for(ctx.policy, ctx.local_ips.len());
+            if strategies.is_empty() {
+                tracing::debug!(
+                    iface = %ctx.iface,
+                    policy = %ctx.policy_name,
+                    "bond hash policy cannot be balanced with L3/L4 source fields; using default connector"
+                );
+                continue;
+            }
+            let mut selected = None;
+            for (strategy_index, strategy) in strategies.iter().enumerate() {
+                let seed = address_index.wrapping_add(strategy_index);
+                if let Some(plan) = plan_for_strategy(&ctx, *dst, count, *strategy, seed) {
+                    selected = Some((*strategy, plan));
+                    break;
+                }
+            }
+            let Some((strategy, plan)) = selected else {
+                tracing::debug!(
+                    iface = %ctx.iface,
+                    policy = %ctx.policy_name,
+                    "no balanced source tuple found; using default connector"
+                );
+                continue;
+            };
+            let mut counts = vec![0usize; ctx.slaves.len()];
+            for (_, slave) in &plan {
+                counts[*slave] += 1;
+            }
+            tracing::debug!(
+                iface = %ctx.iface,
+                policy = %ctx.policy_name,
+                strategy = strategy.as_str(),
+                slaves = ?ctx.slaves,
+                ?counts,
+                "balancing direct TCP data connections across bond slaves"
+            );
+            let mut streams = Vec::with_capacity(count);
+            for (spec, _) in &plan {
+                match connect_bound(spec.src, spec.dst, timeout) {
+                    Ok(stream) => streams.push(stream),
+                    Err(err) if is_local_port_error(&err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "balanced source port unavailable; using ephemeral source port"
+                        );
+                        match TcpStream::connect_timeout(&spec.dst, timeout) {
+                            Ok(stream) => streams.push(stream),
+                            Err(err) => {
+                                return Some(Outcome::Failed {
+                                    established: streams.len(),
+                                    error: err,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Some(Outcome::Failed {
+                            established: streams.len(),
+                            error: err,
+                        });
+                    }
+                }
+            }
+            return Some(Outcome::Connected(streams));
+        }
+        None
+    }
+
+    fn detect_bond(dst: &SocketAddr) -> Option<BondContext> {
+        let route_local = route_local_addr(dst)?;
+        let local_ip = route_local.ip();
+        let interfaces = net_interfaces();
+        let iface = interfaces
+            .iter()
+            .find(|(_, ip, _)| *ip == local_ip)
+            .map(|(name, _, _)| name.clone())?;
+        let (bond_iface, bond_dir) = find_bond_dir(&iface)?;
+        let slaves: Vec<String> = fs::read_to_string(bond_dir.join("slaves"))
+            .ok()?
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if slaves.len() < 2 {
+            return None;
+        }
+        let policy_text = fs::read_to_string(bond_dir.join("xmit_hash_policy")).ok()?;
+        let policy_name = policy_text.split_whitespace().next()?.to_string();
+        let policy = classify_policy(&policy_name);
+        let mut primary_scope = match route_local {
+            SocketAddr::V6(addr) => addr.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        if primary_scope == 0 {
+            if let Some((_, _, scope)) = interfaces.iter().find(|(_, ip, _)| *ip == local_ip) {
+                primary_scope = *scope;
+            }
+        }
+        let mut local_ips = vec![(local_ip, primary_scope)];
+        for (name, ip, scope) in &interfaces {
+            if name != &iface
+                || ip.is_ipv4() != local_ip.is_ipv4()
+                || *ip == local_ip
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || local_ips.len() >= MAX_SOURCE_IPS
+            {
+                continue;
+            }
+            if !local_ips.iter().any(|(existing, _)| existing == ip) {
+                local_ips.push((*ip, *scope));
+            }
+        }
+        Some(BondContext {
+            iface: bond_iface,
+            policy_name,
+            policy,
+            slaves,
+            local_ips,
+        })
+    }
+
+    fn route_local_addr(dst: &SocketAddr) -> Option<SocketAddr> {
+        let bind = if dst.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(dst).ok()?;
+        socket.local_addr().ok()
+    }
+
+    fn net_interfaces() -> Vec<(String, IpAddr, u32)> {
+        // SAFETY: `getifaddrs` initializes `list`; the guard frees it. Every
+        // non-null entry is read only while the list is alive, and address
+        // casts match the family checked before dereferencing.
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut list) } != 0 {
+            return Vec::new();
+        }
+        let guard = IfAddrsGuard(list);
+        let mut out = Vec::new();
+        let mut current = guard.0;
+        while !current.is_null() {
+            // SAFETY: `current` is a valid node in the getifaddrs list.
+            let ifa = unsafe { &*current };
+            current = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+                continue;
+            }
+            // SAFETY: both pointers are non-null and owned by the list.
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            match family {
+                libc::AF_INET => {
+                    // SAFETY: `sa_family` selects the sockaddr_in layout.
+                    let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+                    out.push((name, IpAddr::V4(ip), 0));
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: `sa_family` selects the sockaddr_in6 layout.
+                    let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                    let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                    out.push((name, IpAddr::V6(ip), addr.sin6_scope_id));
+                }
+                _ => {}
+            }
+        }
+        drop(guard);
+        out
+    }
+
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer came from `getifaddrs` and is freed once.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    fn find_bond_dir(iface: &str) -> Option<(String, PathBuf)> {
+        let mut name = iface.to_string();
+        for _ in 0..4 {
+            let dir = PathBuf::from(format!("/sys/class/net/{name}/bonding"));
+            if dir.join("slaves").exists() {
+                return Some((name, dir));
+            }
+            let master = fs::read_link(format!("/sys/class/net/{name}/master")).ok()?;
+            let next = master.file_name()?.to_string_lossy().into_owned();
+            if next.is_empty() || next == name {
+                break;
+            }
+            name = next;
+        }
+        None
+    }
+
+    fn classify_policy(policy: &str) -> HashPolicy {
+        match policy {
+            "layer3+4" | "encap3+4" => HashPolicy::Layer34,
+            "layer2+3" | "encap2+3" => HashPolicy::Layer23,
+            "layer2" | "layer1" | "vlan+srcmac" => HashPolicy::Layer2Only,
+            _ => HashPolicy::Unknown,
+        }
+    }
+
+    fn strategies_for(policy: HashPolicy, local_ip_count: usize) -> Vec<Strategy> {
+        let has_l3_variants = local_ip_count > 1;
+        match policy {
+            HashPolicy::Layer34 => {
+                if has_l3_variants {
+                    vec![Strategy::Port, Strategy::Ip]
+                } else {
+                    vec![Strategy::Port]
+                }
+            }
+            HashPolicy::Layer23 => {
+                if has_l3_variants {
+                    vec![Strategy::Ip]
+                } else {
+                    Vec::new()
+                }
+            }
+            HashPolicy::Layer2Only => Vec::new(),
+            HashPolicy::Unknown => {
+                if has_l3_variants {
+                    vec![Strategy::Port, Strategy::Ip]
+                } else {
+                    vec![Strategy::Port]
+                }
+            }
+        }
+    }
+
+    fn target_counts(count: usize, slaves: usize) -> Vec<usize> {
+        let base = count / slaves;
+        let remainder = count % slaves;
+        (0..slaves)
+            .map(|index| base + usize::from(index < remainder))
+            .collect()
+    }
+
+    fn plan_for_strategy(
+        ctx: &BondContext,
+        dst: SocketAddr,
+        count: usize,
+        strategy: Strategy,
+        seed: usize,
+    ) -> Option<Vec<(FlowSpec, usize)>> {
+        let specs = CandidateSpecs {
+            local_ips: &ctx.local_ips,
+            dst,
+            strategy,
+            port_pool: PortPool::new(seed),
+            ip_index: 0,
+        };
+        let max_probes = count
+            .saturating_mul(8)
+            .saturating_add(32)
+            .min(MAX_PROBES_LIMIT);
+        select_balanced(count, ctx.slaves.len(), max_probes, specs, |spec| {
+            probe_slave(spec, &ctx.slaves)
+        })
+    }
+
+    struct CandidateSpecs<'a> {
+        local_ips: &'a [(IpAddr, u32)],
+        dst: SocketAddr,
+        strategy: Strategy,
+        port_pool: PortPool,
+        ip_index: usize,
+    }
+
+    impl Iterator for CandidateSpecs<'_> {
+        type Item = FlowSpec;
+
+        fn next(&mut self) -> Option<FlowSpec> {
+            let port = self.port_pool.next()?;
+            let (ip, scope) = match self.strategy {
+                Strategy::Port => self.local_ips[0],
+                Strategy::Ip => {
+                    let entry = self.local_ips[self.ip_index % self.local_ips.len()];
+                    self.ip_index += 1;
+                    entry
+                }
+            };
+            Some(FlowSpec {
+                src: source_socket_addr(ip, port, scope),
+                dst: self.dst,
+            })
+        }
+    }
+
+    struct PortPool {
+        start: usize,
+        emitted: usize,
+    }
+
+    impl PortPool {
+        fn new(seed: usize) -> Self {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos() as usize)
+                .unwrap_or(0);
+            let offset = (time
+                ^ (std::process::id() as usize).wrapping_mul(0x9e37_79b9)
+                ^ seed.wrapping_mul(7919))
+                % PORT_POOL_SIZE;
+            Self {
+                start: offset,
+                emitted: 0,
+            }
+        }
+
+        fn next(&mut self) -> Option<u16> {
+            if self.emitted >= PORT_POOL_SIZE {
+                return None;
+            }
+            let index = (self.start + self.emitted) % PORT_POOL_SIZE;
+            self.emitted += 1;
+            Some(PORT_POOL_START + index as u16)
+        }
+    }
+
+    fn source_socket_addr(ip: IpAddr, port: u16, scope_id: u32) -> SocketAddr {
+        match ip {
+            IpAddr::V4(addr) => SocketAddr::V4(SocketAddrV4::new(addr, port)),
+            IpAddr::V6(addr) => SocketAddr::V6(SocketAddrV6::new(addr, port, 0, scope_id)),
+        }
+    }
+
+    fn select_balanced<I>(
+        count: usize,
+        slave_count: usize,
+        max_probes: usize,
+        mut specs: I,
+        mut probe: impl FnMut(&FlowSpec) -> Option<usize>,
+    ) -> Option<Vec<(FlowSpec, usize)>>
+    where
+        I: Iterator<Item = FlowSpec>,
+    {
+        if count == 0 || slave_count < 2 {
+            return None;
+        }
+        let targets = target_counts(count, slave_count);
+        let mut by_slave: Vec<Vec<FlowSpec>> = vec![Vec::new(); slave_count];
+        let mut seen = vec![false; slave_count];
+        let mut probes = 0usize;
+        while probes < max_probes && (0..slave_count).any(|s| by_slave[s].len() < targets[s]) {
+            let Some(spec) = specs.next() else {
+                break;
+            };
+            probes += 1;
+            let Some(slave) = probe(&spec) else {
+                continue;
+            };
+            if slave >= slave_count {
+                continue;
+            }
+            seen[slave] = true;
+            by_slave[slave].push(spec);
+        }
+        if seen.iter().filter(|seen| **seen).count() < 2 {
+            return None;
+        }
+        let mut chosen = Vec::with_capacity(count);
+        let mut taken = vec![0usize; slave_count];
+        let mut assigned = vec![0usize; slave_count];
+        for slave in 0..slave_count {
+            let take = targets[slave].min(by_slave[slave].len());
+            for _ in 0..take {
+                chosen.push((by_slave[slave][taken[slave]], slave));
+                taken[slave] += 1;
+                assigned[slave] += 1;
+            }
+        }
+        while chosen.len() < count {
+            let next_slave = (0..slave_count)
+                .filter(|slave| taken[*slave] < by_slave[*slave].len())
+                .min_by_key(|slave| assigned[*slave]);
+            let Some(slave) = next_slave else {
+                break;
+            };
+            chosen.push((by_slave[slave][taken[slave]], slave));
+            taken[slave] += 1;
+            assigned[slave] += 1;
+        }
+        if chosen.len() < count {
+            return None;
+        }
+        Some(chosen)
+    }
+
+    fn probe_slave(spec: &FlowSpec, slaves: &[String]) -> Option<usize> {
+        let socket = UdpSocket::bind(spec.src).ok()?;
+        let before = read_slave_tx(slaves)?;
+        socket.send_to(PROBE_PAYLOAD, spec.dst).ok()?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        loop {
+            let after = read_slave_tx(slaves)?;
+            let mut best_index = 0usize;
+            let mut best_delta = 0u64;
+            for (index, (before, after)) in before.iter().zip(after.iter()).enumerate() {
+                let delta = after.saturating_sub(*before);
+                if delta > best_delta {
+                    best_delta = delta;
+                    best_index = index;
+                }
+            }
+            if best_delta >= PROBE_MIN_TX_BYTES {
+                return Some(best_index);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(PROBE_POLL);
+        }
+    }
+
+    fn read_slave_tx(slaves: &[String]) -> Option<Vec<u64>> {
+        let text = fs::read_to_string("/proc/net/dev").ok()?;
+        parse_netdev_tx(&text, slaves)
+    }
+
+    fn parse_netdev_tx(text: &str, slaves: &[String]) -> Option<Vec<u64>> {
+        let mut values = vec![0u64; slaves.len()];
+        let mut found = vec![false; slaves.len()];
+        for line in text.lines().skip(2) {
+            let Some((name, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            let Some(index) = slaves.iter().position(|slave| slave == name) else {
+                continue;
+            };
+            let tx_bytes = rest.split_whitespace().nth(8)?.parse::<u64>().ok()?;
+            values[index] = tx_bytes;
+            found[index] = true;
+        }
+        if found.iter().all(|found| *found) {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
+    fn is_local_port_error(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EADDRINUSE) | Some(libc::EADDRNOTAVAIL)
+        )
+    }
+
+    fn connect_bound(src: SocketAddr, dst: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        if src.is_ipv4() != dst.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source and destination address families differ",
+            ));
+        }
+        // SAFETY: the socket is owned by `guard` until `from_raw_fd`
+        // consumes it; every early return closes it through the guard.
+        let family = if dst.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        let fd = unsafe {
+            libc::socket(
+                family,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::IPPROTO_TCP,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = FdGuard(fd);
+        let (src_storage, src_len) = sockaddr_storage(src);
+        // SAFETY: `src_storage` is a valid sockaddr buffer of `src_len` bytes.
+        if unsafe {
+            libc::bind(
+                guard.0,
+                &src_storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                src_len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let (dst_storage, dst_len) = sockaddr_storage(dst);
+        // SAFETY: `dst_storage` is a valid sockaddr buffer of `dst_len` bytes.
+        let rc = unsafe {
+            libc::connect(
+                guard.0,
+                &dst_storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                dst_len,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(err);
+            }
+            wait_connect(guard.0, timeout)?;
+        }
+        // Clear O_NONBLOCK before handing the fd to std TcpStream.
+        // SAFETY: `guard.0` is a valid socket descriptor.
+        let flags = unsafe { libc::fcntl(guard.0, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: flags came from F_GETFL above.
+        if unsafe { libc::fcntl(guard.0, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = unsafe { TcpStream::from_raw_fd(guard.0) };
+        mem::forget(guard);
+        Ok(stream)
+    }
+
+    fn wait_connect(fd: libc::c_int, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connection timed out",
+                ));
+            }
+            let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `pollfd` points to one valid pollfd entry.
+            let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connection timed out",
+                ));
+            }
+            let mut so_error: libc::c_int = 0;
+            let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `so_error` and `len` are valid buffers; `fd` is a socket.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if so_error != 0 {
+                return Err(io::Error::from_raw_os_error(so_error));
+            }
+            return Ok(());
+        }
+    }
+
+    struct FdGuard(libc::c_int);
+
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned socket descriptor.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+        // SAFETY: all-zero is a valid initial value for sockaddr_storage, and
+        // the typed write initializes the active family member.
+        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        let len = match addr {
+            SocketAddr::V4(addr) => {
+                let sin = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: addr.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(addr.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: `storage` has sufficient size and alignment for
+                // sockaddr_in.
+                unsafe {
+                    std::ptr::write(
+                        &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in,
+                        sin,
+                    );
+                }
+                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(addr) => {
+                let sin6 = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: addr.port().to_be(),
+                    sin6_flowinfo: addr.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: addr.ip().octets(),
+                    },
+                    sin6_scope_id: addr.scope_id(),
+                };
+                // SAFETY: `storage` has sufficient size and alignment for
+                // sockaddr_in6.
+                unsafe {
+                    std::ptr::write(
+                        &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in6,
+                        sin6,
+                    );
+                }
+                mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        };
+        (storage, len)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn test_spec(port: u16) -> FlowSpec {
+            FlowSpec {
+                src: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                dst: SocketAddr::from((Ipv4Addr::LOCALHOST, 41_860)),
+            }
+        }
+
+        #[test]
+        fn classifies_bond_hash_policies() {
+            assert_eq!(classify_policy("layer3+4"), HashPolicy::Layer34);
+            assert_eq!(classify_policy("encap3+4"), HashPolicy::Layer34);
+            assert_eq!(classify_policy("layer2+3"), HashPolicy::Layer23);
+            assert_eq!(classify_policy("encap2+3"), HashPolicy::Layer23);
+            assert_eq!(classify_policy("layer2"), HashPolicy::Layer2Only);
+            assert_eq!(classify_policy("layer1"), HashPolicy::Layer2Only);
+            assert_eq!(classify_policy("vlan+srcmac"), HashPolicy::Layer2Only);
+            assert_eq!(classify_policy("future-policy"), HashPolicy::Unknown);
+        }
+
+        #[test]
+        fn selects_strategies_for_policy_and_source_addresses() {
+            assert_eq!(strategies_for(HashPolicy::Layer34, 1), vec![Strategy::Port]);
+            assert_eq!(
+                strategies_for(HashPolicy::Layer34, 2),
+                vec![Strategy::Port, Strategy::Ip]
+            );
+            assert_eq!(
+                strategies_for(HashPolicy::Layer23, 1),
+                Vec::<Strategy>::new()
+            );
+            assert_eq!(strategies_for(HashPolicy::Layer23, 2), vec![Strategy::Ip]);
+            assert_eq!(
+                strategies_for(HashPolicy::Layer2Only, 4),
+                Vec::<Strategy>::new()
+            );
+            assert_eq!(strategies_for(HashPolicy::Unknown, 1), vec![Strategy::Port]);
+            assert_eq!(
+                strategies_for(HashPolicy::Unknown, 2),
+                vec![Strategy::Port, Strategy::Ip]
+            );
+        }
+
+        #[test]
+        fn computes_even_target_counts() {
+            assert_eq!(target_counts(8, 2), vec![4, 4]);
+            assert_eq!(target_counts(5, 2), vec![3, 2]);
+            assert_eq!(target_counts(2, 4), vec![1, 1, 0, 0]);
+            assert_eq!(target_counts(3, 2), vec![2, 1]);
+        }
+
+        #[test]
+        fn parses_slave_tx_counters_from_proc_net_dev() {
+            let text = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+enp65s0f0np0: 100 1 0 0 0 0 0 0 500 2 0 0 0 0 0 0
+enp65s0f1np1: 200 1 0 0 0 0 0 0 700 3 0 0 0 0 0 0
+";
+            let slaves = vec!["enp65s0f0np0".to_string(), "enp65s0f1np1".to_string()];
+            assert_eq!(parse_netdev_tx(text, &slaves), Some(vec![500, 700]));
+            assert_eq!(parse_netdev_tx(text, &["missing".to_string()]), None);
+        }
+
+        #[test]
+        fn balances_connections_across_slaves() {
+            let specs: Vec<FlowSpec> = (0..64).map(|i| test_spec(20_000 + i)).collect();
+            let chosen = select_balanced(8, 2, 64, specs.into_iter(), |spec| {
+                Some(spec.src.port() as usize % 2)
+            })
+            .expect("balanced plan");
+            assert_eq!(chosen.len(), 8);
+            let counts = [
+                chosen.iter().filter(|(_, slave)| *slave == 0).count(),
+                chosen.iter().filter(|(_, slave)| *slave == 1).count(),
+            ];
+            assert_eq!(counts, [4, 4]);
+            let mut ports: Vec<u16> = chosen.iter().map(|(spec, _)| spec.src.port()).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            assert_eq!(ports.len(), 8);
+            for (spec, slave) in &chosen {
+                assert_eq!(spec.src.port() as usize % 2, *slave);
+            }
+        }
+
+        #[test]
+        fn balances_odd_connection_count() {
+            let specs: Vec<FlowSpec> = (0..32).map(|i| test_spec(20_000 + i)).collect();
+            let chosen = select_balanced(5, 2, 32, specs.into_iter(), |spec| {
+                Some(spec.src.port() as usize % 2)
+            })
+            .expect("balanced plan");
+            assert_eq!(chosen.iter().filter(|(_, slave)| *slave == 0).count(), 3);
+            assert_eq!(chosen.iter().filter(|(_, slave)| *slave == 1).count(), 2);
+        }
+
+        #[test]
+        fn skips_unavailable_probe_candidates() {
+            let specs: Vec<FlowSpec> = (0..32).map(|i| test_spec(20_000 + i)).collect();
+            let chosen = select_balanced(4, 2, 32, specs.into_iter(), |spec| {
+                if spec.src.port() % 4 == 0 {
+                    None
+                } else {
+                    Some((spec.src.port() as usize / 2) % 2)
+                }
+            })
+            .expect("balanced plan");
+            assert_eq!(chosen.len(), 4);
+            assert!(chosen.iter().all(|(spec, _)| spec.src.port() % 4 != 0));
+        }
+
+        #[test]
+        fn returns_none_without_slave_variation() {
+            let specs: Vec<FlowSpec> = (0..32).map(|i| test_spec(20_000 + i)).collect();
+            assert!(select_balanced(4, 2, 32, specs.into_iter(), |_| Some(0)).is_none());
+        }
+
+        #[test]
+        fn uses_least_loaded_slave_when_one_slave_is_limited() {
+            let specs: Vec<FlowSpec> = (0..32).map(|i| test_spec(20_000 + i)).collect();
+            let chosen = select_balanced(4, 2, 16, specs.into_iter(), |spec| {
+                if spec.src.port() == 20_003 {
+                    Some(1)
+                } else {
+                    Some(0)
+                }
+            })
+            .expect("partially balanced plan");
+            assert_eq!(chosen.iter().filter(|(_, slave)| *slave == 0).count(), 3);
+            assert_eq!(chosen.iter().filter(|(_, slave)| *slave == 1).count(), 1);
+        }
+
+        #[test]
+        fn source_port_pool_stays_unique_and_in_range() {
+            let mut pool = PortPool::new(0);
+            let ports: Vec<u16> = (0..64).filter_map(|_| pool.next()).collect();
+            assert_eq!(ports.len(), 64);
+            let mut unique = ports.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), 64);
+            assert!(ports.iter().all(|port| *port >= 20_000 && *port < 30_000));
+        }
+    }
+}

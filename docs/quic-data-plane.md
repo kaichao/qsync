@@ -1249,12 +1249,15 @@ D3（发布验证，已完成 2026-12-14）：
   1000000 rate 50gbit` 在 qdisc 层可承载约 50Gbps（发送 51.6Gbps、
   qdisc 87 丢弃）；接收端诊断发现无 GRO/未均衡流时接收端在约
   42–44Gbps 饱和，源端口均衡流 + UDP GRO 下无 netem 基线达到
-  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包。但 netem 50Gbit
-  delay/rate 下仍有 qdisc 之外约 0.03–0.2%（47Gbps 报价）和约
-  2.2%（52Gbps 报价）发送侧/链路损失，且丢包以约 64KB GSO 聚合包
-  为单位（46 分段；低速率验证 506 分段=11×46）。50GE WAN 正式
-  矩阵暂不启动，需先定位发送侧突发丢包并确认丢包语义。详见
-  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+  47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包。txdiag 将原发送侧
+  突发丢包定位为 A bond slave 叶子 `fq_codel` 的 CoDel AQM 丢弃
+  （`drop_overlimit=0`/`drop_overmemory=0`；bigfq 增大缓冲无效，
+  `target=50ms`/`interval=500ms` 或 `pfifo` 叶子可消除），A mlx5 TX
+  驱动无丢弃；剩余为 netem 0.01% 的约 64KB GSO 聚合包（46 分段；
+  低速率验证 506 分段=11×46）丢包和 B 端 NIC `rx_discards_phy`
+  （0.014–0.019%，baseline 0.037–0.076%）。50GE WAN 正式矩阵暂不
+  启动，待确认 GSO 丢包语义、正式矩阵叶子配置和 B PHY 丢弃处理。
+  详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 15. 参考
 

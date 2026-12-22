@@ -8,10 +8,17 @@
   [50GE 报告](m9-hb-50ge.md)；netem 可行性 v2（2026-12-21）显示 GSO
   流量下 qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在
   源端口均衡流 + UDP GRO 下取得 47.0Gbps（约 48.4Gbps wire）、0–0.002%
-  丢包的干净基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外
-  0.03–0.2%（47Gbps 报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，
-  且 GSO 丢包粒度仍为 46 个分段，50GE WAN 正式矩阵暂不启动。
-  WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描和 200GE 阶段待执行。
+  丢包的干净基线；txdiag（2026-12-21）将原“qdisc 外发送侧突发丢包”
+  定位为 A bond slave 叶子 `fq_codel` 的 CoDel AQM（增大 limit/memory
+  无效，`target=50ms`/`interval=500ms` 或 `pfifo` 叶子可消除），剩余为
+  netem 0.01% GSO 粒度丢包和 B `rx_discards_phy`（0.014–0.019%，
+  baseline 0.037–0.076%），且 GSO 丢包粒度仍为 46 个分段，50GE WAN
+  正式矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化（profiling、
+  tmpfs mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、存储评估及传输层
+  bond 自适应流均衡；均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约
+  50/50、REV-P8 +26.4%）；当前节点无本地 NVMe、磁盘写仅约
+  0.4–0.6 GB/s，50GE 存储到存储测试后续需 NVMe 节点。WAN 反向/老内核
+  CUBIC 慢速点、10GE 扩展扫描和 200GE 阶段待执行。
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
   `experiments/scripts/run_m9_hb.py`；使用 v0.3.0 发布二进制、10 GiB
   非周期随机 tmpfs 数据和一次性 `server --stdio` 路径；WAN 正向沿用
@@ -157,9 +164,14 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    [50GE 报告](m9-hb-50ge.md)；netem v2（2026-12-21）显示 GSO 流量下
    qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在源端口均衡
    流 + UDP GRO 下取得 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包的
-   无 netem 基线，但 netem 50Gbit delay/rate 下仍有 qdisc 之外
-   0.03–0.2%（47Gbps 报价）及约 2.2%（52Gbps 报价）发送侧/链路损失，
-   且 GSO 丢包粒度为 46 个分段，50GE WAN 正式矩阵暂不启动。
+   无 netem 基线；txdiag（2026-12-21）将发送侧突发丢包定位为 A bond
+   slave 叶子 `fq_codel` CoDel AQM（bigfq 无效，aqmoff/pfifo 可消除），
+   剩余 netem 0.01% GSO 粒度丢包 + B `rx_discards_phy`（0.014–0.019%，
+   baseline 0.037–0.076%），GSO 丢包粒度为 46 个分段，50GE WAN 正式
+   矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化与 bond 自适应流
+   均衡（见 [50GE 报告](m9-hb-50ge.md) §7）；当前节点存储写仅约
+   0.4–0.6 GB/s、无本地 NVMe，50GE 存储到存储测试需先切换到受支持的
+   NVMe 环境。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试
    文件跑 LAN 基线。若确认受 P5、窗口或并发架构限制，再另行立项改造。
 5. **结果复测与收敛**：只对稳定复现的瓶颈做产品改动；改动后必须回归
@@ -180,9 +192,12 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
   可承载约 50Gbps（发送 51.6Gbps、qdisc 约 50Gbps、87 丢弃）；同日
   接收端诊断（`m9-hb-50ge-rxdiag-20261221/`）在源端口均衡流 + UDP GRO
   下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线；
-  但 netem 50Gbit delay/rate 下仍有 qdisc 之外约 0.03–0.2%（47Gbps
-  报价）和约 2.2%（52Gbps 报价）发送侧/链路损失，且 GSO 丢包粒度为
-  46 个分段（低速率验证 506 分段=11×46）。仍需定位/消除发送侧突发
-  丢包并确认 GSO 丢包语义，或改用硬件损伤仪/更高性能仿真；200GE
-  尚未评估。
+  txdiag（`m9-hb-50ge-txdiag-20261221/`）进一步确认原发送侧/链路
+  突发丢包来自 A bond slave 叶子 `fq_codel` 的 CoDel AQM
+  （`drop_overlimit=0`/`drop_overmemory=0`；增大缓冲仍丢 230 skb，
+  `aqmoff`/`pfifo` 叶子为 0），逐项账目闭合；剩余为 netem 0.01% 的
+  GSO 46 分段丢包（低速率验证 506 分段=11×46）和 B `rx_discards_phy`
+  （0.014–0.019%，baseline 0.037–0.076%）。仍需确认 GSO 丢包语义、
+  正式矩阵的叶子 qdisc 配置和 B 端 PHY 丢弃，或改用硬件损伤仪/更高
+  性能仿真；200GE 尚未评估。
 - 各阶段预注册的判定/停止条件，以及原始结果目录和报告命名。
