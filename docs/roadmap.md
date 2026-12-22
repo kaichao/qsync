@@ -647,6 +647,17 @@ required > budget => 退出码 2
   回退 ephemeral 连接、均衡成功返回目标连接数，以及真实连接失败返回
   `Failed` 而非误报 `None`。不扩展 LAG 策略或并发 server；fmt/clippy/
   workspace 测试通过。
+- **2026-12-22（已有 50GE 原始数据通用瓶颈提取）**：只读汇总已有 raw，
+  不新增实验、不改产品代码或默认值。确认的通用项：接收端同 inode 并发
+  `pwrite` 争用（微基准同文件 3.5–3.7 vs 独立文件 7.5–8.2 GiB/s；
+  profiling P16/P32 `write_data` 占 worker 约 79%/90%，但慢盘会掩盖，
+  NVMe 待验证）；真实存储上 `fdatasync`/checkpoint 串行成本（单次 ext4
+  cp64 约 +7–8%，噪声 ±4–5%，commit 流水线需磁盘路径验证）；QUIC
+  用户态与多连接接收缓冲（N=1 494–505、N=8 2098.8、N=16 1916.1 MiB/s，
+  N=16 `UdpRcvbufErrors` 242222 次）。tmpfs `fallocate` 7.7–10.7 s 为
+  环境特有且 sparse 更慢，保留预分配；bond 均衡结果基于 mmap 候选二进制，
+  不能直接代表 `pwrite` 产品路径。后续优先常规磁盘/NVMe 最小验证准备；
+  详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.5。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -955,6 +966,10 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
      已补单测），不扩展并发 server 会话功能；
   4. tmpfs/ramfs mmap 写路径门控与进一步优化；mmap 写路径已移除，
      产品统一使用 `pwrite`。
+- **通用瓶颈提取（2026-12-22）**：已有 50GE raw 的只读汇总见 50GE 报告
+  §7.5；通用候选为接收端同 inode 并发写争用、真实存储上的
+  commit/`fdatasync` 串行成本、QUIC 用户态与多连接接收缓冲，优先通过
+  常规磁盘/NVMe 最小验证确认；上述环境专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
   或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验
   脚本，不基于单一环境单次测量修改默认值。

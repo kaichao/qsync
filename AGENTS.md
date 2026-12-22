@@ -300,6 +300,12 @@ cp16/cp64 交错重复等环境专项暂不启动；commit 等待与下一 chunk
 通用流水线原型已实现（`receiver.rs`，2026-12-22；仅 loopback 测试，
 未做 50GE 实测，默认 checkpoint 不变）；`flow_balance` 最小安全回退
 验证已补单测（2026-12-22，生产路径行为不变），不扩展 LAG 策略。
+基于已有 50GE raw 的只读通用瓶颈提取（2026-12-22，报告 §7.5）确认：
+接收端同 inode 并发 `pwrite` 争用（慢盘掩盖、NVMe 待验证）、真实存储
+`fdatasync`/checkpoint 串行成本（证据有限，commit 流水线待磁盘验证）、
+QUIC 用户态与多连接接收缓冲为通用候选；tmpfs `fallocate` 为环境特有且
+sparse 更慢，保留预分配；均衡数据基于 mmap 候选二进制，不代表 `pwrite`
+产品路径。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后
