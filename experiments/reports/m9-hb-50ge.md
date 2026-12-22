@@ -14,16 +14,17 @@ server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据�
 TCP 流均衡子集（21+21 measured），优化后未重跑完整 LAN（QUIC/`auto`/
 反向/扩展扫描），也未做 50GE WAN 正式矩阵和 NVMe 存储到存储测试；后续
 分析暂缓。
-2026-12-22 的 LAN 性能阶段完成 profiling、tmpfs 微基准、mmap 写路径、
+2026-12-22 的 LAN 性能阶段完成 profiling、tmpfs 微基准、mmap 写路径实验、
 ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 流均衡：
-接收端 mmap 写预分配 `.part` 消除同 inode pwrite 争用；TCP 直连多连接在
+接收端 mmap 写预分配 `.part` 消除同 inode pwrite 争用（该写路径因普通
+磁盘回退随后已移除，恢复 pwrite，见 §8）；TCP 直连多连接在
 源端口可影响哈希的 bond 策略（`layer3+4`/`encap3+4` 或未知策略）下自动
 探测 slave 并均衡源端口，32 GiB tmpfs 下各并行度 slave 占比稳定 50/50
 左右，P16 中位数 5234.2 MiB/s、REV-P8 提升 26.4%；`layer2+3`/`layer2`
 等策略检测后回退默认连接；当前物理节点的 SATA/SAS-RAID 存储写带宽仅约
 0.4–0.6 GB/s，不适合做 50GE 存储到存储测试，后续需本地 NVMe 节点。
-产品代码已加入 mmap 写路径和 bond 自适应流均衡；尚未修改协议、默认值或
-`auto` 策略，mmap 的 tmpfs/ramfs 门控仍待收尾。
+产品代码保留 bond 自适应流均衡，mmap 写路径已移除；尚未修改协议、默认值或
+`auto` 策略。50GE 完整实验矩阵、WAN 和 NVMe 等环境专项暂不启动（见 §8）。
 
 - **Config**：`experiments/configs/m9-hb-50ge.json`（占位主机 `node_a`/
   `node_b`，不记录实际部署细节；本阶段采用
@@ -606,17 +607,17 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   - sparse（仅 `ftruncate`）mmap T8–16 仅 0.89–1.19 s（3.5–4.6 GiB/s），
     sparse pwrite 1.5–2.2 s；简单跳过 `fallocate` 会把成本搬进传输且加重
     争用，不建议。
-- **实现**：`crates/qsync-core/src/fileio.rs` 新增 Linux `MappedWriter`
-  （`mmap(MAP_SHARED)` + 偏移 copy + Drop `munmap`）与
-  `OutputWriter::{Pwrite, Mmap}`；`crates/qsync-core/src/transfer/receiver.rs`
+- **实现**（历史实验实现，2026-12-22 随后移除）：`crates/qsync-core/src/fileio.rs`
+  曾新增 Linux `MappedWriter`（`mmap(MAP_SHARED)` + 偏移 copy + Drop
+  `munmap`）与 `OutputWriter::{Pwrite, Mmap}`；`crates/qsync-core/src/transfer/receiver.rs`
   在 `!already_committed && parallel > 1 && file_is_allocated` 时优先
   mmap 写预分配 `.part`，否则回退 `pwrite`；P1 保持 pwrite。提交不变量
   不变：worker 写数据后仍经 `fdatasync` → bitmap/hash → meta 原子写 →
   `ACK_COMMIT`，最终 `sync_all` → rename → fsync 目录。fmt/clippy/测试通过。
 - **文件系统限制**：8 GiB 对照中 mmap 在 root ext4 上使 FWD-P8/P16 比
-  pwrite 慢 6–9%，且接收端 sys CPU 明显增加；当前通用门控会把磁盘目标
-  也带入 mmap，后续必须限制到 tmpfs/ramfs 等内存文件系统（或按性能
-  数据重新评估），不能直接作为磁盘默认写路径。
+  pwrite 慢 6–9%，且接收端 sys CPU 明显增加；该实现只对 tmpfs/高速页缓存
+  有收益，未验证 NVMe，且把普通磁盘目标也带入 mmap。按通用工具优先原则，
+  最终移除 mmap 写路径并恢复默认 `pwrite`，不再做 tmpfs/ramfs 专项门控。
 
 ### 7.3 磁盘/tmpfs 对照与 checkpoint 实验
 
@@ -731,11 +732,10 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   rxdiag 和 txdiag 可行性诊断，无 qsync WAN 结论），NVMe 存储到存储测试
   因当前节点无本地 NVMe 未执行。后续分析暂缓。
 - **2026-12-22 产品代码改动**：
-  - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：预分配 `.part` 在
-    `parallel > 1` 时使用 mmap 写路径，保留 pwrite 回退和提交不变量；
-    该改动对 tmpfs/高速页缓存写有收益，但当前门控尚未限制到
-    tmpfs/ramfs，ext4 目标有 6–9% 回退，提交前需补文件系统门控或重新
-    评估。
+  - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：实验中曾加入预分配
+    `.part` 的 mmap 写路径；该改动只对 tmpfs/高速页缓存有收益，ext4
+    目标回退 6–9%，且未验证 NVMe。2026-12-22 随后移除 mmap 写路径，
+    恢复默认 `pwrite`，不做 tmpfs/ramfs 专项门控。
   - `crates/qsync/src/flow_balance.rs` + `client.rs`：直连 TCP 多连接
     自动侦测 Linux bond，并在源端口可影响哈希时用源端口均衡 slave；
     `layer2+3`/`layer2` 等策略及非适用环境自动回退。32 GiB tmpfs 下
@@ -743,22 +743,15 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
     提升 26.4%。协议、默认并行度和 `auto` 策略未改。
   - 当前节点存储仅约 0.4–0.6 GB/s 写，50GE 存储到存储实验需切换本地
     NVMe；现有 tmpfs 结果只用于网络/内存路径与通用传输层优化验证。
-- **50GE LAN 后续优先项**：
-  1. mmap 门控到 tmpfs/ramfs 并补文件系统回退测试，在 NVMe 节点上重新
-     评估 mmap/pwrite 与 buffered/O_DIRECT 策略；
-  2. 交错重复验证 checkpoint 16 MiB/100 ms vs 64 MiB/500 ms（含 P4/P16），
-     并做单连接 commit 等待与下一 chunk 重叠、减少 meta 原子写/目录
-     fsync 的原型；
-  3. 在 `layer2+3`/`layer2` 策略下验证检测和默认 connector 回退路径；
-  4. 在不改网络的前提下做多应用/多常驻 server 并发实验（每个应用独立
-     control socket/port range，例如 4×8 连接），对照单进程 P8/P32 的
-     总吞吐、每 slave 分布和 CPU；当前单常驻 server 只支持串行会话，
-     不能直接并发复用同一个 socket；
-  5. 核对交换机 LAG 哈希配置；复测反向 TCP 方向性差异（控制两端
-     NUMA/内存状态和目的文件分配位置，必要时做间机/清洁环境交叉 A/B）；
-     当前主机 `xmit_hash_policy` 标准选项里 `layer3+4` 哈希熵最多；
-  6. QUIC 多连接继续以 N=8 为候选工作点，针对 N=16 检查 UDP 缓冲预算和
-     接收端 CPU/锁竞争，后续再评估是否需要在产品上调参。
+- **50GE 环境专项暂不启动（2026-12-22）**：按通用工具功能和正确性优先
+  原则，以下实验/优化暂不启动，等环境或硬件可用且需求明确后再评估：
+  50GE 优化后完整 LAN 复测矩阵与脚本、50GE WAN qdisc/GSO/PHY 决策及
+  正式矩阵、NVMe 存储到存储矩阵、checkpoint 16/64 MiB 交错重复及环境
+  调参、bond/LAG 策略扩展/交换机核对/反向 TCP 环境复测、多应用/多常驻
+  server 并发实验、QUIC N=16 环境调参；mmap 的 tmpfs/ramfs 门控已取消。
+  不依赖 50GE 的通用项另行评估：commit 等待与下一 chunk 重叠的通用
+  流水线优化，以及常规磁盘 `pwrite` 路径的正确性/续传/提交不变量回归。
+  原 50GE LAN 后续优先项保留为历史评估清单，不再作为当前启动项。
 - **50GE WAN 暂不启动**：2026-12-21 接收端诊断在源端口均衡流 +
   UDP GRO 下达到 47.0Gbps（约 48.4Gbps wire、约 97% 50GE）、0–0.002%
   丢包，接收端可行性已通过；但该基线使用的是诊断工具（UDP_GRO +

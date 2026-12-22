@@ -73,15 +73,17 @@
 > `fq_codel` 的 CoDel AQM（bigfq 无效，aqmoff/pfifo 叶子可消除），
 > 剩余为 netem 0.01% GSO 46 分段粒度丢包和 B `rx_discards_phy`
 > （0.014–0.019%，baseline 0.037–0.076%），50GE WAN 正式矩阵暂不
-> 启动。2026-12-22 完成 50GE LAN profiling、tmpfs mmap 写路径、
+> 启动。2026-12-22 完成 50GE LAN profiling、tmpfs mmap 写路径实验、
 > 磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层 bond 自适应
 > 流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 回退；
 > 均衡后 slave 约 50/50，FWD-P16 中位 5234.2 MiB/s，REV-P8 +26.4%）；
-> 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
-> 截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成 32 GiB LAN 基线
-> 39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后完整 LAN 复测、
-> 50GE WAN 正式矩阵（仅完成 netem/rxdiag/txdiag 可行性诊断，无 qsync
-> WAN 结论）和 NVMe 存储到存储测试均未执行，后续分析暂缓。
+> mmap 写路径因只对 tmpfs 有收益且普通磁盘回退，随后已移除并恢复
+> `pwrite`。当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需
+> 本地 NVMe。截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成
+> 32 GiB LAN 基线 39/39 和优化后 TCP 流均衡子集（21+21 measured）；
+> 优化后完整 LAN 复测、50GE WAN 正式矩阵（仅完成 netem/rxdiag/txdiag
+> 可行性诊断，无 qsync WAN 结论）和 NVMe 存储到存储测试均未执行；
+> 面向具体环境的 50GE/LAG/NVMe/多 server 并发专项暂不启动（见 §10.5）。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -610,8 +612,9 @@ required > budget => 退出码 2
   （7.7–10.7 s），高并行主瓶颈是接收端同 inode 并发 pwrite 争用
   （P16/P32 `write_data` 占 worker 约 79%/90%）；微基准同文件 pwrite
   平台 3.5–3.7 GiB/s、独立文件 7.5–8.2 GiB/s、mmap memcpy T8–16
-  10.4–10.8 GiB/s。产品新增 mmap 写路径（`fileio.rs`/`receiver.rs`；
-  ext4 回退 6–9%，需补 tmpfs/ramfs 门控）和直连 TCP bond 自适应流均衡
+  10.4–10.8 GiB/s。实验中加入 mmap 写路径（`fileio.rs`/`receiver.rs`；
+  仅 tmpfs 有收益，ext4 回退 6–9%，未验证 NVMe，随后已移除并恢复
+  `pwrite`）和直连 TCP bond 自适应流均衡
   （`flow_balance.rs`/`client.rs`；`layer3+4`/未知策略按源端口探测均衡，
   `layer2+3`/`layer2` 等策略检测后回退）。32 GiB tmpfs 均衡后
   FWD-F4/P8/P16/P32 中位 3193.9/4881.2/5234.2/4278.3 MiB/s（较基线
@@ -619,9 +622,14 @@ required > budget => 退出码 2
   50/50；P16 约 iperf3 基线 5616.7 MiB/s 的 93%。当前节点为
   SATA/SAS-RAID 盘阵（写 0.4–0.6 GB/s），
   无本地 NVMe/网络存储，不适合 50GE 存储到存储测试；cp16/cp64 交错
-  重复、P1 commit 重叠和 mmap 门控待做。
+  重复等环境专项暂不启动，P1 commit 等待流水线作为通用优化另行评估。
   协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-22（后续取舍）**：按“通用工具功能和正确性优先”原则，
+  50GE 完整 LAN 复测与矩阵脚本、50GE WAN qdisc/GSO/PHY 决策及正式矩阵、
+  NVMe 存储到存储矩阵、bond/LAG 策略扩展验证与多常驻 server 并发实验、
+  环境专项 checkpoint 参数扫描暂不启动；mmap 写路径已移除，不做
+  tmpfs/ramfs 专项门控。等环境/硬件可用且有明确需求时再评估。详见 §10.5。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -915,3 +923,21 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   `ACK_COMMIT` 无法匹配 12.5 GB/s；需要把“收到”和“持久化”拆成两级
   ACK，并批量提交多个 chunk，同时保证崩溃一致性和续传语义。100G
   目标未明确前不启动，也不阻塞 W1/P6。
+
+### 10.5 当前暂不启动的环境专项（2026-12-22）
+
+- **原则**：优先通用工具功能、正确性和跨环境收益；面向具体 50GE/LAG/
+  NVMe 实验环境的优化与实验暂不启动，避免把环境特定参数或实现默认化。
+- **暂不启动**：
+  1. 优化后的 50GE 完整 LAN 复测矩阵及实验脚本预先维护；50GE WAN
+     的 qdisc/AQM/GSO/PHY 决策、脚本和正式矩阵；
+  2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
+     `pwrite` 路径的正确性、续传和提交不变量测试保留；
+  3. bond/LAG 策略扩展验证、交换机 LAG 核对及多应用/多常驻 server
+     并发实验；现有 `flow_balance` 只保留最小安全回退验证，不扩展并发
+     server 会话功能；
+  4. tmpfs/ramfs mmap 写路径门控与进一步优化；mmap 写路径已移除，
+     产品统一使用 `pwrite`。
+- **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
+  或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验
+  脚本，不基于单一环境单次测量修改默认值。

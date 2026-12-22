@@ -14,15 +14,17 @@
   netem 0.01% GSO 粒度丢包和 B `rx_discards_phy`（0.014–0.019%，
   baseline 0.037–0.076%），且 GSO 丢包粒度仍为 46 个分段，50GE WAN
   正式矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化：profiling、
-  tmpfs mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、存储评估及传输层
-  bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/
-  `layer2` 检测后回退）；均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约
-  50/50、REV-P8 +26.4%。当前节点无本地 NVMe、磁盘写仅约
-  0.4–0.6 GB/s，50GE 存储到存储测试后续需 NVMe 节点。WAN 反向/老内核
-  CUBIC 慢速点、10GE 扩展扫描和 200GE 阶段待执行。**50GE 完整实验矩阵尚未
-  完成**：仅完成 50GE LAN 基线 39/39 和优化后 TCP 流均衡子集（21+21
-  measured）；优化后完整 LAN 复测、50GE WAN 正式矩阵和 50GE NVMe 存储到
-  存储测试均未执行，后续分析暂缓。
+  mmap 写路径实验（随后因普通磁盘回退移除，恢复 pwrite）、磁盘/tmpfs
+  与 checkpoint 对照、存储评估及传输层 bond 自适应流均衡
+  （`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 检测后回退）；
+  均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约 50/50、REV-P8 +26.4%。
+  当前节点无本地 NVMe、磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储测试
+  后续需 NVMe 节点。WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描和
+  200GE 阶段待执行。**50GE 完整实验矩阵尚未完成**：仅完成 50GE LAN
+  基线 39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后完整
+  LAN 复测、50GE WAN 正式矩阵和 50GE NVMe 存储到存储测试均未执行；
+  50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动，等环境或硬件
+  可用且需求明确后再评估（见 [路线图](../../docs/roadmap.md) §10.5）。
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
   `experiments/scripts/run_m9_hb.py`；使用 v0.3.0 发布二进制、10 GiB
   非周期随机 tmpfs 数据和一次性 `server --stdio` 路径；WAN 正向沿用
@@ -178,7 +180,7 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    0.4–0.6 GB/s、无本地 NVMe，50GE 存储到存储测试需先切换到受支持的
    NVMe 环境。截至 2026-12-22，50GE 完整实验矩阵未完成：优化后仅重跑
    TCP 流均衡子集，未重跑完整 LAN 矩阵，50GE WAN 正式矩阵和 NVMe 存储
-   到存储测试未做；后续分析暂缓。
+   到存储测试未做；50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试
    文件跑 LAN 基线。若确认受 P5、窗口或并发架构限制，再另行立项改造。
 5. **结果复测与收敛**：只对稳定复现的瓶颈做产品改动；改动后必须回归
