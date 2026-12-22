@@ -83,8 +83,12 @@ FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 LAN 矩阵，50GE WAN 正式矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，
 无 qsync WAN 结论），50GE NVMe 存储到存储矩阵未执行；独立 NVMe 单机
 loopback 最小验证完成（2026-12-22，2×NVMe RAID0/XFS），复现同 inode
-`pwrite` 争用且 8 GiB kill -9 续传/提交不变量通过；50GE/LAG/NVMe/多常驻
-server 并发等环境专项仍暂不启动（见 [路线图](roadmap.md) §10.5）。
+`pwrite` 争用且 8 GiB kill -9 续传/提交不变量通过；接收端写路径 Phase 0
+微基准完成（2026-12-22，报告 §7.7）：同 inode `O_DIRECT` 约
+6.7–7.0 GiB/s、16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/
+0.13 ms（ext4），判定 C2 优先进入 Phase 1 原型、C3 保留回退，未改默认值；
+50GE/LAG/NVMe/多常驻 server 并发等环境专项仍暂不启动（见
+[路线图](roadmap.md) §10.5）。
 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 建议阅读顺序
@@ -147,7 +151,7 @@ server 并发等环境专项仍暂不启动（见 [路线图](roadmap.md) §10.5
   QUIC 会话生命周期、安全边界和待验证项。
 - [接收端写路径优化方案（设计草案）](write-path-optimization.md)：
   同 inode `pwrite` 争用的候选方案、分片暂存/合并设计、Phase 0 微基准
-  和验证门槛。
+  结果和验证门槛。
 
 ## 背景
 

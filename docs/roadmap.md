@@ -682,7 +682,22 @@ required > budget => 退出码 2
   合并；先做 Phase 0 机制/合并微基准（同 inode 直接 I/O 并行扩展、
   S=4/8 分片写入与 `fdatasync`、reflink/`copy_file_range`/普通拷贝合并），
   再决定是否原型实现；不采用 mmap/sparse，不改协议、meta、默认值或
-  产品代码。当前仅为设计草案，待评审后再进入实现。
+  产品代码。当前仅为设计草案；Phase 0 执行结果见下一项。
+- **2026-12-22（接收端写路径 Phase 0 微基准）**：在独立 NVMe 节点完成
+  同 inode `O_DIRECT`、尾块/FS 探测、16 MiB checkpoint `fdatasync`、
+  S=4/8 分片写入/提交与 8 GiB 合并微基准。同 inode `O_DIRECT`
+  T1–T16 约 6.7–7.0 GiB/s，与独立文件 direct 约 6.6–7.2 GiB/s
+  同水平（同文件 buffered 约 2.2 GiB/s）；sys CPU T16 25.73→0.29 s；
+  16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4）；
+  ext4 支持直接 I/O，tmpfs `open(O_DIRECT)` 返回 `EINVAL` 需回退；
+  尾块非对齐直接写返回 `EINVAL`，buffered 回退或对齐填充+`ftruncate`
+  均成功。分片 S=8 buffered 写入约 15.6 GiB/s，但分片 `fdatasync`
+  吞吐约 3.5–3.9 GiB/s；XFS reflink/`copy_file_range` 合并近零成本，
+  ext4/tmpfs 需真实拷贝和约 2× 临时空间。判定 C2 优先进入 Phase 1
+  原型，C3 保留回退；未改产品代码、协议、meta 或默认值。raw 见
+  `experiments/results/m9-write-path-phase0-20261222/`，详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.7 和
+  [write-path-optimization.md](write-path-optimization.md)。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -1002,7 +1017,11 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   拷贝成本，并保持 ACK 前持久化顺序与内存有界。减少同 inode 并发写/
   合并写作为后续通用候选，尚未实现或启动；候选设计与 Phase 0 验证
   计划见 [write-path-optimization.md](write-path-optimization.md)
-  （2026-12-22 设计草案，待评审）。上述环境专项仍暂不启动。
+  （2026-12-22 设计草案，待评审）。Phase 0 微基准已于 2026-12-22 完成
+  （50GE 报告 §7.7）：同 inode `O_DIRECT` 达约 6.7–7.0 GiB/s，
+  16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4），
+  C2 优先进入 Phase 1 原型、C3 保留回退；尚未修改产品代码或默认值。
+  上述环境专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
   或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验
   脚本，不基于单一环境单次测量修改默认值。

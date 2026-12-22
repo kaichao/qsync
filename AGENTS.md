@@ -314,10 +314,19 @@ sparse 更慢，保留预分配；均衡数据基于 mmap 候选二进制，不�
 SHA-256 一致、无 sidecar）和提交不变量通过；XFS fallocate 近零开销，
 16 MiB `fdatasync` 中位约 4.05 ms；保留预分配、不采用 mmap，不改默认值
 或产品代码。结论只代表单机 NVMe RAID0/XFS，不涉及 50GE 网络。
-接收端写路径优化方案设计草案（2026-12-22，`docs/write-path-optimization.md`）
+接收端写路径优化方案（2026-12-22，`docs/write-path-optimization.md`）
 整理现状 `pwrite`、单写者/写合并、同 inode 直接 I/O 探测、多分片暂存+
-最终原子合并等候选及 Phase 0 微基准/验证门槛；尚未实现或修改默认值，
-待评审。
+最终原子合并等候选及 Phase 0 微基准/验证门槛。Phase 0（2026-12-22，
+报告 §7.7）完成：同 inode `O_DIRECT` T1–T16 约 6.7–7.0 GiB/s（独立
+文件 direct 约 6.6–7.2 GiB/s，buffered 同文件约 2.2 GiB/s），sys CPU
+T16 25.73→0.29 s；16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/
+0.13 ms（ext4）；ext4 支持直接 I/O，tmpfs 返回 EINVAL 需回退；尾块
+buffered 回退/对齐填充+`ftruncate` 均通过。分片 S=8 buffered 写入约
+15.6 GiB/s 但分片 `fdatasync` 吞吐约 3.5–3.9 GiB/s；XFS 合并
+reflink/`copy_file_range` 近零成本，ext4/tmpfs 需真实拷贝和约 2×
+临时空间。Phase 0 判定 C2 优先进入 Phase 1 原型、C3 保留回退；尚未
+实现或修改默认值，待评审。raw 见
+`experiments/results/m9-write-path-phase0-20261222/`。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后

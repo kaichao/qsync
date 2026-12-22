@@ -881,6 +881,141 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
      单裸盘/ext4。后续若做候选写路径 A/B，可在同类 NVMe 节点上按
      P1/P4/P8/P16 和独立文件 shard 基线对比；是否进入优化需另行立项。
 
+### 7.7 接收端写路径 Phase 0 微基准（2026-12-22）
+
+- **范围与边界**：在独立 NVMe 节点（2×NVMe RAID0 + XFS，reflink=1）
+  执行 Phase 0 机制/合并微基准；同节点 ext4、tmpfs 仅作 O_DIRECT/
+  合并兼容性对照。4 GiB 写微基准绑定 NVMe NUMA 的 16 个逻辑 CPU，
+  单线程 `fdatasync`/合并绑定 1 个逻辑 CPU；每项 2 次重复（除标注
+  64/32 次 checkpoint 的 sync 统计），写帧为 1 MiB（除非标注 chunk
+  大小）。不改产品代码、协议、meta 布局或默认值；raw 在
+  `experiments/results/m9-write-path-phase0-20261222/`（含 C 微基准源和
+  runner）。首次队列中 tmpfs 步骤因临时父目录被清理而失败，修正后由
+  `run_tmpfs_fix.sh` 重跑 `fail=0`，有效 tmpfs 结果取重跑文件。
+- **同 inode O_DIRECT 与独立文件对照**（4 GiB 预分配，1 MiB 帧写，
+  write 阶段不含末尾 `fdatasync`；MiB/s 为 2 reps 均值，范围见 raw）：
+
+| T | 同文件 buffered | 同文件 `O_DIRECT` | 独立文件 buffered | 独立文件 `O_DIRECT` | 同文件 buffered sys s | 同文件 `O_DIRECT` sys s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2312.7 | 7058.5 | 2315.9 | 7320.4 | 1.76 | 0.25 |
+| 4 | 2263.0 | 6942.6 | 8608.8 | 6964.1 | 7.13 | 0.26 |
+| 8 | 2270.2 | 6860.1 | 15933.9 | 6801.9 | 14.09 | 0.26 |
+| 16 | 2212.1 | 7144.0 | 19401.1 | 6996.0 | 25.73 | 0.29 |
+
+  - 同 inode `O_DIRECT` 在 T1–T16 稳定约 6.7–7.2 GiB/s，与独立文件
+    `O_DIRECT` 的约 6.6–7.2 GiB/s 同一水平（约 7 GiB/s 为该节点直写
+    上限），不再复现 buffered 同 inode 的约 2.2 GiB/s 平台；sys CPU
+    由 T16 的 25.73 s 降至 0.29 s，user CPU 可忽略。
+  - 同文件 `O_DIRECT` 末尾对整文件 4 GiB `fdatasync` 中位约 0.08–0.13 ms
+    （总 <0.001 s），buffered 约 1.05 s；`O_DIRECT` 写入已完成数据
+    传输，`fdatasync` 仍需保留以刷新设备/元数据，不能省略 ACK 前同步。
+- **尾块对齐与 FS 支持探测**（64 MiB 文件 + 4 MiB+12345 尾测试）：
+  - XFS/ext4：`O_DIRECT` open/1 MiB 对齐写/`fdatasync` 均成功（单次完整
+    写后 `fdatasync` 约 0.056/0.069 ms），读回抽样校验通过。
+  - 非 4K 对齐的尾块长度 12345 直接 `O_DIRECT` `pwrite` 返回
+    `EINVAL`（errno 22）；两条回退均成功且校验通过：(a) 对齐前缀
+    `O_DIRECT` 后末尾改用 buffered fd 写并 `fdatasync`（XFS/ext4 均成功）；
+    (b) 末尾零填充到 16384 B 对齐 `O_DIRECT` 写，再 `ftruncate` 到精确
+    文件长度并 `fdatasync`（最终 size=4206649，校验通过）。
+  - tmpfs：`open(O_DIRECT)` 返回 `EINVAL`（errno 22），无直接 I/O 路径；
+    需要回退到现有 C0 buffered 路径（tmpfs 上 C0 行为不变）。
+- **16 MiB 粒度 `pwrite`+`fdatasync` 对照**（1 GiB 预分配，64 次/rep，
+  每次 16 MiB = 16×1 MiB 帧，随后 `fdatasync`；2 reps）：
+
+| FS | 模式 | write MiB/s | `fdatasync` 中位 ms | sync 总 s | 含 sync 总 MiB/s |
+|---|---|---:|---:|---:|---:|
+| XFS | buffered | 2329 / 2349 | 4.031 / 4.022 | 0.260 / 0.259 | 1464 / 1474 |
+| XFS | `O_DIRECT` | 7347 / 7132 | 0.048 / 0.038 | 0.003 / 0.003 | 7186 / 7001 |
+| ext4 | buffered | 1724 / 1718 | 6.026 / 5.969 | 0.389 / 0.386 | 1041 / 1043 |
+| ext4 | `O_DIRECT` | 3631 / 3572 | 0.134 / 0.130 | 0.009 / 0.009 | 3517 / 3466 |
+
+  - 与 §7.6 的 16 MiB `fdatasync` 中位约 4.05 ms 一致；直接 I/O 下单次
+    checkpoint 同步开销降至约 1/80–1/45，且 ext4 同样受益（T1 总吞吐
+    约 3.5 GiB/s vs buffered 约 1.0 GiB/s）；verify 抽样均通过。
+- **分片映射、写入与提交**：
+  - 映射校验：`shard=chunk_id%S`、`slot=chunk_id/S`、
+    `offset=slot*chunk_size` 在 4 GiB（256 chunks）S=4/8 与
+    48 MiB+12345（4 chunks）S=4/8 上全部 `ok=1`；尾文件在 S=8 时允许
+    空分片，分片长度总和等于文件长度。
+  - 4 GiB 分片 buffered 写入（S=4/8，frame=每 1 MiB 锁/per-chunk=每
+    16 MiB 锁，P1/4/8/16；MiB/s 为 2 reps 均值；锁等待为 per-lock
+    平均 / 单线程累计最大）：
+
+| S | 锁 | P1 | P4 | P8 | P16 | P16 锁等待 avg / 最大 ms |
+|---:|---|---:|---:|---:|---:|---|
+| 4 | frame | 2309.8 | 8567.5 | 8573.5 | 8519.1 | 1.363 / 439.5 |
+| 4 | chunk | 2301.2 | 8515.5 | 8516.7 | 8543.8 | 21.608 / 465.3 |
+| 8 | frame | 2321.3 | 8559.0 | 16013.7 | 15907.3 | 0.486 / 184.9 |
+| 8 | chunk | 2306.2 | 8597.1 | 15869.7 | 15436.0 | 7.864 / 188.7 |
+
+    所有分片 verify 抽样通过；末尾分片 `fdatasync` 总耗时约
+    1.04–1.06 s（4 GiB，未计入写入 wall）。S=4 在 P8/P16 被 4 个
+    inode 限制在约 8.5 GiB/s，S=8 可达约 15.6 GiB/s（P16 锁等待上升）；
+    frame 与 chunk 锁吞吐接近，但锁等待统计和粒度不同。
+  - checkpoint `fdatasync`（8 个预分配分片，顺序同步 touched 分片；
+    `spread16`: 每 checkpoint 共 16 MiB 摊到 K 个分片；`per_shard16`:
+    每个 touched 分片各 16 MiB；64/32 次重复）：
+
+| 模式 | K | 每分片 MiB | checkpoint 中位 ms | checkpoint p95 ms | 单次调用中位 ms | sync 总 s | 对应数据量 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| spread16 | 1 | 16 | 4.083 | 4.185 | 4.083 | 0.262 | 1024 |
+| spread16 | 4 | 4 | 4.312 | 4.403 | 1.081 | 0.277 | 1024 |
+| spread16 | 8 | 2 | 4.527 | 4.566 | 0.571 | 0.290 | 1024 |
+| per_shard16 | 1 | 16 | 4.054 | 4.137 | 4.054 | 0.130 | 512 |
+| per_shard16 | 4 | 16 | 16.694 | 17.034 | 4.184 | 0.534 | 2048 |
+| per_shard16 | 8 | 16 | 33.351 | 34.172 | 4.161 | 1.072 | 4096 |
+
+    顺序同步 1/4/8 个分片时，即使把 16 MiB 摊到多个分片，checkpoint
+    同步中位仍约 4.1–4.5 ms；每分片各 16 MiB 时同步时间随分片数近似
+    线性（约 4.1–4.2 ms/分片），同步吞吐约 3.5–3.9 GiB/s，明显低于
+    分片 buffered 写入的约 8.3–15.6 GiB/s。分片模型若不解决 commit
+    `fdatasync` 开销，端到端仍会受约 3.5–3.9 GiB/s 的同步上限约束。
+- **最终合并**（XFS 8 GiB，S=8，512 个 16 MiB chunk；`reflink`/
+  `copy_file_range`/`plain`/`auto`，单线程；拷贝阶段与 fsync 分开计）：
+
+| 方法 | copy s | fsync s | total s | 含 sync MiB/s | free 增量 | 校验 |
+|---|---:|---:|---:|---:|---:|---|
+| reflink | 0.0058 | 0.0002 | 0.0060 | 1363154 | 12288 B | 1 |
+| copy_file_range | 0.0134 | 0.0007 | 0.0141 | 579579 | 12288 B | 1 |
+| plain | 4.3735 | 2.0413 | 6.4148 | 1277 | 8589934592 B | 1 |
+| auto | 0.0059 | 0.0002 | 0.0061 | 1347847 | 12288 B | 1 |
+
+    XFS 上 `FICLONERANGE` 与 `copy_file_range` 均为元数据级近零空间
+    开销（额外约 12 KiB），`plain` 1 MiB 缓冲拷贝总耗时 6.4 s、额外
+    空间 8 GiB；`auto` 选择 reflink（表内含 sync MiB/s 为元数据级操作，
+    不代表实际数据拷贝带宽）。XFS 尾块（48 MiB+12345，S=4）上
+    reflink/copy_file_range/plain/auto 均成功且校验通过（XFS 接受该
+    非对齐尾范围 reflink，额外空间为 0/0/约 48 MiB/0）。
+  - ext4 与 tmpfs（同节点 128 MiB，S=8）：
+    - `reflink` 两者均失败 `EOPNOTSUPP`（errno 95）；`auto` 正确回退到
+      `copy_file_range`（reflink_chunks=0，cfr_chunks=8，errno 记录 95），
+      校验通过。
+    - `copy_file_range` 成功：ext4 total 0.1398 s（915.6 MiB/s，额外
+      空间约 128 MiB）；tmpfs total 0.0301 s（4250.1 MiB/s，额外空间
+      约 128 MiB）。
+    - `plain` 成功：ext4 0.1481 s（864.2 MiB/s），tmpfs 0.0416 s
+      （3076.7 MiB/s），额外空间均约 128 MiB；`auto` 未触发 plain
+      分支（因为两 FS 的 `copy_file_range` 都成功），但 standalone
+      plain 回退已验证。所有成功路径抽样校验通过。
+- **Phase 0 判定**：
+  - **C2 通过机制门槛，优先进入 Phase 1 原型**：同 inode `O_DIRECT`
+    在 T1–T16 达到约 6.7–7.0 GiB/s，与独立文件 direct 的约
+    6.6–7.2 GiB/s 同一水平（直写物理上限），不再受同 inode buffered
+    `pwrite` 约 2.2 GiB/s 平台限制；sys CPU 从 T16 25.73 s 降到
+    0.29 s；16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms
+    （ext4）。尾块可用 buffered 回退或对齐填充+`ftruncate`；ext4 支持
+    直接 I/O；tmpfs 不支持 `open(O_DIRECT)`，需要保留 C0 buffered
+    回退。原型仍需解决固定对齐缓冲、尾块策略、以及不支持/慢盘环境的
+    回退或显式选项，不能直接改默认值。
+  - **C3 保留为回退候选，不作为首选**：分片 buffered 写入可达约
+    8.3–15.6 GiB/s，XFS 上 reflink/`copy_file_range` 合并几乎零成本且
+    无额外空间；但顺序 `fdatasync` 在 1/4/8 分片下仍约 0.26–1.07 s
+    总耗时、同步吞吐约 3.5–3.9 GiB/s，ext4/tmpfs 无 reflink 时合并
+    需要真实拷贝和约 2× 临时空间。若 C2 因慢盘兼容/默认策略不能落地，
+    再基于该证据评估 C3 原型。
+  - 未修改产品代码、协议、meta、默认值或现有测试；Phase 1 待评审
+    启动。
+
 ## 8. 决策与后续
 
 - **50GE 完整实验矩阵状态（截至 2026-12-22）**：未完成。已完成 32 GiB LAN
@@ -890,6 +1025,15 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   rxdiag 和 txdiag 可行性诊断，无 qsync WAN 结论），NVMe 存储到存储测试
   因当前节点无本地 NVMe 未执行（独立 NVMe 节点单机路径最小验证见 §7.6）。
   后续分析暂缓。
+- **2026-12-22 接收端写路径 Phase 0 微基准**：在独立 NVMe 节点完成
+  同 inode O_DIRECT、分片写入/`fdatasync` 与合并微基准（§7.7）。同 inode
+  `O_DIRECT` 在 T1–T16 约 6.7–7.0 GiB/s，达到独立文件 direct 的约
+  6.6–7.2 GiB/s 水平；16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/
+  0.13 ms（ext4）；tmpfs `open(O_DIRECT)` 返回 EINVAL，需要回退。
+  Phase 0 判定 C2（同 inode 对齐直接 I/O）优先进入 Phase 1 原型，C3
+  （分片暂存+合并）保留为回退候选；尚未修改产品代码、协议、meta 或
+  默认值，Phase 1 待评审启动。raw 见
+  `experiments/results/m9-write-path-phase0-20261222/`。
 - **2026-12-22 产品代码改动**：
   - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：实验中曾加入预分配
     `.part` 的 mmap 写路径；该改动只对 tmpfs/高速页缓存有收益，ext4
@@ -996,6 +1140,12 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   measured + 5 warmup、`rc=0`/size 通过、run1 SHA 通过；测试期
   `layer3+4`，结束后两端恢复 `layer2`，无残留 qsync 进程。均衡实验的
   源/目标在 `/dev/shm`，测试后目标文件由 runner 删除，源文件保留。
+- 2026-12-22 写路径 Phase 0 阶段：`experiments/results/m9-write-path-phase0-20261222/`
+  包含全部微基准 CSV（direct probe/scaling、commit、shard mapping/write/sync、
+  merge xfs8/xfs tail/ext4/tmpfs、build）、`queue_status.txt`、sanitized
+  `env.txt`、`raw_notes.md`、`scripts/` 下的 C 微基准源和 runner，以及
+  `/dev/shm` 清理前后记录（最终为空）。首次队列 tmpfs 步骤因临时父目录
+  被清理失败，已用修正脚本重跑 `fail=0`；有效 tmpfs 结果取重跑文件。
 - 测试后检查：两端 bond `xmit_hash_policy` 恢复 `layer2`，`rmem_max`
   恢复 `212992`，`net.core.netdev_max_backlog` 恢复 `1000`，TCP CC 恢复
   `cubic`，A/B slave qdisc 均恢复默认 `mq 0:` + 63×`fq_codel`

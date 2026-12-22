@@ -1,8 +1,8 @@
 # 接收端写路径优化方案（设计草案）
 
-- **状态**：设计草案，待评审（2026-12-22）。尚未修改代码、协议、meta
-  布局或默认值。
-- **依据**：`experiments/reports/m9-hb-50ge.md` §7.5/§7.6：
+- **状态**：Phase 0 微基准已完成（2026-12-22），设计待评审并待启动
+  Phase 1 原型。尚未修改代码、协议、meta 布局或默认值。
+- **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.7：
   - 已确认通用瓶颈是接收端多个 worker 对同一 inode 的并发 buffered
     `pwrite` 争用，tmpfs 与 NVMe/XFS 都能复现。
   - NVMe 独立节点 8 GiB 单机 loopback：qsync P1/P4/P8/P16 为
@@ -12,6 +12,14 @@
   - 4 GiB 微基准：同文件 `pwrite` T1–T32 约 2.15–2.25 GiB/s，独立文件
     T8/T16 达 14.5–19.6 GiB/s；16 MiB 粒度 `fdatasync` 中位约 4.05 ms/次；
     XFS `fallocate` 近零开销；mmap 低于独立文件 `pwrite`，已移除。
+  - Phase 0（§7.7）：NVMe/XFS 上同 inode `O_DIRECT` T1–T16 约
+    6.7–7.0 GiB/s，达到独立文件 direct 约 6.6–7.2 GiB/s 水平；16 MiB
+    checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4）；ext4
+    支持直接 I/O，tmpfs 不支持；尾块非对齐直接写返回 `EINVAL`，buffered
+    回退与对齐填充+`ftruncate` 均成功。分片 buffered 写入 S=8 可达
+    约 15.6 GiB/s，但分片 `fdatasync` 吞吐仅约 3.5–3.9 GiB/s；XFS 合并
+    reflink/`copy_file_range` 近零成本，ext4/tmpfs 需真实拷贝和约 2×
+    临时空间。
 
 ## 1. 目标与边界
 
@@ -93,7 +101,7 @@
 - **结论**：可作为低成本候选或 C3 的 fallback；单独使用预计不能解决
   高速存储的吞吐上限。
 
-### C2：同 inode 直接 I/O / 对齐写入（机制探测候选）
+### C2：同 inode 直接 I/O / 对齐写入（Phase 0 通过，优先原型候选）
 
 - 试探在预分配 `.part` 上使用 `O_DIRECT`（或等价的对齐直接写）能否
   让多个 worker 对同一 inode 的不同偏移并行扩展，而不经过当前
@@ -102,15 +110,23 @@
   空间或恢复语义变化，是复杂度最低的理想方案。
 - **风险/未知**：
   - 旧实验在慢盘上单流 `O_DIRECT` 仅约 134 MB/s，远低于 buffered；
-    本次没有 NVMe 上同 inode 并发 `O_DIRECT` 的数据，不能假设它更快。
+    Phase 0 已补 NVMe 数据（见下方结果），但慢盘/其他 FS 的兼容性
+    仍需在 Phase 1/2 评估。
   - 文件长度、chunk 长度和末尾 chunk 可能不对齐；对齐缓冲会增加内存和
     拷贝；`O_DIRECT` 在 tmpfs、部分网络/虚拟文件系统和老内核上支持不一致。
   - 仍要满足 `fdatasync`→meta→ACK 的顺序；直接 I/O 不等于跳过持久化。
 - **结论**：先做小规模机制微基准，不应直接进入产品代码。只有证实
   NVMe/XFS 同文件多线程直接写能接近独立文件扩展性且无兼容性回退时，
   才优先考虑 C2。
+- **Phase 0 结果（2026-12-22）**：机制门槛通过。同 inode `O_DIRECT`
+  T1–T16 约 6.7–7.0 GiB/s，与独立文件 direct 的约 6.6–7.2 GiB/s
+  同一水平，sys CPU 从 buffered T16 的 25.73 s 降至 0.29 s；16 MiB
+  checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4）。尾块原生
+  直接写返回 `EINVAL`，buffered 回退和对齐填充+`ftruncate` 均成功；
+  ext4 支持直接 I/O；tmpfs `open(O_DIRECT)` 返回 `EINVAL`，需要回退到
+  C0 buffered。
 
-### C3：多分片暂存 + 最终原子合并（主要候选）
+### C3：多分片暂存 + 最终原子合并（回退候选）
 
 写入阶段使用固定数量的分片文件并行写，完成后合并为单个 `.qsync.part`
 再按现有 `finish` 发布。
@@ -158,6 +174,14 @@
     8 GiB 合并拷贝耗时可能抵消部分收益，必须在目标环境实测。
   - 新增分片/合并文件的生命周期、`--overwrite` 清理、旧 `.part` 续传
     兼容和多个崩溃窗口测试；实现复杂度高于 C1/C2。
+- **Phase 0 结果（2026-12-22）**：S=4/8 分片 buffered 写入在 P8/P16
+  可达约 8.5/15.6 GiB/s（S=8 时 frame/chunk 锁吞吐接近，P16 锁等待
+  上升）；但顺序 `fdatasync` 同步 1/4/8 个分片时 checkpoint 中位仍约
+  4.1–4.5 ms（16 MiB 摊到多分片）或随分片数近似线性（每分片 16 MiB 时
+  K=8 约 33.4 ms），同步吞吐约 3.5–3.9 GiB/s，会限制端到端持续吞吐。
+  XFS 上 8 GiB reflink/`copy_file_range` 合并约 6–14 ms、额外空间约
+  12 KiB；ext4/tmpfs 无 reflink，合并需真实拷贝且额外约 `file_size`
+  空间。
 
 ### C4：不采用的调整
 
@@ -171,10 +195,10 @@
 
 ## 4. 推荐路线与验证门槛
 
-### Phase 0：先做机制与合并微基准（不改产品代码）
+### Phase 0：先做机制与合并微基准（已完成，2026-12-22，不改产品代码）
 
-在独立 NVMe 节点（与 §7.6 同类）补充以下最小实验，结果写入报告后再
-决定实现候选：
+在独立 NVMe 节点（与 §7.6 同类）补充以下最小实验，结果写入报告 §7.7
+后再决定实现候选：
 
 1. **同 inode 直接 I/O 探测**：4 GiB 预分配文件，buffered 同文件、
    `O_DIRECT` 同文件、独立文件 shard 三组 T1/4/8/16 对比；同时记录
@@ -191,6 +215,28 @@
    - 否则进入 C3 原型；若 C3 的合并成本（含无 reflink 回退）使端到端
      吞吐提升小于目标门槛或空间风险不可接受，则停止并记录负结果，保留
      C0/C1。
+
+**Phase 0 执行结果（2026-12-22）**：
+
+- 同 inode `O_DIRECT` 通过机制门槛：4 GiB T1/4/8/16 约
+  7058.5/6942.6/6860.1/7144.0 MiB/s，独立文件 direct 约
+  7320.4/6964.1/6801.9/6996.0 MiB/s；同 inode buffered 约
+  2212–2313 MiB/s。同文件 4 GiB 末尾 `fdatasync` 约 0.08–0.13 ms；
+  1 GiB、16 MiB 粒度 `fdatasync` 中位 XFS direct 0.038–0.048 ms vs
+  buffered 4.022–4.031 ms，ext4 direct 0.130–0.134 ms vs buffered
+  5.969–6.026 ms。
+- 尾块与 FS 兼容：XFS/ext4 支持 `O_DIRECT`；非对齐尾块直接写返回
+  `EINVAL`，buffered 回退和对齐填充+`ftruncate` 均校验通过；tmpfs
+  `open(O_DIRECT)` 返回 `EINVAL`，需回退 C0 buffered。
+- 分片写入/提交：S=8 buffered 写入约 15.6 GiB/s，但 `fdatasync` 吞吐
+  约 3.5–3.9 GiB/s；S=4 约 8.5 GiB/s。合并：XFS 8 GiB
+  reflink/`copy_file_range` 约 6/14 ms、额外约 12 KiB，plain 约 6.4 s
+  且额外 8 GiB；ext4/tmpfs 128 MiB 上 reflink 均 `EOPNOTSUPP`，`auto`
+  回退到 `copy_file_range` 成功，plain 也可用。
+- **判定**：优先进入 Phase 1 的 C2 原型（同 inode 对齐直接 I/O +
+  不支持/尾块回退）；C3 保留为回退候选。尚未修改产品代码、协议、
+  meta 或默认值。raw 见
+  `experiments/results/m9-write-path-phase0-20261222/`。
 
 ### Phase 1：原型实现（默认行为不变，先用于 A/B）
 
@@ -242,8 +288,18 @@
 
 ## 5. 待确认问题
 
-- C2 的直接 I/O 在 NVMe 上是否真的能并行同 inode 写，还是仍受 inode
-  锁/写路径限制；Phase 0 第 1 项先回答。
+- **已由 Phase 0 回答（2026-12-22）**：NVMe/XFS 上同 inode `O_DIRECT`
+  T1–T16 达到独立文件 direct 水平（约 6.7–7.0 GiB/s），16 MiB
+  checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4）；ext4
+  支持直接 I/O；tmpfs 不支持；尾块非对齐直接写返回 `EINVAL`，两条
+  回退均成功。
+- C2 的回退策略：tmpfs/不支持直接 I/O 的文件系统需回退 C0；旧慢盘上
+  `O_DIRECT` 可能明显慢于 buffered 的历史风险如何避免（显式选项、
+  文件系统能力判断或其它不引入运行时自动调参的方案），需在 Phase 1
+  前明确。
+- 尾块处理选择：buffered fd 回退 vs 对齐填充后 `ftruncate`（二者在
+  Phase 0 均校验通过）；以及每 worker 固定对齐帧缓冲的内存/拷贝实现，
+  必须保持内存有界。
 - 目标文件系统分布：生产环境是否以 XFS/Btrfs（可能有 reflink）为主，
   还是 ext4/网络文件系统占多数；这决定 C3 拷贝合并代价是否可接受。
 - 可接受的最大临时空间（是否允许无 reflink 时约 2× `file_size`）。
