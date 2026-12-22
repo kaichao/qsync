@@ -661,9 +661,12 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   目标当前受约 0.37–0.5 GB/s 磁盘限制；cp64 对 P8/REV-P8 有约 +7–8%
   迹象但单次噪声约 ±4–5%，cp256 明显更差（-4–6%）；P1 对 checkpoint
   阈值不敏感（单连接 worker 完成后 `idle_workers` 立即触发 commit，
-  `wait_for_commit` 期间无法处理下一 chunk）。后续需交错重复验证
-  cp16/cp64（含 P4/P16）、单连接 commit 与下一 chunk 重叠、减少 meta
-  原子写/目录 fsync；磁盘写保持 buffered `pwrite`+`fdatasync`，不要用
+  `wait_for_commit` 期间无法处理下一 chunk）。cp16/cp64 交错重复和减少
+  meta 原子写/目录 fsync 等环境专项暂不启动；单连接 commit 与下一 chunk
+  重叠已作为通用原型在 `receiver.rs` 实现（2026-12-22：worker 登记
+  pending 后继续接收下一 chunk，coordinator 在 `fdatasync` 和 meta 持久化
+  后发送 `ACK_COMMIT`；仅 loopback 测试，未做 50GE 复测，默认 checkpoint
+  不变）。磁盘写保持 buffered `pwrite`+`fdatasync`，不要用
   O_DIRECT（单流 O_DIRECT 写仅约 134 MB/s，远低于 buffered 400–600 MB/s）。
 
 ### 7.4 bond 偏斜与流均衡验证
@@ -741,6 +744,13 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
     `layer2+3`/`layer2` 等策略及非适用环境自动回退。32 GiB tmpfs 下
     各并行度 slave 占比稳定约 50/50，P16 中位 5234.2 MiB/s、REV-P8
     提升 26.4%。协议、默认并行度和 `auto` 策略未改。
+  - `crates/qsync-core/src/transfer/receiver.rs`：通用 commit 等待流水线
+    原型（2026-12-22）。worker 完成 chunk 后登记 pending（含所属连接）
+    并继续读取下一 chunk，commit coordinator 在 `fdatasync → bitmap →
+    meta` 持久化后通过共享 writer 发送 `ACK_COMMIT`；帧格式、控制协议、
+    默认 checkpoint 和 ACK 持久性顺序不变。新增 loopback 测试覆盖
+    `inflight=1` 解除阻塞、`inflight=2` 多 chunk 流水线和 ACK 前 meta
+    持久化；尚未做 50GE/NVMe 性能复测。
   - 当前节点存储仅约 0.4–0.6 GB/s 写，50GE 存储到存储实验需切换本地
     NVMe；现有 tmpfs 结果只用于网络/内存路径与通用传输层优化验证。
 - **50GE 环境专项暂不启动（2026-12-22）**：按通用工具功能和正确性优先
@@ -749,8 +759,9 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   正式矩阵、NVMe 存储到存储矩阵、checkpoint 16/64 MiB 交错重复及环境
   调参、bond/LAG 策略扩展/交换机核对/反向 TCP 环境复测、多应用/多常驻
   server 并发实验、QUIC N=16 环境调参；mmap 的 tmpfs/ramfs 门控已取消。
-  不依赖 50GE 的通用项另行评估：commit 等待与下一 chunk 重叠的通用
-  流水线优化，以及常规磁盘 `pwrite` 路径的正确性/续传/提交不变量回归。
+  不依赖 50GE 的通用项：commit 等待与下一 chunk 重叠的通用流水线原型
+  已实现（2026-12-22，仅 loopback 测试，未做 50GE 实测）；常规磁盘
+  `pwrite` 路径的正确性/续传/提交不变量回归另行准备。
   原 50GE LAN 后续优先项保留为历史评估清单，不再作为当前启动项。
 - **50GE WAN 暂不启动**：2026-12-21 接收端诊断在源端口均衡流 +
   UDP GRO 下达到 47.0Gbps（约 48.4Gbps wire、约 97% 50GE）、0–0.002%

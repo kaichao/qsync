@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::stream::{CloseHook, DataStream};
+use super::stream::{CloseHook, DataStream, StreamReader, StreamWriter};
 use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
@@ -82,6 +82,7 @@ struct ChunkTable {
 struct PendingChunk {
     id: u64,
     hash: [u8; 32],
+    owner: usize,
 }
 
 struct CommitState {
@@ -112,7 +113,6 @@ pub struct Receiver {
 
 struct ReceiverState {
     plan: ChunkPlan,
-    connections: usize,
     chunks: Mutex<ChunkTable>,
     commit: Mutex<CommitState>,
     commit_cv: Condvar,
@@ -120,7 +120,7 @@ struct ReceiverState {
     last_activity: Mutex<Instant>,
     done_chunks: AtomicU64,
     finished_workers: AtomicU64,
-    waiting_workers: AtomicU64,
+    active_chunks: AtomicU64,
     bytes: AtomicU64,
     frames: AtomicU64,
     duplicate_bytes: AtomicU64,
@@ -128,7 +128,7 @@ struct ReceiverState {
 }
 
 impl ReceiverState {
-    fn new(plan: ChunkPlan, meta: TransferMeta, connections: usize) -> Result<Self> {
+    fn new(plan: ChunkPlan, meta: TransferMeta) -> Result<Self> {
         let count = plan.chunk_count() as usize;
         let mut states = vec![CHUNK_UNSEEN; count];
         let mut done_chunks = 0u64;
@@ -141,7 +141,6 @@ impl ReceiverState {
         let hashes = meta.chunk_hashes.clone();
         Ok(Self {
             plan,
-            connections,
             chunks: Mutex::new(ChunkTable { states, hashes }),
             commit: Mutex::new(CommitState {
                 meta,
@@ -155,7 +154,7 @@ impl ReceiverState {
             last_activity: Mutex::new(Instant::now()),
             done_chunks: AtomicU64::new(done_chunks),
             finished_workers: AtomicU64::new(0),
-            waiting_workers: AtomicU64::new(0),
+            active_chunks: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             duplicate_bytes: AtomicU64::new(0),
@@ -203,7 +202,7 @@ impl ReceiverState {
         }
     }
 
-    fn finish_chunk(&self, chunk: Chunk, hash: [u8; 32]) -> Result<()> {
+    fn finish_chunk(&self, chunk: Chunk, hash: [u8; 32], owner: usize) -> Result<()> {
         {
             let mut table = self
                 .chunks
@@ -232,7 +231,11 @@ impl ReceiverState {
                 .commit
                 .lock()
                 .map_err(|_| internal("commit state poisoned"))?;
-            commit.pending.push(PendingChunk { id: chunk.id, hash });
+            commit.pending.push(PendingChunk {
+                id: chunk.id,
+                hash,
+                owner,
+            });
             commit.pending_bytes = commit.pending_bytes.saturating_add(chunk.length as u64);
         }
         self.done_chunks.fetch_add(1, Ordering::SeqCst);
@@ -240,29 +243,13 @@ impl ReceiverState {
         Ok(())
     }
 
-    fn wait_for_commit(&self, chunk_id: u64) -> Result<()> {
-        self.waiting_workers.fetch_add(1, Ordering::SeqCst);
+    fn mark_chunk_active(&self) {
+        self.active_chunks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn mark_chunk_inactive(&self) {
+        self.active_chunks.fetch_sub(1, Ordering::SeqCst);
         self.commit_cv.notify_all();
-        let result = (|| {
-            let mut commit = self
-                .commit
-                .lock()
-                .map_err(|_| internal("commit state poisoned"))?;
-            loop {
-                if let Some(reason) = &commit.abort {
-                    return Err(QsyncError::DataConnection(reason.clone()));
-                }
-                if commit.meta.is_chunk_committed(chunk_id)? {
-                    return Ok(());
-                }
-                commit = self
-                    .commit_cv
-                    .wait(commit)
-                    .map_err(|_| internal("commit state poisoned"))?;
-            }
-        })();
-        self.waiting_workers.fetch_sub(1, Ordering::SeqCst);
-        result
     }
 
     fn is_committed(&self, chunk_id: u64) -> Result<bool> {
@@ -320,26 +307,24 @@ impl ReceiverState {
         checkpoint_bytes: u64,
         checkpoint_interval: Duration,
         force: bool,
-    ) -> Result<bool> {
+    ) -> Result<Vec<PendingChunk>> {
         let pending = {
             let mut commit = self
                 .commit
                 .lock()
                 .map_err(|_| internal("commit state poisoned"))?;
             if commit.pending.is_empty() {
-                return Ok(false);
+                return Ok(Vec::new());
             }
             let all_done = self.done_chunks.load(Ordering::SeqCst) == self.plan.chunk_count();
-            let idle_workers = self.finished_workers.load(Ordering::SeqCst)
-                + self.waiting_workers.load(Ordering::SeqCst)
-                >= self.connections as u64;
+            let idle_workers = self.active_chunks.load(Ordering::SeqCst) == 0;
             let due = force
                 || all_done
                 || idle_workers
                 || commit.pending_bytes >= checkpoint_bytes
                 || commit.last_commit.elapsed() >= checkpoint_interval;
             if !due {
-                return Ok(false);
+                return Ok(Vec::new());
             }
             commit.pending_bytes = 0;
             std::mem::take(&mut commit.pending)
@@ -365,7 +350,7 @@ impl ReceiverState {
         }
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         self.commit_cv.notify_all();
-        Ok(true)
+        Ok(pending)
     }
 
     fn stats(&self, sync_elapsed: Duration, already_committed: bool) -> Result<ReceiverStats> {
@@ -386,6 +371,33 @@ impl ReceiverState {
             elapsed,
             sync_elapsed,
         })
+    }
+}
+
+struct ConnectionAck {
+    writer: Mutex<StreamWriter>,
+}
+
+impl ConnectionAck {
+    fn new(writer: StreamWriter) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+        }
+    }
+
+    fn send(&self, frame_type: FrameType, payload: &[u8]) -> Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| internal("connection writer poisoned"))?;
+        frame::write_frame(&mut **writer, frame_type, 0, 0, payload).map_err(connection_io)?;
+        Ok(())
+    }
+
+    fn flush(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.flush();
+        }
     }
 }
 
@@ -568,7 +580,7 @@ impl Receiver {
         meta_path: PathBuf,
         already_committed: bool,
     ) -> Result<Self> {
-        let state = Arc::new(ReceiverState::new(plan, meta.clone(), options.parallel)?);
+        let state = Arc::new(ReceiverState::new(plan, meta.clone())?);
         let file = Arc::new(file);
         Ok(Self {
             plan,
@@ -587,6 +599,17 @@ impl Receiver {
             overwrite: options.overwrite,
             already_committed,
         })
+    }
+
+    fn commit_and_ack(&self, ack_handles: &[Arc<ConnectionAck>], force: bool) -> Result<()> {
+        let pending = self.state.maybe_commit(
+            &self.file,
+            &self.meta_path,
+            self.checkpoint_bytes,
+            self.checkpoint_interval,
+            force,
+        )?;
+        send_committed_acks(ack_handles, &pending)
     }
 
     pub fn config(&self) -> ReceiverConfig {
@@ -680,7 +703,11 @@ impl Receiver {
 
         let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
         let mut handles = Vec::with_capacity(self.parallel);
-        for stream in streams {
+        let mut ack_handles = Vec::with_capacity(self.parallel);
+        for (owner, stream) in streams.into_iter().enumerate() {
+            let (reader, writer, finish) = stream.into_parts();
+            let ack = Arc::new(ConnectionAck::new(writer));
+            ack_handles.push(Arc::clone(&ack));
             let file = Arc::clone(&self.file);
             let state = Arc::clone(&self.state);
             let token = self.token;
@@ -690,7 +717,16 @@ impl Receiver {
                     state: Arc::clone(&state),
                 };
                 match panic::catch_unwind(AssertUnwindSafe(|| {
-                    handle_connection(stream, file, Arc::clone(&state), transfer_id, token)
+                    handle_connection(
+                        reader,
+                        finish,
+                        ack,
+                        file,
+                        Arc::clone(&state),
+                        transfer_id,
+                        token,
+                        owner,
+                    )
                 })) {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(err)) => {
@@ -737,13 +773,7 @@ impl Receiver {
                 streams_shutdown = true;
             }
             if main_error.is_none() {
-                if let Err(err) = self.state.maybe_commit(
-                    &self.file,
-                    &self.meta_path,
-                    self.checkpoint_bytes,
-                    self.checkpoint_interval,
-                    false,
-                ) {
+                if let Err(err) = self.commit_and_ack(&ack_handles, false) {
                     self.state.abort(format!("{err}"));
                     main_error = Some(err);
                 }
@@ -789,13 +819,7 @@ impl Receiver {
             }
         }
         if main_error.is_none() {
-            if let Err(err) = self.state.maybe_commit(
-                &self.file,
-                &self.meta_path,
-                self.checkpoint_bytes,
-                self.checkpoint_interval,
-                true,
-            ) {
+            if let Err(err) = self.commit_and_ack(&ack_handles, true) {
                 self.state.abort(format!("{err}"));
                 main_error = Some(err);
             }
@@ -863,14 +887,17 @@ impl Receiver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    stream: DataStream,
+    reader: StreamReader,
+    finish: CloseHook,
+    ack: Arc<ConnectionAck>,
     file: Arc<File>,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
+    owner: usize,
 ) -> Result<()> {
-    let (reader, mut writer, finish) = stream.into_parts();
     let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, reader));
 
     let auth = reader
@@ -878,27 +905,23 @@ fn handle_connection(
         .map_err(connection_io)?
         .ok_or_else(|| QsyncError::DataConnection("connection closed before AUTH".into()))?;
     if auth.header.frame_type != FrameType::Auth {
-        send_error(&mut writer, ErrorCode::Connection, "expected AUTH frame");
+        send_error(&ack, ErrorCode::Connection, "expected AUTH frame");
         return Err(QsyncError::DataConnection(
             "expected AUTH frame before data".into(),
         ));
     }
     if auth.header.chunk_id != 0 || auth.header.offset != 0 {
-        send_error(
-            &mut writer,
-            ErrorCode::Protocol,
-            "AUTH header must be zeroed",
-        );
+        send_error(&ack, ErrorCode::Protocol, "AUTH header must be zeroed");
         return Err(protocol("AUTH must use chunk_id=0 and offset=0"));
     }
     let auth_ok = auth.payload.len() == TRANSFER_ID_BYTES + TOKEN_BYTES
         && auth.payload[..TRANSFER_ID_BYTES] == transfer_id
         && auth.payload[TRANSFER_ID_BYTES..] == token;
     if !auth_ok {
-        send_error(&mut writer, ErrorCode::Connection, "authentication failed");
+        send_error(&ack, ErrorCode::Connection, "authentication failed");
         return Err(QsyncError::DataConnection("authentication failed".into()));
     }
-    frame::write_frame(&mut writer, FrameType::AuthOk, 0, 0, &[]).map_err(connection_io)?;
+    ack.send(FrameType::AuthOk, &[])?;
     state.touch();
 
     let mut current: Option<ActiveChunk> = None;
@@ -950,12 +973,14 @@ fn handle_connection(
                     )));
                 }
                 if state.is_committed(chunk.id)? {
+                    state.mark_chunk_active();
                     current = Some(ActiveChunk::Discard(DiscardChunk {
                         chunk,
                         next_offset: chunk.offset,
                     }));
                 } else {
                     state.begin_chunk(chunk)?;
+                    state.mark_chunk_active();
                     current = Some(ActiveChunk::Write(OpenChunk {
                         chunk,
                         next_offset: chunk.offset,
@@ -1023,16 +1048,13 @@ fn handle_connection(
             match active {
                 ActiveChunk::Write(open) => {
                     let hash = open.hasher.finalize();
-                    state.finish_chunk(open.chunk, hash)?;
-                    state.wait_for_commit(open.chunk.id)?;
-                    let ack = frame::encode_ack_commit(&[open.chunk.id])?;
-                    frame::write_frame(&mut writer, FrameType::AckCommit, 0, 0, &ack)
-                        .map_err(connection_io)?;
+                    state.mark_chunk_inactive();
+                    state.finish_chunk(open.chunk, hash, owner)?;
                 }
                 ActiveChunk::Discard(open) => {
-                    let ack = frame::encode_ack_commit(&[open.chunk.id])?;
-                    frame::write_frame(&mut writer, FrameType::AckCommit, 0, 0, &ack)
-                        .map_err(connection_io)?;
+                    state.mark_chunk_inactive();
+                    let payload = frame::encode_ack_commit(&[open.chunk.id])?;
+                    ack.send(FrameType::AckCommit, &payload)?;
                 }
             }
         }
@@ -1046,7 +1068,7 @@ fn handle_connection(
             active.chunk().offset + active.chunk().length as u64
         )));
     }
-    writer.flush().ok();
+    ack.flush();
     finish();
     Ok(())
 }
@@ -1084,11 +1106,25 @@ impl ActiveChunk {
     }
 }
 
-fn send_error(writer: &mut impl Write, code: ErrorCode, message: &str) {
+fn send_error(ack: &ConnectionAck, code: ErrorCode, message: &str) {
     if let Ok(payload) = frame::encode_error(code.as_u32(), message) {
-        let _ = frame::write_frame(writer, FrameType::Error, 0, 0, &payload);
-        let _ = writer.flush();
+        let _ = ack.send(FrameType::Error, &payload);
+        ack.flush();
     }
+}
+
+fn send_committed_acks(ack_handles: &[Arc<ConnectionAck>], pending: &[PendingChunk]) -> Result<()> {
+    for chunk in pending {
+        let ack = ack_handles.get(chunk.owner).ok_or_else(|| {
+            internal(format!(
+                "chunk {} owner {} is out of range",
+                chunk.id, chunk.owner
+            ))
+        })?;
+        let payload = frame::encode_ack_commit(&[chunk.id])?;
+        ack.send(FrameType::AckCommit, &payload)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

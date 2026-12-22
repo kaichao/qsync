@@ -296,8 +296,9 @@ mmap memcpy T8–16 10.4–10.8 GiB/s，sparse/MAP_POPULATE 无净收益。
 MiB/s（+6.4%/+4.2%/+26.4%），slave 占比稳定约 50/50；P16 约 iperf3
 基线 5616.7 MiB/s 的 93%。当前测试节点磁盘写仅 0.4–0.6 GB/s、无本地
 NVMe，不适合 50GE 存储到存储测试，后续需 NVMe 节点；checkpoint
-cp16/cp64 交错重复等环境专项暂不启动，P1 commit 等待流水线作为通用
-优化另行评估。
+cp16/cp64 交错重复等环境专项暂不启动；commit 等待与下一 chunk 重叠的
+通用流水线原型已实现（`receiver.rs`，2026-12-22；仅 loopback 测试，
+未做 50GE 实测，默认 checkpoint 不变）。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后

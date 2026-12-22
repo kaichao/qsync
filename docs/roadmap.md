@@ -622,7 +622,7 @@ required > budget => 退出码 2
   50/50；P16 约 iperf3 基线 5616.7 MiB/s 的 93%。当前节点为
   SATA/SAS-RAID 盘阵（写 0.4–0.6 GB/s），
   无本地 NVMe/网络存储，不适合 50GE 存储到存储测试；cp16/cp64 交错
-  重复等环境专项暂不启动，P1 commit 等待流水线作为通用优化另行评估。
+  重复等环境专项暂不启动；通用 commit 等待流水线原型已完成，见下条。
   协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 - **2026-12-22（后续取舍）**：按“通用工具功能和正确性优先”原则，
@@ -630,6 +630,16 @@ required > budget => 退出码 2
   NVMe 存储到存储矩阵、bond/LAG 策略扩展验证与多常驻 server 并发实验、
   环境专项 checkpoint 参数扫描暂不启动；mmap 写路径已移除，不做
   tmpfs/ramfs 专项门控。等环境/硬件可用且有明确需求时再评估。详见 §10.5。
+- **2026-12-22（通用 commit 等待流水线原型）**：`receiver.rs` 中 worker
+  完成 chunk 后只登记 pending（含所属连接）并继续读取下一 chunk，不再
+  阻塞等待提交；commit coordinator 在 `fdatasync → bitmap → meta`
+  持久化完成后，通过各连接共享 writer 发送 `ACK_COMMIT`。帧格式、控制
+  协议、默认 checkpoint 参数和 ACK 持久性顺序均不变；提交触发保留
+  bytes/interval/all_done，并以无活跃接收 chunk 替代原 `waiting_workers`
+  触发，避免单连接或小 chunk 额外等待。新增 loopback 测试覆盖
+  coordinator ACK 解除 `inflight=1` 阻塞、`inflight=2` 多 chunk 流水线
+  以及 ACK 前 meta 已持久化；fmt/clippy/workspace 测试通过。该原型
+  暂未做 50GE/NVMe 性能复测，不调整默认值。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
