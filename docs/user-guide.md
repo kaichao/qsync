@@ -533,6 +533,15 @@ N=16 没有继续提升。老内核 1 Gbps WAN 的 1 GiB N=2–4 保持链路速
 单连接 CPU 从约 75% 降到 50%/35%；10 GiB 建议用 N=2（N=4 约为 N=1
 的 95%）。默认仍是 1 连接，`auto` 不会自动调 N。
 
+Linux bond/LACP 多链路场景下，直连 TCP 且 `--parallel > 1` 时 qsync 会
+自动检测发送端出口 bond 和 `xmit_hash_policy`：对 `layer3+4`/`encap3+4`
+（及未知策略）用候选源端口探测 slave 分布并尽量均分连接；`layer2+3`/
+`layer2` 等源端口不参与哈希的策略检测后回退普通连接。该机制不自动配置
+或绑定额外源 IP，也不修改 bond 或交换机配置。它依赖读取
+`/sys/class/net/<iface>/bonding/` 和 `/proc/net/dev`；非 Linux、无多 slave
+bond、单连接、上述文件不可读或探测失败时透明回退。实际分流仍受交换机 LAG
+哈希配置约束，无需新增 CLI 参数。
+
 参考结果：
 
 - 物理 10GE、tmpfs 目标：约 1119 MiB/s，接近线速；
@@ -707,3 +716,7 @@ endpoint 和证书都会重建并在会话结束后释放。
 - 不做默认全文件校验；传输正确性依赖帧/chunk 校验和最终提交语义。
 - IPv6 双栈监听已在 loopback 自动化测试中验证；跨机 IPv6 路径、防火墙和 NAT
   场景尚未实测。
+- 自动 bond 流均衡只适用于 Linux 发送端多 slave bond 的直连 TCP 多连接，
+  且仅在源端口参与哈希的策略（如 `layer3+4`/`encap3+4`）下生效；
+  `layer2+3`/`layer2` 等策略检测后回退普通连接，不自动配置额外源 IP 或
+  bond/交换机参数。

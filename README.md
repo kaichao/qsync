@@ -39,7 +39,8 @@ GSO 46 分段粒度丢包和 B 端 NIC `rx_discards_phy`（0.014–0.019%，无
 netem baseline 0.037–0.076%）；50GE WAN 正式矩阵暂未启动。
 50GE LAN 性能优化阶段（2026-12-22）完成 profiling、tmpfs 微基准、
 mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层
-bond 自适应流均衡：32 GiB tmpfs 下均衡后各并行度 slave 约 50/50，
+bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/
+`layer2` 检测后回退）：32 GiB tmpfs 下均衡后各并行度 slave 约 50/50，
 FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 当前节点磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
 详见 [M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。

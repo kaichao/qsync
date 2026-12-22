@@ -13,10 +13,11 @@
   无效，`target=50ms`/`interval=500ms` 或 `pfifo` 叶子可消除），剩余为
   netem 0.01% GSO 粒度丢包和 B `rx_discards_phy`（0.014–0.019%，
   baseline 0.037–0.076%），且 GSO 丢包粒度仍为 46 个分段，50GE WAN
-  正式矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化（profiling、
+  正式矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化：profiling、
   tmpfs mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、存储评估及传输层
-  bond 自适应流均衡；均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约
-  50/50、REV-P8 +26.4%）；当前节点无本地 NVMe、磁盘写仅约
+  bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/
+  `layer2` 检测后回退）；均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约
+  50/50、REV-P8 +26.4%。当前节点无本地 NVMe、磁盘写仅约
   0.4–0.6 GB/s，50GE 存储到存储测试后续需 NVMe 节点。WAN 反向/老内核
   CUBIC 慢速点、10GE 扩展扫描和 200GE 阶段待执行。
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
@@ -169,7 +170,8 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    剩余 netem 0.01% GSO 粒度丢包 + B `rx_discards_phy`（0.014–0.019%，
    baseline 0.037–0.076%），GSO 丢包粒度为 46 个分段，50GE WAN 正式
    矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化与 bond 自适应流
-   均衡（见 [50GE 报告](m9-hb-50ge.md) §7）；当前节点存储写仅约
+   均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 回退；
+   见 [50GE 报告](m9-hb-50ge.md) §7）；当前节点存储写仅约
    0.4–0.6 GB/s、无本地 NVMe，50GE 存储到存储测试需先切换到受支持的
    NVMe 环境。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试

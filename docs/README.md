@@ -68,7 +68,8 @@ UDP GRO 下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包
 B 端 NIC `rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%），
 50GE WAN 正式矩阵暂不启动。50GE LAN 性能优化（2026-12-22）完成
 profiling、tmpfs mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、本地存储
-评估及传输层 bond 自适应流均衡：均衡后各并行度 slave 占比约 50/50，
+评估及传输层 bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，
+`layer2+3`/`layer2` 检测后回退）：均衡后各并行度 slave 占比约 50/50，
 FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
@@ -117,8 +118,8 @@ FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 24. [M9 高带宽 10GE 常驻 server 对照报告](../experiments/reports/m9-hb-10ge-persistent.md)：
     常驻 server 完整 10GE 矩阵、与一次性 server 的逐项吞吐对照和连续会话验证。
 25. [M9 高带宽 50GE 基线报告](../experiments/reports/m9-hb-50ge.md)：
-    常驻单 server 多连接 32 GiB LAN 矩阵、链路/NUMA/netem 可行性和 TX
-    发送侧突发丢包定位。
+    常驻单 server 多连接 32 GiB LAN 矩阵、链路/NUMA/netem 可行性、
+    TX 发送侧突发丢包定位及 2026-12-22 LAN 性能优化与 bond 流均衡。
 
 ## 设计与计划
 
@@ -163,7 +164,7 @@ FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
-| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；WAN 反向/老内核 CUBIC、10GE 扩展扫描、50GE WAN、200GE、mmap 门控与 `layer2+3` 多源 IP 硬件验证待执行 |
+| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；WAN 反向/老内核 CUBIC、10GE 扩展扫描、50GE WAN、200GE 与 mmap 门控待执行 |
 
 ## 实验报告
 

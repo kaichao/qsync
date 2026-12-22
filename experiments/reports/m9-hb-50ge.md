@@ -13,12 +13,13 @@ netem 的 baseline 也有 0.037–0.076%）；50GE WAN 正式矩阵仍未启动�
 2026-12-22 的 LAN 性能阶段完成 profiling、tmpfs 微基准、mmap 写路径、
 ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 流均衡：
 接收端 mmap 写预分配 `.part` 消除同 inode pwrite 争用；TCP 直连多连接在
-L3/L4 可影响的 bond 策略下自动探测 slave 并均衡源端口/源地址，32 GiB
-tmpfs 下各并行度 slave 占比稳定 50/50 左右，P16 中位数 5234.2 MiB/s、
-REV-P8 提升 26.4%；当前物理节点的 SATA/SAS-RAID 存储写带宽仅约
+源端口可影响哈希的 bond 策略（`layer3+4`/`encap3+4` 或未知策略）下自动
+探测 slave 并均衡源端口，32 GiB tmpfs 下各并行度 slave 占比稳定 50/50
+左右，P16 中位数 5234.2 MiB/s、REV-P8 提升 26.4%；`layer2+3`/`layer2`
+等策略检测后回退默认连接；当前物理节点的 SATA/SAS-RAID 存储写带宽仅约
 0.4–0.6 GB/s，不适合做 50GE 存储到存储测试，后续需本地 NVMe 节点。
 产品代码已加入 mmap 写路径和 bond 自适应流均衡；尚未修改协议、默认值或
-`auto` 策略，mmap 的 tmpfs/ramfs 门控与 layer2+3 多源 IP 硬件验证仍待收尾。
+`auto` 策略，mmap 的 tmpfs/ramfs 门控仍待收尾。
 
 - **Config**：`experiments/configs/m9-hb-50ge.json`（占位主机 `node_a`/
   `node_b`，不记录实际部署细节；本阶段采用
@@ -685,17 +686,16 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   - 仅对 `parallel > 1` 的直连 TCP 生效；由路由源 IP 找 egress 接口，
     再读 `/sys/class/net/<if>/bonding/{slaves,xmit_hash_policy}` 判断多
     slave bond。
-  - 按策略自适应：`layer3+4`/`encap3+4` 用源端口维度；`layer2+3`/
-    `encap2+3` 在接口有多个同族源 IP 时用源地址维度；未知策略先探测源
-    端口、再尝试源地址；`layer2`/`layer1`/`vlan+srcmac` 以及单地址的
-    `layer2+3` 因 L3/L4 无法影响哈希而退回原 connector；非 Linux、
-    sysfs 不可读或无法找到可均衡候选时同样回退。
-  - 用绑定候选源元组的 512 B UDP 探测包和 `/proc/net/dev` slave
-    `tx_bytes` 增量识别每个候选流所属 slave；源端口从 20000–29999
+  - 按策略自适应：`layer3+4`/`encap3+4` 以及未知策略用源端口探测；
+    `layer2+3`/`encap2+3`、`layer2`/`layer1`/`vlan+srcmac` 因源端口无法
+    影响哈希而检测后直接回退原 connector；非 Linux、sysfs/proc 不可读或
+    无法找到可均衡候选时同样回退。
+  - 用绑定路由源 IP 与候选源端口的 512 B UDP 探测包和 `/proc/net/dev`
+    slave `tx_bytes` 增量识别每个候选流所属 slave；源端口从 20000–29999
     非 ephemeral 池（按时间/pid 旋转）选取，按连接数目标均分各 slave，
     一个 slave 候选不足时尽量向其余 slave 均衡；TCP 用 libc nonblocking
-    `connect`+`poll` 绑定源地址/端口并保留超时，端口冲突/绑定失败回退
-    普通 ephemeral 连接。探测方式先在 layer3+4 上核对 24/24 个源端口
+    `connect`+`poll` 绑定源 IP/端口并保留超时，端口冲突/绑定失败回退
+    普通 ephemeral 连接。探测方式先在 `layer3+4` 上核对 24/24 个源端口
     的 UDP 映射与真实 TCP 流映射一致。
 - **均衡结果**（`m9-hb-50ge-balance-20261222/balanced/`，同矩阵 21
   measured + 5 warmup，全部 `rc=0`/size 通过，run1 SHA 通过；结束后 bond
@@ -714,10 +714,9 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   约为 4×pinned iperf3 链路基线 5616.7 MiB/s 的 93%，剩余差距主要来自
   接收端 CPU/调度成本；REV-P8 提升 26.4%。产品默认值、协议和 `auto`
   策略未改。
-- **待验证/边界**：`layer2+3`/`encap2+3` 的源地址分支目前只有单元测试；
-  计划用临时同网段 secondary IP 验证 L3 均衡，测试后移除。只有单一源/
-  目的 IP 的 `layer2+3` 以及 `layer2` 策略下 L3/L4 字段无法改变哈希，
-  qsync 会检测并回退而不强行绑定端口。
+- **边界**：`layer2+3`/`encap2+3` 只使用 MAC 和 IP，源端口不参与哈希；
+  本实现不自动配置或绑定额外源地址，检测到这些策略后回退默认 connector，
+  不强行绑定端口；`layer2`/`layer1`/`vlan+srcmac` 同样回退。
 
 ## 8. 决策与后续
 
@@ -728,8 +727,8 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
     tmpfs/ramfs，ext4 目标有 6–9% 回退，提交前需补文件系统门控或重新
     评估。
   - `crates/qsync/src/flow_balance.rs` + `client.rs`：直连 TCP 多连接
-    自动侦测 Linux bond，并按 `xmit_hash_policy` 在 L3/L4 可影响哈希时
-    用源端口/源地址均衡 slave；非适用环境自动回退。32 GiB tmpfs 下
+    自动侦测 Linux bond，并在源端口可影响哈希时用源端口均衡 slave；
+    `layer2+3`/`layer2` 等策略及非适用环境自动回退。32 GiB tmpfs 下
     各并行度 slave 占比稳定约 50/50，P16 中位 5234.2 MiB/s、REV-P8
     提升 26.4%。协议、默认并行度和 `auto` 策略未改。
   - 当前节点存储仅约 0.4–0.6 GB/s 写，50GE 存储到存储实验需切换本地
@@ -740,9 +739,7 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   2. 交错重复验证 checkpoint 16 MiB/100 ms vs 64 MiB/500 ms（含 P4/P16），
      并做单连接 commit 等待与下一 chunk 重叠、减少 meta 原子写/目录
      fsync 的原型；
-  3. 补 `layer2+3`/`encap2+3` 多源 IP 的 L3 硬件验证（临时同网段
-     secondary IP，测试后移除）；确认单源 IP 的 `layer2+3` 和
-     `layer2` 策略按设计回退并记录；
+  3. 在 `layer2+3`/`layer2` 策略下验证检测和默认 connector 回退路径；
   4. 在不改网络的前提下做多应用/多常驻 server 并发实验（每个应用独立
      control socket/port range，例如 4×8 连接），对照单进程 P8/P32 的
      总吞吐、每 slave 分布和 CPU；当前单常驻 server 只支持串行会话，

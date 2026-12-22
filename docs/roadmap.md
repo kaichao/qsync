@@ -69,10 +69,10 @@
 > （0.014–0.019%，baseline 0.037–0.076%），50GE WAN 正式矩阵暂不
 > 启动。2026-12-22 完成 50GE LAN profiling、tmpfs mmap 写路径、
 > 磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层 bond 自适应
-> 流均衡（均衡后 slave 约 50/50，FWD-P16 中位 5234.2 MiB/s，REV-P8
-> +26.4%）；当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续
-> 需本地 NVMe。详见
-> [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+> 流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 回退；
+> 均衡后 slave 约 50/50，FWD-P16 中位 5234.2 MiB/s，REV-P8 +26.4%）；
+> 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
+> 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -602,13 +602,14 @@ required > budget => 退出码 2
   平台 3.5–3.7 GiB/s、独立文件 7.5–8.2 GiB/s、mmap memcpy T8–16
   10.4–10.8 GiB/s。产品新增 mmap 写路径（`fileio.rs`/`receiver.rs`；
   ext4 回退 6–9%，需补 tmpfs/ramfs 门控）和直连 TCP bond 自适应流均衡
-  （`flow_balance.rs`/`client.rs`；按 hash policy 自适应源端口/源地址，
-  非适用环境回退）。32 GiB tmpfs 均衡后 FWD-F4/P8/P16/P32 中位
-  3193.9/4881.2/5234.2/4278.3 MiB/s（较基线 +7.9%/+6.4%/+4.2%/+6.4%），
-  REV-P8 4382.0（+26.4%），slave 占比约 50/50；P16 约 iperf3 基线
-  5616.7 MiB/s 的 93%。当前节点为 SATA/SAS-RAID 盘阵（写 0.4–0.6 GB/s），
+  （`flow_balance.rs`/`client.rs`；`layer3+4`/未知策略按源端口探测均衡，
+  `layer2+3`/`layer2` 等策略检测后回退）。32 GiB tmpfs 均衡后
+  FWD-F4/P8/P16/P32 中位 3193.9/4881.2/5234.2/4278.3 MiB/s（较基线
+  +7.9%/+6.4%/+4.2%/+6.4%），REV-P8 4382.0（+26.4%），slave 占比约
+  50/50；P16 约 iperf3 基线 5616.7 MiB/s 的 93%。当前节点为
+  SATA/SAS-RAID 盘阵（写 0.4–0.6 GB/s），
   无本地 NVMe/网络存储，不适合 50GE 存储到存储测试；cp16/cp64 交错
-  重复、P1 commit 重叠、mmap 门控和 `layer2+3` 多源 IP 硬件验证待做。
+  重复、P1 commit 重叠和 mmap 门控待做。
   协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 

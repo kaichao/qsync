@@ -281,14 +281,14 @@ mmap memcpy T8–16 10.4–10.8 GiB/s，sparse/MAP_POPULATE 无净收益。
 产品新增 `crates/qsync-core/src/fileio.rs`/`receiver.rs` mmap 写路径
 （`.part` 预分配且 `parallel>1`；当前对 ext4 回退 6–9%，需补
 tmpfs/ramfs 门控）和 `crates/qsync/src/flow_balance.rs`/`client.rs`
-直连 TCP bond 自适应流均衡（按 `layer3+4` 源端口、`layer2+3` 多源 IP
-源地址或未知策略探测选择，非适用环境/策略回退）。32 GiB tmpfs 均衡
+直连 TCP bond 自适应流均衡（`layer3+4`/未知策略按源端口探测选择，
+`layer2+3`/`layer2` 等策略检测后回退）。32 GiB tmpfs 均衡
 基线/均衡对比（各 21 measured + 5 warmup，全部 `rc=0`/size、run1 SHA
 通过）：FWD-F8 4589.6→4881.2、P16 5023.8→5234.2、REV-P8 3465.9→4382.0
 MiB/s（+6.4%/+4.2%/+26.4%），slave 占比稳定约 50/50；P16 约 iperf3
 基线 5616.7 MiB/s 的 93%。当前测试节点磁盘写仅 0.4–0.6 GB/s、无本地
 NVMe，不适合 50GE 存储到存储测试，后续需 NVMe 节点；checkpoint
-cp16/cp64 交错重复、P1 commit 重叠与 `layer2+3` 多源 IP 硬件验证待做。
+cp16/cp64 交错重复与 P1 commit 重叠待做。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 
@@ -343,8 +343,8 @@ M4/M5 已知限制：
   2026-12-22 已完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs 和
   checkpoint 对照及 bond 自适应流均衡（均衡后 P16 中位 5234.2 MiB/s、
   REV-P8 +26.4%，slave 约 50/50）；当前节点存储仅约 0.4–0.6 GB/s 写、
-  无本地 NVMe，50GE 存储到存储测试需换 NVMe 节点；mmap 门控、
-  checkpoint 交错重复与 `layer2+3` 多源 IP 验证仍待收尾。
+  无本地 NVMe，50GE 存储到存储测试需换 NVMe 节点；mmap 门控与
+  checkpoint 交错重复仍待收尾。
   一次性基线使用 v0.3.0 一次性 `server --stdio`，常驻对照与 50GE
   使用 HEAD 常驻 server；50GE/200GE 需独立 bond 和 netem 可行性验证。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN

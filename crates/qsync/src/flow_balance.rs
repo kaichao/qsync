@@ -2,12 +2,11 @@
 //!
 //! A Linux bond with an L3/L4 hash policy can place several concurrent TCP
 //! connections on the same slave when they use ephemeral source ports. This
-//! module detects an egress bond and probes candidate source tuples against
+//! module detects an egress bond and probes candidate source ports against
 //! the live slave TX counters, then binds each connection to a source port
-//! (and, when available, a source address) chosen to spread the connections
-//! across slaves. Policies that cannot be influenced by L3/L4 fields or
-//! environments where the bond is not visible fall back to the regular
-//! connector.
+//! chosen to spread the connections across slaves. Policies where source
+//! ports cannot influence the hash or environments where the bond is not
+//! visible fall back to the regular connector.
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -56,7 +55,6 @@ mod linux {
 
     const PORT_POOL_START: u16 = 20_000;
     const PORT_POOL_SIZE: usize = 10_000;
-    const MAX_SOURCE_IPS: usize = 8;
     const PROBE_PAYLOAD: &[u8] = &[0u8; 512];
     const PROBE_MIN_TX_BYTES: u64 = 256;
     const PROBE_POLL: Duration = Duration::from_micros(200);
@@ -72,21 +70,6 @@ mod linux {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Strategy {
-        Port,
-        Ip,
-    }
-
-    impl Strategy {
-        fn as_str(self) -> &'static str {
-            match self {
-                Self::Port => "source_port",
-                Self::Ip => "source_address",
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct FlowSpec {
         src: SocketAddr,
         dst: SocketAddr,
@@ -97,9 +80,7 @@ mod linux {
         policy_name: String,
         policy: HashPolicy,
         slaves: Vec<String>,
-        /// Interface addresses in the destination family; the route source
-        /// address is first.
-        local_ips: Vec<(IpAddr, u32)>,
+        source: (IpAddr, u32),
     }
 
     pub(super) fn connect(
@@ -114,28 +95,19 @@ mod linux {
             let Some(ctx) = detect_bond(dst) else {
                 continue;
             };
-            let strategies = strategies_for(ctx.policy, ctx.local_ips.len());
-            if strategies.is_empty() {
+            if !supports_source_port_balancing(ctx.policy) {
                 tracing::debug!(
                     iface = %ctx.iface,
                     policy = %ctx.policy_name,
-                    "bond hash policy cannot be balanced with L3/L4 source fields; using default connector"
+                    "bond hash policy cannot be balanced with source ports; using default connector"
                 );
                 continue;
             }
-            let mut selected = None;
-            for (strategy_index, strategy) in strategies.iter().enumerate() {
-                let seed = address_index.wrapping_add(strategy_index);
-                if let Some(plan) = plan_for_strategy(&ctx, *dst, count, *strategy, seed) {
-                    selected = Some((*strategy, plan));
-                    break;
-                }
-            }
-            let Some((strategy, plan)) = selected else {
+            let Some(plan) = plan_for_bond(&ctx, *dst, count, address_index) else {
                 tracing::debug!(
                     iface = %ctx.iface,
                     policy = %ctx.policy_name,
-                    "no balanced source tuple found; using default connector"
+                    "no balanced source port found; using default connector"
                 );
                 continue;
             };
@@ -146,7 +118,6 @@ mod linux {
             tracing::debug!(
                 iface = %ctx.iface,
                 policy = %ctx.policy_name,
-                strategy = strategy.as_str(),
                 slaves = ?ctx.slaves,
                 ?counts,
                 "balancing direct TCP data connections across bond slaves"
@@ -203,29 +174,13 @@ mod linux {
         let policy_text = fs::read_to_string(bond_dir.join("xmit_hash_policy")).ok()?;
         let policy_name = policy_text.split_whitespace().next()?.to_string();
         let policy = classify_policy(&policy_name);
-        let mut primary_scope = match route_local {
+        let mut source_scope = match route_local {
             SocketAddr::V6(addr) => addr.scope_id(),
             SocketAddr::V4(_) => 0,
         };
-        if primary_scope == 0 {
+        if source_scope == 0 {
             if let Some((_, _, scope)) = interfaces.iter().find(|(_, ip, _)| *ip == local_ip) {
-                primary_scope = *scope;
-            }
-        }
-        let mut local_ips = vec![(local_ip, primary_scope)];
-        for (name, ip, scope) in &interfaces {
-            if name != &iface
-                || ip.is_ipv4() != local_ip.is_ipv4()
-                || *ip == local_ip
-                || ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || local_ips.len() >= MAX_SOURCE_IPS
-            {
-                continue;
-            }
-            if !local_ips.iter().any(|(existing, _)| existing == ip) {
-                local_ips.push((*ip, *scope));
+                source_scope = *scope;
             }
         }
         Some(BondContext {
@@ -233,7 +188,7 @@ mod linux {
             policy_name,
             policy,
             slaves,
-            local_ips,
+            source: (local_ip, source_scope),
         })
     }
 
@@ -328,32 +283,8 @@ mod linux {
         }
     }
 
-    fn strategies_for(policy: HashPolicy, local_ip_count: usize) -> Vec<Strategy> {
-        let has_l3_variants = local_ip_count > 1;
-        match policy {
-            HashPolicy::Layer34 => {
-                if has_l3_variants {
-                    vec![Strategy::Port, Strategy::Ip]
-                } else {
-                    vec![Strategy::Port]
-                }
-            }
-            HashPolicy::Layer23 => {
-                if has_l3_variants {
-                    vec![Strategy::Ip]
-                } else {
-                    Vec::new()
-                }
-            }
-            HashPolicy::Layer2Only => Vec::new(),
-            HashPolicy::Unknown => {
-                if has_l3_variants {
-                    vec![Strategy::Port, Strategy::Ip]
-                } else {
-                    vec![Strategy::Port]
-                }
-            }
-        }
+    fn supports_source_port_balancing(policy: HashPolicy) -> bool {
+        matches!(policy, HashPolicy::Layer34 | HashPolicy::Unknown)
     }
 
     fn target_counts(count: usize, slaves: usize) -> Vec<usize> {
@@ -364,19 +295,16 @@ mod linux {
             .collect()
     }
 
-    fn plan_for_strategy(
+    fn plan_for_bond(
         ctx: &BondContext,
         dst: SocketAddr,
         count: usize,
-        strategy: Strategy,
         seed: usize,
     ) -> Option<Vec<(FlowSpec, usize)>> {
         let specs = CandidateSpecs {
-            local_ips: &ctx.local_ips,
+            source: ctx.source,
             dst,
-            strategy,
             port_pool: PortPool::new(seed),
-            ip_index: 0,
         };
         let max_probes = count
             .saturating_mul(8)
@@ -387,27 +315,18 @@ mod linux {
         })
     }
 
-    struct CandidateSpecs<'a> {
-        local_ips: &'a [(IpAddr, u32)],
+    struct CandidateSpecs {
+        source: (IpAddr, u32),
         dst: SocketAddr,
-        strategy: Strategy,
         port_pool: PortPool,
-        ip_index: usize,
     }
 
-    impl Iterator for CandidateSpecs<'_> {
+    impl Iterator for CandidateSpecs {
         type Item = FlowSpec;
 
         fn next(&mut self) -> Option<FlowSpec> {
             let port = self.port_pool.next()?;
-            let (ip, scope) = match self.strategy {
-                Strategy::Port => self.local_ips[0],
-                Strategy::Ip => {
-                    let entry = self.local_ips[self.ip_index % self.local_ips.len()];
-                    self.ip_index += 1;
-                    entry
-                }
-            };
+            let (ip, scope) = self.source;
             Some(FlowSpec {
                 src: source_socket_addr(ip, port, scope),
                 dst: self.dst,
@@ -777,26 +696,11 @@ mod linux {
         }
 
         #[test]
-        fn selects_strategies_for_policy_and_source_addresses() {
-            assert_eq!(strategies_for(HashPolicy::Layer34, 1), vec![Strategy::Port]);
-            assert_eq!(
-                strategies_for(HashPolicy::Layer34, 2),
-                vec![Strategy::Port, Strategy::Ip]
-            );
-            assert_eq!(
-                strategies_for(HashPolicy::Layer23, 1),
-                Vec::<Strategy>::new()
-            );
-            assert_eq!(strategies_for(HashPolicy::Layer23, 2), vec![Strategy::Ip]);
-            assert_eq!(
-                strategies_for(HashPolicy::Layer2Only, 4),
-                Vec::<Strategy>::new()
-            );
-            assert_eq!(strategies_for(HashPolicy::Unknown, 1), vec![Strategy::Port]);
-            assert_eq!(
-                strategies_for(HashPolicy::Unknown, 2),
-                vec![Strategy::Port, Strategy::Ip]
-            );
+        fn supports_source_port_balancing_only_for_relevant_policies() {
+            assert!(supports_source_port_balancing(HashPolicy::Layer34));
+            assert!(!supports_source_port_balancing(HashPolicy::Layer23));
+            assert!(!supports_source_port_balancing(HashPolicy::Layer2Only));
+            assert!(supports_source_port_balancing(HashPolicy::Unknown));
         }
 
         #[test]
