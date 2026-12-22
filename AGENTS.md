@@ -298,7 +298,8 @@ MiB/s（+6.4%/+4.2%/+26.4%），slave 占比稳定约 50/50；P16 约 iperf3
 NVMe，不适合 50GE 存储到存储测试，后续需 NVMe 节点；checkpoint
 cp16/cp64 交错重复等环境专项暂不启动；commit 等待与下一 chunk 重叠的
 通用流水线原型已实现（`receiver.rs`，2026-12-22；仅 loopback 测试，
-未做 50GE 实测，默认 checkpoint 不变）。
+未做 50GE 实测，默认 checkpoint 不变）；`flow_balance` 最小安全回退
+验证已补单测（2026-12-22，生产路径行为不变），不扩展 LAG 策略。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后

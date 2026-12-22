@@ -640,6 +640,13 @@ required > budget => 退出码 2
   coordinator ACK 解除 `inflight=1` 阻塞、`inflight=2` 多 chunk 流水线
   以及 ACK 前 meta 已持久化；fmt/clippy/workspace 测试通过。该原型
   暂未做 50GE/NVMe 性能复测，不调整默认值。
+- **2026-12-22（flow_balance 最小安全回退验证）**：为 `flow_balance.rs`
+  补充最小安全回退单测；将 bond 检测/探测决策和单连接尝试拆成可注入
+  私有函数，生产路径行为不变。覆盖单连接跳过、无 bond、`layer2+3`/
+  `layer2` 不支持策略不探测、探测失败/无 slave 变化回退、源端口冲突
+  回退 ephemeral 连接、均衡成功返回目标连接数，以及真实连接失败返回
+  `Failed` 而非误报 `None`。不扩展 LAG 策略或并发 server；fmt/clippy/
+  workspace 测试通过。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -944,8 +951,8 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
      `pwrite` 路径的正确性、续传和提交不变量测试保留；
   3. bond/LAG 策略扩展验证、交换机 LAG 核对及多应用/多常驻 server
-     并发实验；现有 `flow_balance` 只保留最小安全回退验证，不扩展并发
-     server 会话功能；
+     并发实验；现有 `flow_balance` 只保留最小安全回退验证（2026-12-22
+     已补单测），不扩展并发 server 会话功能；
   4. tmpfs/ramfs mmap 写路径门控与进一步优化；mmap 写路径已移除，
      产品统一使用 `pwrite`。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，

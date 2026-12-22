@@ -88,11 +88,23 @@ mod linux {
         count: usize,
         timeout: Duration,
     ) -> Option<Outcome> {
+        connect_with_env(addresses, count, timeout, detect_bond, |ctx, spec| {
+            probe_slave(spec, &ctx.slaves)
+        })
+    }
+
+    fn connect_with_env(
+        addresses: &[SocketAddr],
+        count: usize,
+        timeout: Duration,
+        mut detect: impl FnMut(&SocketAddr) -> Option<BondContext>,
+        mut probe: impl FnMut(&BondContext, &FlowSpec) -> Option<usize>,
+    ) -> Option<Outcome> {
         if count < 2 {
             return None;
         }
         for (address_index, dst) in addresses.iter().enumerate() {
-            let Some(ctx) = detect_bond(dst) else {
+            let Some(ctx) = detect(dst) else {
                 continue;
             };
             if !supports_source_port_balancing(ctx.policy) {
@@ -103,7 +115,9 @@ mod linux {
                 );
                 continue;
             }
-            let Some(plan) = plan_for_bond(&ctx, *dst, count, address_index) else {
+            let Some(plan) =
+                plan_for_bond(&ctx, *dst, count, address_index, |spec| probe(&ctx, spec))
+            else {
                 tracing::debug!(
                     iface = %ctx.iface,
                     policy = %ctx.policy_name,
@@ -124,23 +138,8 @@ mod linux {
             );
             let mut streams = Vec::with_capacity(count);
             for (spec, _) in &plan {
-                match connect_bound(spec.src, spec.dst, timeout) {
+                match connect_planned_stream(spec, timeout) {
                     Ok(stream) => streams.push(stream),
-                    Err(err) if is_local_port_error(&err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "balanced source port unavailable; using ephemeral source port"
-                        );
-                        match TcpStream::connect_timeout(&spec.dst, timeout) {
-                            Ok(stream) => streams.push(stream),
-                            Err(err) => {
-                                return Some(Outcome::Failed {
-                                    established: streams.len(),
-                                    error: err,
-                                });
-                            }
-                        }
-                    }
                     Err(err) => {
                         return Some(Outcome::Failed {
                             established: streams.len(),
@@ -152,6 +151,20 @@ mod linux {
             return Some(Outcome::Connected(streams));
         }
         None
+    }
+
+    fn connect_planned_stream(spec: &FlowSpec, timeout: Duration) -> io::Result<TcpStream> {
+        match connect_bound(spec.src, spec.dst, timeout) {
+            Ok(stream) => Ok(stream),
+            Err(err) if is_local_port_error(&err) => {
+                tracing::debug!(
+                    error = %err,
+                    "balanced source port unavailable; using ephemeral source port"
+                );
+                TcpStream::connect_timeout(&spec.dst, timeout)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn detect_bond(dst: &SocketAddr) -> Option<BondContext> {
@@ -300,6 +313,7 @@ mod linux {
         dst: SocketAddr,
         count: usize,
         seed: usize,
+        probe: impl FnMut(&FlowSpec) -> Option<usize>,
     ) -> Option<Vec<(FlowSpec, usize)>> {
         let specs = CandidateSpecs {
             source: ctx.source,
@@ -310,9 +324,7 @@ mod linux {
             .saturating_mul(8)
             .saturating_add(32)
             .min(MAX_PROBES_LIMIT);
-        select_balanced(count, ctx.slaves.len(), max_probes, specs, |spec| {
-            probe_slave(spec, &ctx.slaves)
-        })
+        select_balanced(count, ctx.slaves.len(), max_probes, specs, probe)
     }
 
     struct CandidateSpecs {
@@ -675,11 +687,22 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::net::TcpListener;
 
         fn test_spec(port: u16) -> FlowSpec {
             FlowSpec {
                 src: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
                 dst: SocketAddr::from((Ipv4Addr::LOCALHOST, 41_860)),
+            }
+        }
+
+        fn test_bond_context(policy: HashPolicy, slaves: &[&str]) -> BondContext {
+            BondContext {
+                iface: "bond-test0".to_string(),
+                policy_name: "layer3+4".to_string(),
+                policy,
+                slaves: slaves.iter().map(|slave| (*slave).to_string()).collect(),
+                source: (IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             }
         }
 
@@ -803,6 +826,196 @@ enp65s0f1np1: 200 1 0 0 0 0 0 0 700 3 0 0 0 0 0 0
             unique.dedup();
             assert_eq!(unique.len(), 64);
             assert!(ports.iter().all(|port| *port >= 20_000 && *port < 30_000));
+        }
+
+        #[test]
+        fn single_connection_skips_bond_detection() {
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            let mut detected = false;
+            let result = connect_with_env(
+                &[dst],
+                1,
+                Duration::from_millis(100),
+                |_| {
+                    detected = true;
+                    Some(test_bond_context(
+                        HashPolicy::Layer34,
+                        &["slave0", "slave1"],
+                    ))
+                },
+                |_, _| Some(0),
+            );
+            assert!(result.is_none());
+            assert!(!detected);
+        }
+
+        #[test]
+        fn no_bond_falls_back_without_probing() {
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            let mut probes = 0;
+            let result = connect_with_env(
+                &[dst],
+                2,
+                Duration::from_millis(100),
+                |_| None,
+                |_, _| {
+                    probes += 1;
+                    None
+                },
+            );
+            assert!(result.is_none());
+            assert_eq!(probes, 0);
+        }
+
+        #[test]
+        fn loopback_without_bond_is_not_balanced() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            assert!(connect(&[address], 2, Duration::from_millis(100)).is_none());
+        }
+
+        #[test]
+        fn unsupported_bond_policies_fall_back_without_probing() {
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            for policy in [HashPolicy::Layer23, HashPolicy::Layer2Only] {
+                let mut probes = 0;
+                let result = connect_with_env(
+                    &[dst],
+                    2,
+                    Duration::from_millis(100),
+                    |_| Some(test_bond_context(policy, &["slave0", "slave1"])),
+                    |_, _| {
+                        probes += 1;
+                        Some(0)
+                    },
+                );
+                assert!(result.is_none(), "{policy:?}");
+                assert_eq!(probes, 0, "{policy:?}");
+            }
+        }
+
+        #[test]
+        fn probe_failure_falls_back_to_default_connector() {
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            let mut probes = 0;
+            let result = connect_with_env(
+                &[dst],
+                2,
+                Duration::from_millis(100),
+                |_| {
+                    Some(test_bond_context(
+                        HashPolicy::Layer34,
+                        &["slave0", "slave1"],
+                    ))
+                },
+                |_, _| {
+                    probes += 1;
+                    None
+                },
+            );
+            assert!(result.is_none());
+            assert!(probes > 0);
+        }
+
+        #[test]
+        fn probe_without_slave_variation_falls_back_to_default_connector() {
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            let result = connect_with_env(
+                &[dst],
+                2,
+                Duration::from_millis(100),
+                |_| {
+                    Some(test_bond_context(
+                        HashPolicy::Layer34,
+                        &["slave0", "slave1"],
+                    ))
+                },
+                |_, _| Some(0),
+            );
+            assert!(result.is_none());
+        }
+
+        #[test]
+        fn occupied_source_port_falls_back_to_ephemeral_connection() {
+            let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let occupied_port = occupied.local_addr().unwrap().port();
+            let accept = thread::spawn(move || target.accept().unwrap());
+            let spec = FlowSpec {
+                src: SocketAddr::from((Ipv4Addr::LOCALHOST, occupied_port)),
+                dst: target_addr,
+            };
+            let stream = connect_planned_stream(&spec, Duration::from_millis(500))
+                .expect("ephemeral fallback connection");
+            let local = stream.local_addr().unwrap();
+            assert_eq!(local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_ne!(local.port(), occupied_port);
+            let (accepted, _) = accept.join().unwrap();
+            assert_eq!(accepted.peer_addr().unwrap().port(), local.port());
+            drop(occupied);
+        }
+
+        #[test]
+        fn balanced_plan_connects_requested_stream_count() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let accept = thread::spawn(move || {
+                let mut accepted = Vec::new();
+                for _ in 0..4 {
+                    accepted.push(listener.accept().unwrap().0);
+                }
+                accepted
+            });
+            let result = connect_with_env(
+                &[address],
+                4,
+                Duration::from_millis(500),
+                |_| {
+                    Some(test_bond_context(
+                        HashPolicy::Layer34,
+                        &["slave0", "slave1"],
+                    ))
+                },
+                |_, spec| Some(spec.src.port() as usize % 2),
+            );
+            let Some(Outcome::Connected(streams)) = result else {
+                panic!("expected balanced connections");
+            };
+            assert_eq!(streams.len(), 4);
+            let accepted = accept.join().unwrap();
+            assert_eq!(accepted.len(), 4);
+            let mut ports: Vec<u16> = streams
+                .iter()
+                .map(|stream| stream.local_addr().unwrap().port())
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            assert_eq!(ports.len(), 4);
+        }
+
+        #[test]
+        fn balanced_connect_failure_returns_failed_outcome() {
+            let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let closed_address = closed.local_addr().unwrap();
+            drop(closed);
+            let result = connect_with_env(
+                &[closed_address],
+                2,
+                Duration::from_millis(500),
+                |_| {
+                    Some(test_bond_context(
+                        HashPolicy::Layer34,
+                        &["slave0", "slave1"],
+                    ))
+                },
+                |_, spec| Some(spec.src.port() as usize % 2),
+            );
+            match result {
+                Some(Outcome::Failed { established, .. }) => assert_eq!(established, 0),
+                Some(Outcome::Connected(_)) => panic!("expected failed outcome"),
+                None => panic!("balanced attempt must not fall back to default connector"),
+            }
         }
     }
 }

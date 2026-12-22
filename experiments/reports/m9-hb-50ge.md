@@ -744,6 +744,11 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
     `layer2+3`/`layer2` 等策略及非适用环境自动回退。32 GiB tmpfs 下
     各并行度 slave 占比稳定约 50/50，P16 中位 5234.2 MiB/s、REV-P8
     提升 26.4%。协议、默认并行度和 `auto` 策略未改。
+  - `crates/qsync/src/flow_balance.rs`：补充最小安全回退单测
+    （2026-12-22），将 bond 检测/探测决策和单连接尝试拆成可注入私有
+    函数，覆盖单连接、无 bond、不可均衡策略、探测失败/无 slave 变化、
+    源端口冲突回退 ephemeral 连接及连接失败返回 `Failed`；生产路径
+    行为、策略和默认值不变，不扩展 LAG 策略。
   - `crates/qsync-core/src/transfer/receiver.rs`：通用 commit 等待流水线
     原型（2026-12-22）。worker 完成 chunk 后登记 pending（含所属连接）
     并继续读取下一 chunk，commit coordinator 在 `fdatasync → bitmap →
