@@ -1,6 +1,6 @@
 # M9 高带宽 50GE 基线报告（常驻单 server 多连接路径）
 
-日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）
+日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）
 状态：50GE LAN 基线阶段完成，50GE 完整实验矩阵尚未完成；使用常驻单
 server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据；netem
 可行性 v2、接收端可行性诊断与 netem v3、发送侧突发丢包定位（2026-12-21）
@@ -24,7 +24,8 @@ ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 
 等策略检测后回退默认连接；当前物理节点的 SATA/SAS-RAID 存储写带宽仅约
 0.4–0.6 GB/s，不适合做 50GE 存储到存储测试，后续需本地 NVMe 节点。
 产品代码保留 bond 自适应流均衡，mmap 写路径已移除；尚未修改协议、默认值或
-`auto` 策略。50GE 完整实验矩阵、WAN 和 NVMe 等环境专项暂不启动（见 §8）。
+`auto` 策略。50GE 完整实验矩阵、WAN 和 NVMe 存储到存储矩阵等环境专项暂不启动
+（见 §8；独立 NVMe 单机路径最小验证见 §7.6）。
 
 - **Config**：`experiments/configs/m9-hb-50ge.json`（占位主机 `node_a`/
   `node_b`，不记录实际部署细节；本阶段采用
@@ -790,6 +791,96 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   合并写的通用方案（保持 ACK 前持久化顺序和内存有界）。环境专项继续按
   §10.5 与报告 §8 暂不启动。
 
+### 7.6 独立 NVMe 存储路径最小验证（2026-12-22）
+
+- **范围与边界**：在独立 NVMe 节点做单机 loopback 最小验证；源为 tmpfs
+  中 8 GiB 非周期随机数据，目标为 2×NVMe RAID0（`md0`）+ XFS，sender/
+  server 绑定到 NVMe 所在 NUMA 的 48 个逻辑 CPU，4 GiB 写微基准绑定
+  16 个逻辑 CPU。二进制为 HEAD `35cb0e7` 静态 musl，走默认 `pwrite`
+  写路径和 commit 流水线，TCP 直连 loopback。结果只代表单节点
+  NVMe RAID0/XFS 存储路径，不涉及 50GE 网络，也不代表单裸盘或 ext4；
+  均为单次最小测量，不用于修改默认值。raw 在
+  `experiments/results/m9-nvme-min-20261222/`。
+- **已有覆盖与回归**：`cargo test --workspace` 全部通过（含
+  `transfer_loopback` 12 项：`ack_commit_is_sent_only_after_meta_is_persisted`、
+  commit 与下一 chunk 流水线、`inflight=1` 解除阻塞、已提交 chunk 幂等
+  重传、hard_link 回退续传等；以及真实二进制 e2e 的续传、rename 残局、
+  多连接和常驻 server）。本次在真实 NVMe 上补充 8 GiB 端到端、kill -9
+  续传、SHA-256 与无 sidecar 检查。
+- **8 GiB qsync loopback**（qsync 速率取内部 sent elapsed；wall 含
+  SSH 启动/结束；CPU 来自 `/usr/bin/time -v`）：
+
+| P | MiB/s | wall s | client user/sys s | server user/sys s | server CPU |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1180.7 | 7.265 | 1.72 / 4.47 | 1.69 / 6.67 | 120% |
+| 4 | 1665.5 | 5.242 | 1.99 / 3.69 | 1.92 / 15.51 | 353% |
+| 8 | 1847.0 | 4.759 | 2.05 / 3.56 | 1.77 / 33.05 | 781% |
+| 16 | 1774.9 | 4.942 | 1.99 / 3.49 | 1.84 / 65.11 | 1444% |
+
+  P1→P8 提升 56.4%，P16 相对 P8 下降 3.9%；接收端 user CPU 保持
+  1.69–1.92 s，sys CPU 从 6.67 s 增至 65.11 s（约 9.8×）；P16 平均约
+  14.4 个核，低于绑定的 48 个逻辑 CPU，限速不是 CPU 饱和。
+- **4 GiB NVMe pwrite 微基准**（预分配，16 MiB 块，T=1/4/8/16/32）：
+  - 同文件 `pwrite`：2254.3/2236.0/2145.7/2205.4/2194.1 MiB/s，基本
+    停在约 2.2 GiB/s；1 MiB 块为 2155–2248 MiB/s；总 sys CPU 从 1.89 s
+    增至约 25.9 s（T16 1 MiB）/14.7 s（T32 16 MiB）。
+  - 每线程独立文件 `pwrite`：2261.6/8322.2/14461.7/16555.6/10489.2 MiB/s
+    （16 MiB）；1 MiB 块 T8/T16/T32 为 16060/19332/19637 MiB/s；总
+    sys CPU 约 1.8–2.7 s。T32 16 MiB 回落可能与 16 逻辑 CPU 绑定下
+    32 worker 竞争有关。
+  - sparse `pwrite` 约 2.20–2.31 GiB/s，与预分配相近；setup 4 GiB
+    `fallocate` 约 0.7 ms、`ftruncate` 约 0.2 ms；每项测试末尾 4 GiB
+    `fdatasync` 约 1.05–1.07 s。mmap `memcpy`（prealloc/sparse）
+    约 3.0–3.8 GiB/s，`MAP_POPULATE` 约 5.0–7.5 GiB/s，均低于独立文件
+    pwrite，不重新采用。
+  - 判断：NVMe/XFS 上同 inode 并发 `pwrite` 争用明确复现（不是 tmpfs
+    特有）；qsync 的 P8→P16 平台和接收端 sys CPU 增长与该结论一致。
+- **`fdatasync`/预分配微基准**：1 GiB 预分配文件按 16 MiB 分块
+  `pwrite`+`fdatasync`：wall 0.713 s（1436.3 MiB/s），单次 `fdatasync`
+  中位 4.05 ms（min 3.88/max 7.58），累计 0.286 s；一次性写 1 GiB
+  `pwrite` 0.204 s + 末尾 `fdatasync` 0.249 s，共 0.453 s（2259.7 MiB/s）。
+  8 GiB `fallocate` 约 0.07 ms，文件/目录 fsync 约 0.13/0.014 ms。
+  XFS 上预分配近零成本，16 MiB 粒度串行 `fdatasync` 有可测成本
+  （约 4 ms/次）；默认 checkpoint 未变，commit 流水线在本次真实传输中
+  启用且不变量通过，未做调参。
+- **kill -9 续传与提交不变量**：8 GiB P1 传输到 26.7% 时 `kill -9`
+  server（客户端 rc=4），`.qsync.part`（8 GiB）和 `.qsync.meta`（16568 B）
+  保留；重跑续传 151 chunks，新发送 6056574976 bytes（4.856 s，
+  1189.4 MiB/s），大小与 SHA-256 一致，sidecar 清理干净。覆盖真实
+  NVMe 上的持久化 checkpoint 恢复与最终 rename/清理；ACK 前
+  `fdatasync → bitmap/hash → meta` 顺序与 commit 流水线由现有单测覆盖。
+- **结论**：常规磁盘/NVMe 最小验证完成。NVMe/XFS 复现同 inode 并发
+  `pwrite` 争用，且 `pwrite` 产品路径的正确性、续传和提交不变量通过；
+  保留预分配，不采用 mmap，不调整默认值或产品代码。减少同 inode 并发写/
+  合并写的通用方案现有 NVMe 证据支持，但尚未实现或立项；单机 NVMe
+  RAID0/XFS 结果不能替代 50GE 网络或存储到存储矩阵，环境专项仍按 §8 与
+  roadmap §10.5 暂不启动。
+- **对后续 qsync 的帮助**：
+  1. **明确写路径优化的优先级与上限**：同文件 `pwrite` 在 NVMe 上
+     T1–T32 停在约 2.2 GiB/s（T1 已约 2.25 GiB/s），独立文件可达
+     14.5–19.6 GiB/s；qsync P8 为 1847.0 MiB/s、P16 为 1774.9 MiB/s，
+     接收端 sys CPU 从 6.67 s 升到 65.11 s，user CPU 基本不变，P16 平均
+     约 14.4 核（绑定 48 逻辑 CPU），未受 CPU 饱和限制。仅靠增减同 inode
+     并发度未必能突破该平台（单纯串行化也受 T1 约 2.25 GiB/s 限制）；后续
+     若优化写路径，需评估写合并、分片暂存后合并等方案的收益及额外拷贝
+     成本，同时保持 ACK 前持久化顺序和内存有界。
+  2. **为 commit/`fdatasync` 流水线提供实盘基线**：16 MiB 粒度
+     `fdatasync` 中位约 4.05 ms/次；XFS 上 `fallocate` 近零开销，sparse
+     与预分配接近。后续评估 checkpoint 或 commit 流水线改动可直接对比；
+     当前 commit 流水线在真实 NVMe 上不变量通过，但单机单次数据不足以
+     调整默认 checkpoint。
+  3. **排除不适合的方向**：NVMe 上 mmap 仍有 3.0–3.8 GiB/s（`MAP_POPULATE`
+     5.0–7.5 GiB/s），低于独立文件 `pwrite`，维持移除 mmap；XFS 上预分配
+     开销可忽略，继续保留预分配，不引入 sparse 或 tmpfs 专用门控。
+  4. **建立可复用的正确性回归基线**：8 GiB 传输、size/SHA-256、kill -9
+     后 151 chunks 续传、无 sidecar 残留及 `cargo test --workspace` 全部
+     通过；后续修改接收端写路径或提交路径时可直接复用同一组检查，避免
+     破坏 ACK 前持久化和续传语义。
+  5. **边界与使用方式**：结果只代表单机 loopback、2×NVMe RAID0 + XFS、
+     单次最小验证，不能直接推导 50GE 网络或存储到存储性能，也不代表
+     单裸盘/ext4。后续若做候选写路径 A/B，可在同类 NVMe 节点上按
+     P1/P4/P8/P16 和独立文件 shard 基线对比；是否进入优化需另行立项。
+
 ## 8. 决策与后续
 
 - **50GE 完整实验矩阵状态（截至 2026-12-22）**：未完成。已完成 32 GiB LAN
@@ -797,7 +888,8 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   流均衡子集（baseline/balanced 各 21 measured + 5 warmup）；未在优化后
   重跑完整 LAN 矩阵，50GE WAN 正式矩阵未启动（仅完成 netem v2/v3、
   rxdiag 和 txdiag 可行性诊断，无 qsync WAN 结论），NVMe 存储到存储测试
-  因当前节点无本地 NVMe 未执行。后续分析暂缓。
+  因当前节点无本地 NVMe 未执行（独立 NVMe 节点单机路径最小验证见 §7.6）。
+  后续分析暂缓。
 - **2026-12-22 产品代码改动**：
   - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：实验中曾加入预分配
     `.part` 的 mmap 写路径；该改动只对 tmpfs/高速页缓存有收益，ext4

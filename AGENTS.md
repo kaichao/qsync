@@ -306,13 +306,26 @@ cp16/cp64 交错重复等环境专项暂不启动；commit 等待与下一 chunk
 QUIC 用户态与多连接接收缓冲为通用候选；tmpfs `fallocate` 为环境特有且
 sparse 更慢，保留预分配；均衡数据基于 mmap 候选二进制，不代表 `pwrite`
 产品路径。
+独立 NVMe 路径最小验证（2026-12-22，报告 §7.6）完成：单机 loopback
+（2×NVMe RAID0 + XFS 目标、tmpfs 源、8 GiB）确认同 inode `pwrite`
+争用在 NVMe/XFS 上复现（同文件约 2.2 GiB/s 平台 vs 独立文件
+14.5–19.6 GiB/s；qsync P8 1847.0 > P16 1774.9 MiB/s，接收端 sys CPU
+6.67→65.11 s、user CPU 基本不变）；8 GiB kill -9 续传（151 chunks 续传、
+SHA-256 一致、无 sidecar）和提交不变量通过；XFS fallocate 近零开销，
+16 MiB `fdatasync` 中位约 4.05 ms；保留预分配、不采用 mmap，不改默认值
+或产品代码。结论只代表单机 NVMe RAID0/XFS，不涉及 50GE 网络。
+接收端写路径优化方案设计草案（2026-12-22，`docs/write-path-optimization.md`）
+整理现状 `pwrite`、单写者/写合并、同 inode 直接 I/O 探测、多分片暂存+
+最终原子合并等候选及 Phase 0 微基准/验证门槛；尚未实现或修改默认值，
+待评审。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后
 TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN，50GE WAN 正式
 矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，无 qsync WAN 结论），
-NVMe 存储到存储测试未做；50GE/LAG/NVMe/多常驻 server 并发等环境专项
-暂不启动，当前优先通用写路径与提交流水线（见 `docs/roadmap.md` §10.5）。
+50GE NVMe 存储到存储矩阵未做（独立 NVMe 单机路径最小验证已完成）；
+50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动，当前优先通用写路径
+与提交流水线（见 `docs/roadmap.md` §10.5）。
 
 M4/M5 已知限制：
 
@@ -369,7 +382,8 @@ M4/M5 已知限制：
   磁盘回退移除，恢复 pwrite）、磁盘/tmpfs 和 checkpoint 对照及 bond
   自适应流均衡（均衡后 P16 中位 5234.2 MiB/s、REV-P8 +26.4%，slave
   约 50/50）；50GE 完整实验矩阵尚未完成（优化后仅重跑 TCP 流均衡子集，
-  完整 LAN 复测、WAN 正式矩阵和 NVMe 存储测试未做，环境专项暂不启动）；
+  完整 LAN 复测、WAN 正式矩阵和 50GE NVMe 存储到存储矩阵未做，独立 NVMe
+  单机路径最小验证已完成，环境专项暂不启动）；
   当前节点存储仅约 0.4–0.6 GB/s 写、无本地 NVMe，50GE 存储到存储测试
   需换 NVMe 节点；checkpoint 交错重复等环境调参暂缓。
   一次性基线使用 v0.3.0 一次性 `server --stdio`，常驻对照与 50GE

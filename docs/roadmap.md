@@ -658,6 +658,31 @@ required > budget => 退出码 2
   环境特有且 sparse 更慢，保留预分配；bond 均衡结果基于 mmap 候选二进制，
   不能直接代表 `pwrite` 产品路径。后续优先常规磁盘/NVMe 最小验证准备；
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.5。
+- **2026-12-22（常规磁盘/NVMe 路径最小验证）**：在独立 NVMe 节点完成
+  单机 loopback 最小验证（2×NVMe RAID0 + XFS 目标、tmpfs 源、8 GiB
+  非周期随机数据，当前 HEAD `35cb0e7` 静态 musl，默认 `pwrite` 与
+  commit 流水线，TCP 直连 loopback；raw 见
+  `experiments/results/m9-nvme-min-20261222/`）。确认同 inode 并发写
+  争用在 NVMe/XFS 上复现：4 GiB 微基准同文件 `pwrite` T1–T32 约
+  2.15–2.25 GiB/s 且 sys CPU 随 T 增长，独立文件 T8/T16 达
+  14.5–19.6 GiB/s、sys 约 1.8–2.7 s；qsync loopback P1/P4/P8/P16 为
+  1180.7/1665.5/1847.0/1774.9 MiB/s，接收端 sys CPU 6.67→65.11 s、
+  user CPU 基本不变，P16 平均约 14.4 核（绑定 48 逻辑 CPU），非 CPU
+  饱和。8 GiB kill -9 续传（26.7% 后 151 chunks 续传、SHA-256 一致、
+  无 sidecar）和提交不变量通过；XFS 上 `fallocate` 近零开销，16 MiB
+  块 `fdatasync` 中位约 4.05 ms/次，sparse pwrite 与预分配相近；保留
+  预分配，不采用 mmap，不改默认值或产品代码。结论只代表单机 NVMe
+  RAID0/XFS，不涉及 50GE 网络或存储到存储矩阵；减少同 inode 并发写/
+  合并写是现有证据支持的通用候选，尚未实现或启动。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.6。
+- **2026-12-22（接收端写路径优化方案，设计草案）**：基于 §7.5/§7.6
+  证据整理候选方案与分阶段验证计划，新增
+  [write-path-optimization.md](write-path-optimization.md)。比较现状
+  `pwrite`、单写者/写合并、同 inode 直接 I/O 探测、多分片暂存+最终原子
+  合并；先做 Phase 0 机制/合并微基准（同 inode 直接 I/O 并行扩展、
+  S=4/8 分片写入与 `fdatasync`、reflink/`copy_file_range`/普通拷贝合并），
+  再决定是否原型实现；不采用 mmap/sparse，不改协议、meta、默认值或
+  产品代码。当前仅为设计草案，待评审后再进入实现。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -960,7 +985,8 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   1. 优化后的 50GE 完整 LAN 复测矩阵及实验脚本预先维护；50GE WAN
      的 qdisc/AQM/GSO/PHY 决策、脚本和正式矩阵；
   2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
-     `pwrite` 路径的正确性、续传和提交不变量测试保留；
+     `pwrite` 路径的正确性、续传、提交不变量和独立 NVMe 单机最小验证
+     已于 2026-12-22 完成（50GE 报告 §7.6），不再重复启动该最小验证；
   3. bond/LAG 策略扩展验证、交换机 LAG 核对及多应用/多常驻 server
      并发实验；现有 `flow_balance` 只保留最小安全回退验证（2026-12-22
      已补单测），不扩展并发 server 会话功能；
@@ -968,8 +994,15 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
      产品统一使用 `pwrite`。
 - **通用瓶颈提取（2026-12-22）**：已有 50GE raw 的只读汇总见 50GE 报告
   §7.5；通用候选为接收端同 inode 并发写争用、真实存储上的
-  commit/`fdatasync` 串行成本、QUIC 用户态与多连接接收缓冲，优先通过
-  常规磁盘/NVMe 最小验证确认；上述环境专项仍暂不启动。
+  commit/`fdatasync` 串行成本、QUIC 用户态与多连接接收缓冲。独立 NVMe
+  单机最小验证（2026-12-22，报告 §7.6）已确认同 inode `pwrite` 争用在
+  NVMe/XFS 上复现，并验证续传/提交不变量；单文件 `pwrite` 在 NVMe/XFS
+  上约 2.2 GiB/s 平台（T1 已约 2.25 GiB/s），仅靠增减同 inode 并发度
+  未必突破；后续若优化写路径，需评估写合并、分片暂存后合并等方案和额外
+  拷贝成本，并保持 ACK 前持久化顺序与内存有界。减少同 inode 并发写/
+  合并写作为后续通用候选，尚未实现或启动；候选设计与 Phase 0 验证
+  计划见 [write-path-optimization.md](write-path-optimization.md)
+  （2026-12-22 设计草案，待评审）。上述环境专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
   或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验
   脚本，不基于单一环境单次测量修改默认值。
