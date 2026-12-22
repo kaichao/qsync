@@ -13,7 +13,7 @@ use qsync_core::checksum::{ChunkHasher, frame_checksum};
 use qsync_core::chunk::ChunkPlan;
 use qsync_core::protocol::frame::{self, FrameReader, FrameType, MAX_FRAME_PAYLOAD};
 use qsync_core::transfer::DataStream;
-use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
+use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMode};
 use qsync_core::transfer::sender::{SenderOptions, send, send_streams};
 
 fn temp_dir() -> PathBuf {
@@ -62,6 +62,7 @@ fn loopback_transfer_builds_destination_and_removes_state() {
         source: source_identity,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(30),
@@ -164,6 +165,7 @@ fn generic_streams_transfer_without_tcp() {
         source: source_identity,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(30),
@@ -242,6 +244,7 @@ fn tcp_loopback_streams_throughput_regression() {
         source: source_identity,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 4 * 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(30),
@@ -334,6 +337,7 @@ fn complete_meta_skips_data_connections_and_removes_meta() {
         source,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(1),
@@ -372,6 +376,7 @@ fn cancel_shuts_down_blocked_data_connection() {
         source,
         overwrite: false,
         parallel: 1,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(5),
@@ -414,6 +419,7 @@ fn idle_timeout_aborts_blocked_data_connection() {
         source,
         overwrite: false,
         parallel: 1,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(5),
@@ -468,6 +474,7 @@ fn complete_meta_with_part_renames_without_data_connections() {
         source,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(1),
@@ -531,6 +538,7 @@ fn hard_link_fallback_crash_between_link_and_unlink_resumes() {
         source,
         overwrite: false,
         parallel: 2,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(1),
@@ -553,6 +561,11 @@ fn hard_link_fallback_crash_between_link_and_unlink_resumes() {
 
 #[test]
 fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
+    stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::Buffered);
+    stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::SingleWriter);
+}
+
+fn stale_sender_bitmap_resends_committed_chunk_idempotently_with(write_mode: ReceiverWriteMode) {
     let dir = temp_dir();
     let source_path = dir.join("source.bin");
     let dest_path = dir.join("dest.bin");
@@ -582,6 +595,7 @@ fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
         source,
         overwrite: false,
         parallel: 2,
+        write_mode,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(5),
@@ -654,6 +668,27 @@ fn run_loopback_case(
     checkpoint_interval: Duration,
     max_elapsed: Option<Duration>,
 ) {
+    run_loopback_case_with_mode(
+        size,
+        parallel,
+        inflight,
+        checkpoint_bytes,
+        checkpoint_interval,
+        max_elapsed,
+        ReceiverWriteMode::Buffered,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loopback_case_with_mode(
+    size: usize,
+    parallel: usize,
+    inflight: usize,
+    checkpoint_bytes: u64,
+    checkpoint_interval: Duration,
+    max_elapsed: Option<Duration>,
+    write_mode: ReceiverWriteMode,
+) {
     let dir = temp_dir();
     let source_path = dir.join("source.bin");
     let dest_path = dir.join("dest.bin");
@@ -672,6 +707,7 @@ fn run_loopback_case(
         source: source_identity,
         overwrite: false,
         parallel,
+        write_mode,
         checkpoint_bytes,
         checkpoint_interval,
         accept_timeout: Duration::from_secs(30),
@@ -735,6 +771,19 @@ fn run_loopback_case(
 }
 
 #[test]
+fn single_writer_loopback_handles_parallel_chunks_and_tail() {
+    run_loopback_case_with_mode(
+        17 * 1024 * 1024 + 1234,
+        4,
+        2,
+        4 * 1024 * 1024,
+        Duration::from_millis(50),
+        None,
+        ReceiverWriteMode::SingleWriter,
+    );
+}
+
+#[test]
 fn coordinator_ack_unblocks_single_connection_inflight_one() {
     run_loopback_case(
         5 * 1024 * 1024 + 1234,
@@ -787,6 +836,7 @@ fn ack_commit_is_sent_only_after_meta_is_persisted() {
         source,
         overwrite: false,
         parallel: 1,
+        write_mode: ReceiverWriteMode::Buffered,
         checkpoint_bytes: 1024 * 1024,
         checkpoint_interval: Duration::from_millis(50),
         accept_timeout: Duration::from_secs(30),

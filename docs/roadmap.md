@@ -1015,12 +1015,14 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   上约 2.2 GiB/s 平台（T1 已约 2.25 GiB/s），仅靠增减同 inode 并发度
   未必突破；后续若优化写路径，需评估写合并、分片暂存后合并等方案和额外
   拷贝成本，并保持 ACK 前持久化顺序与内存有界。减少同 inode 并发写/
-  合并写作为后续通用候选，尚未实现或启动；候选设计与 Phase 0 验证
-  计划见 [write-path-optimization.md](write-path-optimization.md)
+  合并写作为后续通用候选：C1 单写者/写合并原型已于 2026-12-22 实现
+  （默认仍为 buffered，仅 `QSYNC_WRITE_MODE=c1` 原型开关启用，尚未做
+  NVMe A/B）；C2/C3 尚未实现或启动。候选设计与 Phase 0 验证计划见
+  [write-path-optimization.md](write-path-optimization.md)
   （2026-12-22 设计草案，待评审）。Phase 0 微基准已于 2026-12-22 完成
   （50GE 报告 §7.7）：同 inode `O_DIRECT` 达约 6.7–7.0 GiB/s，
   16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4），
-  C2 优先进入 Phase 1 原型、C3 保留回退；尚未修改产品代码或默认值。
+  C2 优先进入 Phase 1 原型、C3 保留回退；尚未修改默认值。
   上述环境专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
   或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验

@@ -1,6 +1,7 @@
 //! Receiver-side data plane: authentication, frame validation, checkpointing,
 //! idempotent duplicate handling and final commit.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::net::TcpListener;
@@ -12,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::stream::{CloseHook, DataStream, StreamReader, StreamWriter};
+use super::writer::{MAX_INFLIGHT_PER_WORKER, QueuedWriter, WriteHandle};
 use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
@@ -29,6 +31,15 @@ const CHUNK_UNSEEN: u8 = 0;
 const CHUNK_IN_PROGRESS: u8 = 1;
 const CHUNK_DONE: u8 = 2;
 
+/// Prototype receiver write path selection. `Buffered` is the production
+/// behavior; `SingleWriter` enables C1 only when explicitly selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReceiverWriteMode {
+    #[default]
+    Buffered,
+    SingleWriter,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReceiverOptions {
     pub dest_path: PathBuf,
@@ -37,6 +48,7 @@ pub struct ReceiverOptions {
     pub source: SourceIdentity,
     pub overwrite: bool,
     pub parallel: usize,
+    pub write_mode: ReceiverWriteMode,
     pub checkpoint_bytes: u64,
     pub checkpoint_interval: Duration,
     pub accept_timeout: Duration,
@@ -102,6 +114,7 @@ pub struct Receiver {
     meta: TransferMeta,
     state: Arc<ReceiverState>,
     parallel: usize,
+    write_mode: ReceiverWriteMode,
     checkpoint_bytes: u64,
     checkpoint_interval: Duration,
     accept_timeout: Duration,
@@ -591,6 +604,7 @@ impl Receiver {
             meta,
             state,
             parallel: options.parallel,
+            write_mode: options.write_mode,
             checkpoint_bytes: options.checkpoint_bytes,
             checkpoint_interval: options.checkpoint_interval,
             accept_timeout: options.accept_timeout,
@@ -701,6 +715,16 @@ impl Receiver {
             )));
         }
 
+        let queued_writer = if self.write_mode == ReceiverWriteMode::SingleWriter
+            && self.parallel > 1
+            && self.plan.chunk_count() > 1
+        {
+            let (writer, join) = QueuedWriter::spawn(Arc::clone(&self.file), self.parallel)?;
+            Some((writer, join))
+        } else {
+            None
+        };
+
         let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
         let mut handles = Vec::with_capacity(self.parallel);
         let mut ack_handles = Vec::with_capacity(self.parallel);
@@ -709,6 +733,7 @@ impl Receiver {
             let ack = Arc::new(ConnectionAck::new(writer));
             ack_handles.push(Arc::clone(&ack));
             let file = Arc::clone(&self.file);
+            let queued = queued_writer.as_ref().map(|(writer, _)| Arc::clone(writer));
             let state = Arc::clone(&self.state);
             let token = self.token;
             let transfer_id = self.meta.transfer_id;
@@ -722,6 +747,7 @@ impl Receiver {
                         finish,
                         ack,
                         file,
+                        queued,
                         Arc::clone(&state),
                         transfer_id,
                         token,
@@ -813,6 +839,13 @@ impl Receiver {
             }
         }
 
+        if let Some((writer, join)) = queued_writer {
+            drop(writer);
+            if join.join().is_err() && main_error.is_none() {
+                main_error = Some(internal("receiver writer panicked"));
+            }
+        }
+
         if main_error.is_none() {
             if let Some(reason) = self.state.abort_reason() {
                 main_error = Some(QsyncError::DataConnection(reason));
@@ -893,6 +926,7 @@ fn handle_connection(
     finish: CloseHook,
     ack: Arc<ConnectionAck>,
     file: Arc<File>,
+    queued: Option<Arc<QueuedWriter>>,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
@@ -985,6 +1019,7 @@ fn handle_connection(
                         chunk,
                         next_offset: chunk.offset,
                         hasher: ChunkHasher::new(),
+                        pending_writes: VecDeque::new(),
                     }));
                 }
             }
@@ -1017,7 +1052,19 @@ fn handle_connection(
             .ok_or_else(|| internal("current chunk missing"))?
         {
             ActiveChunk::Write(open) => {
-                write_all_at(&file, frame.payload, open.next_offset)?;
+                if let Some(writer) = queued.as_deref() {
+                    if open.pending_writes.len() >= MAX_INFLIGHT_PER_WORKER {
+                        let wait = open
+                            .pending_writes
+                            .pop_front()
+                            .ok_or_else(|| internal("pending write queue empty"))?;
+                        wait.wait()?;
+                    }
+                    let wait = writer.submit(open.next_offset, frame.payload)?;
+                    open.pending_writes.push_back(wait);
+                } else {
+                    write_all_at(&file, frame.payload, open.next_offset)?;
+                }
                 open.hasher.update_frame(&frame.header.checksum);
                 open.next_offset += frame.payload.len() as u64;
                 state
@@ -1046,7 +1093,10 @@ fn handle_connection(
                 .take()
                 .ok_or_else(|| internal("completed chunk missing"))?;
             match active {
-                ActiveChunk::Write(open) => {
+                ActiveChunk::Write(mut open) => {
+                    while let Some(wait) = open.pending_writes.pop_front() {
+                        wait.wait()?;
+                    }
                     let hash = open.hasher.finalize();
                     state.mark_chunk_inactive();
                     state.finish_chunk(open.chunk, hash, owner)?;
@@ -1077,6 +1127,7 @@ struct OpenChunk {
     chunk: Chunk,
     next_offset: u64,
     hasher: ChunkHasher,
+    pending_writes: VecDeque<WriteHandle>,
 }
 
 struct DiscardChunk {

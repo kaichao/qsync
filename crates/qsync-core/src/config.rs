@@ -22,6 +22,10 @@ pub const DEFAULT_QUIC_CONNECTIONS: usize = 1;
 pub const MAX_QUIC_CONNECTIONS: usize = 16;
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 100;
+/// Prototype C1 receiver: unacknowledged frames queued per worker.
+pub const RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES: usize = 4;
+/// Prototype C1 receiver: maximum bytes merged into one write batch.
+pub const RECEIVER_SINGLE_WRITER_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferConfig {

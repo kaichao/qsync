@@ -7,7 +7,8 @@
 pub mod receiver;
 pub mod sender;
 pub mod stream;
+mod writer;
 
-pub use receiver::{Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats};
+pub use receiver::{Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats, ReceiverWriteMode};
 pub use sender::{Progress, SenderOptions, SenderStats, send, send_streams};
 pub use stream::{DataStream, StreamWrite};

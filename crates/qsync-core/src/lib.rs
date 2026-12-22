@@ -24,6 +24,6 @@ pub use config::TransferConfig;
 pub use error::{ErrorCode, QsyncError, Result};
 pub use summary::Blake3Summary;
 pub use transfer::{
-    DataStream, Progress, Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats, SenderOptions,
-    SenderStats, StreamWrite, send, send_streams,
+    DataStream, Progress, Receiver, ReceiverConfig, ReceiverOptions, ReceiverStats,
+    ReceiverWriteMode, SenderOptions, SenderStats, StreamWrite, send, send_streams,
 };

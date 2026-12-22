@@ -1,7 +1,9 @@
 # 接收端写路径优化方案（设计草案）
 
-- **状态**：Phase 0 微基准已完成（2026-12-22），设计待评审并待启动
-  Phase 1 原型。尚未修改代码、协议、meta 布局或默认值。
+- **状态**：Phase 0 微基准已完成（2026-12-22）；Phase 1 的 C1
+  单写者/写合并原型已实现（2026-12-22，默认行为不变，仅通过原型开关
+  启用）。C2 尚未实现，待评审并待启动；除 C1 原型开关外未修改协议、
+  meta 布局或默认值。
 - **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.7：
   - 已确认通用瓶颈是接收端多个 worker 对同一 inode 的并发 buffered
     `pwrite` 争用，tmpfs 与 NVMe/XFS 都能复现。
@@ -100,6 +102,17 @@
   若用额外缓冲区合并，需要计入内存预算和拷贝成本。
 - **结论**：可作为低成本候选或 C3 的 fallback；单独使用预计不能解决
   高速存储的吞吐上限。
+- **原型实现（2026-12-22）**：`ReceiverWriteMode::SingleWriter` 仅通过
+  server 原型环境变量 `QSYNC_WRITE_MODE=c1` 启用，默认 `Buffered`；
+  仅在 `parallel > 1` 且多 chunk 时生效，P1/单 chunk 保持 C0。独立
+  writer 线程串行执行 `write_all_at`；每个 worker 最多 4 帧在途，队列
+  上限为 `parallel × 4` 个帧槽位，writer 按批按 offset 排序并将连续帧
+  合并为一次写入（每批最多 4 MiB），固定额外内存由
+  `single_writer_overhead` 计入 server 的 `MemoryBudget` 检查。worker
+  在 `finish_chunk` 前等待该 chunk 所有写完成，保持
+  `fdatasync → meta → ACK_COMMIT` 顺序；写入错误向等待的 worker 传播
+  并中止提交。C0 路径不变。单元测试和 C1 loopback（多连接、多 chunk、
+  非对齐尾部、重复/续传）已通过；尚未在独立 NVMe 节点做 C1 A/B。
 
 ### C2：同 inode 直接 I/O / 对齐写入（Phase 0 通过，优先原型候选）
 
@@ -238,8 +251,12 @@
   meta 或默认值。raw 见
   `experiments/results/m9-write-path-phase0-20261222/`。
 
-### Phase 1：原型实现（默认行为不变，先用于 A/B）
+### Phase 1：原型实现（C1 已完成，C2/C3 待实现；默认行为不变，先用于 A/B）
 
+- **C1 原型（2026-12-22）**：已新增 `ReceiverWriteMode` 和独立单写者
+  组件，默认仍为 C0；server 通过 `QSYNC_WRITE_MODE=c1` 启用，见 §3 C1。
+  `cargo fmt --all -- --check`、workspace clippy 和测试通过；尚未做
+  NVMe A/B，不修改默认值。
 - 建议的内部接口边界（实现时再定）：
   - 接收端写后端枚举/组件，封装 `write_frame`、`sync_pending`、
     `finish_merge`/`cleanup`；`Receiver::prepare` 根据已有 `.part` 或

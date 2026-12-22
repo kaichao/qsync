@@ -14,7 +14,7 @@ use qsync_core::protocol::control::{
     read_message, write_message,
 };
 use qsync_core::transfer::DataStream;
-use qsync_core::transfer::receiver::{Receiver, ReceiverOptions};
+use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMode};
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{ServerArgs, ServerMode, ServerTransport};
@@ -27,6 +27,13 @@ pub fn run(args: ServerArgs) -> Result<()> {
         ServerMode::Start => crate::persistent::start(args),
         ServerMode::Stop => crate::persistent::stop(&args),
         ServerMode::Attach => crate::persistent::attach(&args),
+    }
+}
+
+fn receiver_write_mode_from_env() -> ReceiverWriteMode {
+    match std::env::var("QSYNC_WRITE_MODE").as_deref() {
+        Ok("c1") => ReceiverWriteMode::SingleWriter,
+        _ => ReceiverWriteMode::Buffered,
     }
 }
 
@@ -205,6 +212,16 @@ pub(crate) fn serve_after_ready<W: Write>(
         other => other,
     };
     let parallel = parallel as usize;
+    let write_mode = receiver_write_mode_from_env();
+    if write_mode == ReceiverWriteMode::SingleWriter {
+        let extra = qsync_core::resource::single_writer_overhead(parallel);
+        if let Err(err) =
+            qsync_core::resource::MemoryBudget::detect_with_extra(None, parallel, extra)
+        {
+            send_error(output, &err);
+            return Err(err);
+        }
+    }
     tracing::debug!(
         dest = %dest_path,
         file_size,
@@ -221,6 +238,7 @@ pub(crate) fn serve_after_ready<W: Write>(
         source,
         overwrite,
         parallel,
+        write_mode,
         checkpoint_bytes: args.checkpoint_bytes,
         checkpoint_interval: args.checkpoint_interval,
         accept_timeout: Duration::from_secs(60),

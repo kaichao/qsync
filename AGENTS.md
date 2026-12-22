@@ -324,8 +324,10 @@ T16 25.73→0.29 s；16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/
 buffered 回退/对齐填充+`ftruncate` 均通过。分片 S=8 buffered 写入约
 15.6 GiB/s 但分片 `fdatasync` 吞吐约 3.5–3.9 GiB/s；XFS 合并
 reflink/`copy_file_range` 近零成本，ext4/tmpfs 需真实拷贝和约 2×
-临时空间。Phase 0 判定 C2 优先进入 Phase 1 原型、C3 保留回退；尚未
-实现或修改默认值，待评审。raw 见
+临时空间。Phase 0 判定 C2 优先进入 Phase 1 原型、C3 保留回退；
+随后实现 C1 单写者/写合并原型（默认仍 buffered，仅
+`QSYNC_WRITE_MODE=c1` 原型开关启用，C1 单测/loopback 通过，尚未做
+NVMe A/B）；C2/C3 尚未实现或修改默认值，待评审。raw 见
 `experiments/results/m9-write-path-phase0-20261222/`。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
