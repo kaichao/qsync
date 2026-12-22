@@ -155,13 +155,16 @@ qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
 ```
 
 - 隧道使用独立的 `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<ready.tcp_port>`
-  进程，复用与控制通道相同的 `--ssh`、目标名和 OpenSSH 配置，因此
-  `~/.ssh/config` 别名和 `ProxyJump` 跳板机都能工作。
+  进程，复用与控制通道相同的 `--ssh`、目标名、现有 sshd 端口和 OpenSSH 配置，
+  不需要新增 SSH 服务端监听端口或额外防火墙规则；因此 `~/.ssh/config` 别名和
+  `ProxyJump` 跳板机都能工作。
+- 接收端 qsync 仍会打开原有数据监听端口，由接收端 sshd 在本机经
+  `127.0.0.1:<ready.tcp_port>` 转发访问，发送端网络无需直连该数据端口。
 - 需要目标 sshd 允许端口转发（OpenSSH 默认 `AllowTcpForwarding yes`）；
   被禁用或隧道提前退出时会报数据连接错误并提示检查 `AllowTcpForwarding`。
-- 一个隧道进程承载全部 `--parallel` 条 TCP 连接；隧道模式只支持 TCP，
-  `--protocol quic --data-path ssh` 是参数错误（退出码 2）。`auto` 探测并
-  选择 QUIC 后也不会改走 TCP 隧道。
+- 一个隧道进程承载全部 `--parallel` 条 TCP 连接，隧道内显式禁用压缩；
+  隧道模式只支持 TCP，`--protocol quic --data-path ssh` 是参数错误（退出码 2）。
+  `auto` 探测并选择 QUIC 后也不会改走 TCP 隧道。
 - 直连只有部分连接建立后失败时不会混用直连和隧道，直接报错；重跑命令按
   `.part`/`.meta` 续传。直连成功时不会额外启动隧道进程。
 - 隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连，只作为可达性保底。

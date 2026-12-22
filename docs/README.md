@@ -26,8 +26,13 @@ noq BBRv3 为 96.6/201.7/243.8（回退约 21–29%），s2n BBRv2 为
 98.0/195.5 / N=8 0/3 成功（回退约 20–31%，N=8 超时），主门槛未通过；
 停止 P6，继续 quinn，默认和 `auto` 不变，不启动 P5。SSH 数据通道保底
 实现完成（2026-12-15）：`--data-path auto|direct|ssh`，独立 `ssh -N -L`
-TCP 转发回退，控制协议不变；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/
-容器 10 GiB 验证待执行。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
+TCP 转发回退，控制协议不变；fake SSH e2e 通过；真实 OpenSSH 容器和跨机
+10GE 验证完成（2026-12-22：显式隧道、`auto` 回退、SSH config 别名、
+`ProxyJump`、`AllowTcpForwarding` 禁用错误路径、1 GiB kill -9 续传和跨机
+10 GiB 传输通过），物理防火墙验证待执行。方案评审（2026-12-22）确定继续采用
+独立 `ssh -N -L` 隧道，不复用控制 SSH stdio、不需要新增 SSH 服务端端口，
+隧道禁用压缩，Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出的 `ssh -N`，
+不做多隧道优化。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 `--data-path socks5` + `--socks5`（可选认证），外部 SOCKS5 `CONNECT`、
 强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能基准待执行。
 常驻 server 实现完成（2026-12-15）：`server --control-socket/--start/
@@ -72,6 +77,10 @@ profiling、tmpfs mmap 写路径、磁盘/tmpfs 与 checkpoint 对照、本地�
 `layer2+3`/`layer2` 检测后回退）：均衡后各并行度 slave 占比约 50/50，
 FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
+截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成 32 GiB LAN 基线
+39/39 和优化后 TCP 流均衡子集（21+21 measured），优化后未重跑完整
+LAN 矩阵，50GE WAN 正式矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，
+无 qsync WAN 结论），NVMe 存储到存储测试未执行；后续分析暂缓。
 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 
 ## 建议阅读顺序
@@ -161,10 +170,10 @@ FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 | v0.1.1 | 最小进度行、IPv4/IPv6 双栈监听 | 完成（已发布） |
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
 | M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14）；W1-1 完成（2026-12-15，W1-2 未达标，分配器替换方向停止）；P6（W2）完成并停止（2026-12-15，主门槛未通过，继续 quinn） |
-| SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；fake SSH e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB 验证待执行 |
+| SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；方案评审确定独立隧道（2026-12-22，不复用控制 SSH stdio，不新增 SSH 服务端端口，禁用隧道压缩，Linux `PR_SET_PDEATHSIG` 防遗留）；fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证通过（2026-12-22：显式隧道、auto 回退、SSH config 别名、ProxyJump、AllowTcpForwarding 禁用错误路径、1 GiB kill -9 续传、10 GiB 传输）；物理防火墙验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
-| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；WAN 反向/老内核 CUBIC、10GE 扩展扫描、50GE WAN、200GE 与 mmap 门控待执行 |
+| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；**50GE 完整实验矩阵未完成**（优化后仅 TCP 流均衡子集，完整 LAN 复测、WAN 正式矩阵和 NVMe 存储测试未做，后续分析暂缓）；WAN 反向/老内核 CUBIC、10GE 扩展扫描、50GE WAN、200GE 与 mmap 门控待执行 |
 
 ## 实验报告
 

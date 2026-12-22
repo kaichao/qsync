@@ -43,6 +43,10 @@ bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`
 `layer2` 检测后回退）：32 GiB tmpfs 下均衡后各并行度 slave 约 50/50，
 FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 当前节点磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
+截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成 32 GiB LAN 基线
+39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN
+矩阵，50GE WAN 正式矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，无
+qsync WAN 结论），NVMe 存储到存储测试未执行；后续分析暂缓。
 详见 [M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于

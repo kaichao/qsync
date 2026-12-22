@@ -1,8 +1,10 @@
 # SSH 数据通道保底设计
 
-- **状态**：核心实现与 fake SSH 自动化测试完成（2026-12-15）；真实
-  OpenSSH、SSH config 别名、`ProxyJump`、仅 SSH 防火墙和容器 10 GiB
-  验证待执行。
+- **状态**：方案评审完成（2026-12-22），采用独立 `ssh -N -L` 隧道，
+  不复用控制 SSH stdio；核心实现与 fake SSH 自动化测试完成（2026-12-15）；
+  真实 OpenSSH 容器和跨机 10GE 验证完成（2026-12-22）：显式隧道、`auto`
+  回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用错误路径、
+  1 GiB kill -9 续传和跨机 10 GiB 传输通过；物理防火墙验证待执行。
 - **目标**：当 SSH 控制通道可达、但接收端数据端口无法从发送端直连时，允许
   数据面经由同一 SSH 路径转发，保证 10 GiB 以上单文件传输仍能完成。
 - **范围**：在现有控制面/数据面分离架构上增加 SSH TCP 转发回退；不改变
@@ -30,8 +32,8 @@ SSH stdio，数据面由发送端直连接收端 `ready` 返回的 TCP/QUIC 端�
 | 方案 | 说明 | 结论 |
 |---|---|---|
 | A. 直连数据面 | 当前默认，TCP/QUIC 直连接收端端口 | 保留为首选，性能最好 |
-| B. 独立 SSH 本地端口转发（`ssh -N -L`） | 复用同一 SSH 目标和 OpenSSH 配置，在发送端建立本地监听，经 SSH 转发到接收端 `127.0.0.1:tcp_port` | **采用**；兼容 ProxyJump，不改控制协议 |
-| C. 通过控制 SSH 的 stdio 复用数据 | 在 JSON Lines 控制流中引入二进制多路复用 | 暂不采用；需改控制协议，存在队头阻塞和单流吞吐限制 |
+| B. 独立 SSH 本地端口转发（`ssh -N -L`） | 复用同一 SSH 目标和现有 sshd 监听端口，在发送端建立本地监听，经 SSH 转发到接收端 `127.0.0.1:tcp_port` | **采用**；不需要新增 SSH 服务端端口，兼容 ProxyJump，不改控制协议 |
+| C. 通过控制 SSH 的 stdio 复用数据 | 在 JSON Lines 控制流中引入二进制多路复用 | 不采用；需改控制协议，控制与数据共享单一 SSH session channel，存在队头阻塞和单流吞吐限制 |
 | D. 复用控制 SSH 的 ControlMaster 转发 | 通过 ControlMaster socket 动态加 `-L` | 暂不采用；依赖 OpenSSH 特性，进程和 socket 生命周期更复杂 |
 | E. 反向连接/NAT 打洞 | 接收端主动连发送端或穿透 NAT | 不在本设计范围 |
 
@@ -50,9 +52,38 @@ SSH stdio，数据面由发送端直连接收端 `ready` 返回的 TCP/QUIC 端�
 
 - OpenSSH `-L` 只转发 TCP，**隧道模式必须使用 TCP 数据面，不能使用 QUIC**。
 - 需要目标 sshd 允许端口转发（默认 `AllowTcpForwarding yes`）；若被禁用，
-  本设计无法回退，必须明确报错。真正的 stdio 复用保底留作后续独立设计。
+  本设计无法回退，必须明确报错。控制 SSH stdio 复用不采用，只有在未来
+  明确需要支持禁用端口转发的受限 sshd 时再单独立项评估。
 - 数据吞吐受单个 SSH 连接、cipher 和 TCP 流限制，明显低于直连；它只作为
-  可达性保底，不应改变直连优先策略。
+  可达性保底，不应改变直连优先策略，也不做多隧道并发等过度优化。
+
+### 2.1 评审结论（2026-12-22）
+
+独立 `ssh -N -L` 隧道与控制 SSH stdio 复用对比：
+
+| 维度 | 独立 `ssh -N -L` 隧道 | 控制 SSH stdio 复用 |
+|---|---|---|
+| 协议与代码改动 | 不改控制协议、帧格式和接收端 TCP 路径 | 需新增二进制帧、多路复用、双向流控和错误处理，控制协议要升级，收发两端都要改 |
+| 控制面隔离 | 控制 JSON 与数据分离，大流量不会阻塞控制消息和 ACK | 控制与所有数据共享同一 SSH session channel，存在队头阻塞 |
+| 并行与流控 | 每条数据 TCP 是独立 SSH `direct-tcpip` channel，有独立窗口，`parallel` 语义不变 | 多条逻辑流共享单个 session channel 和同一条外层 TCP，逻辑多路复用无法消除底层窗口限制 |
+| 性能扩展 | 单隧道通过多个 `direct-tcpip` channel 传输，保持单进程，不引入多隧道复杂度 | 只能围绕一条控制 SSH 外层连接优化，单线程加密和单 TCP 流瓶颈更集中 |
+| 权限与兼容性 | 依赖 sshd `AllowTcpForwarding yes`，支持 `ProxyJump` 和 SSH config 别名 | 不依赖端口转发，但只在禁用 forwarding 的受限 sshd 场景有优势 |
+| 安全与端口 | 复用现有 sshd 端口，不需要新增 SSH 服务端端口；接收端需保留 qsync 数据监听端口 | 可省略接收端 TCP 数据监听端口，但控制/数据混在一个通道 |
+| 额外开销 | 额外一个 ssh 进程和一次认证握手，数据多两段 loopback TCP 拷贝；对 10 GiB 传输影响小 | 少一次握手和 loopback 拷贝，但协议复杂度和维护成本明显更高 |
+| `auto` 回退衔接 | 天然支持直连失败后启动隧道 | 会话启动后需在 TCP 与 stdio 模式间切换，流程和兼容性复杂 |
+| 结论 | **采用**，作为主要 SSH 数据通道 | **不采用**，仅在受限 sshd 需求明确时另行评估 |
+
+补充说明：
+
+- **不需要新增 sshd 监听端口**：隧道复用控制通道相同的 SSH 目标、现有
+  sshd 端口和认证配置，不需要在服务端新开 SSH 端口或放行额外端口。
+  接收端 qsync server 仍打开原有的数据监听端口，由接收端 sshd 在本机经
+  `127.0.0.1:<ready.tcp_port>` 转发访问；发送端网络无需直接访问该数据端口。
+- 不为 SSH 数据通道修改控制协议，也不引入多隧道并发、显式 cipher 选择等
+  复杂优化；只做低风险设置（如隧道禁用压缩）和健壮性完善，性能定位为
+  可达性保底。
+- 通过 ControlMaster 给控制 SSH 动态加 `-L` 仍依赖端口转发且共享单条外层
+  连接，生命周期更复杂，不作为主方案。
 
 ## 3. CLI 与行为
 
@@ -130,6 +161,7 @@ accept 超时为现有默认（60 秒）。直连失败后启动隧道必须在 
 ssh -o BatchMode=yes \
     -o ServerAliveInterval=15 \
     -o ServerAliveCountMax=4 \
+    -o Compression=no \
     -o ExitOnForwardFailure=yes \
     -N \
     -L 127.0.0.1:<local_port>:127.0.0.1:<ready.tcp_port> \
@@ -140,8 +172,11 @@ ssh -o BatchMode=yes \
 
 - 不传远端命令，使用 `-N`；远端目标固定为接收端 loopback 的 TCP 端口。
 - 本地监听固定绑定 `127.0.0.1`，避免在发送端其他接口暴露临时数据端口。
+- 复用同一 SSH 目标和现有 sshd 端口/配置，不需要新增 SSH 服务端监听端口。
 - 复用 `ProxyJump`/`~/.ssh/config` 等 OpenSSH 配置；跳板路径由 OpenSSH
   处理。
+- `Compression=no` 避免用户 ssh_config 开启压缩时对不可压缩数据增加
+  额外 CPU 和延迟；cipher 继续由 OpenSSH 按双方配置协商。
 - `ExitOnForwardFailure=yes` 用于尽早暴露本地监听或转发建立失败。
 - stderr 沿用现有 SSH 的诊断输出方式，便于定位认证/转发被禁问题。
 
@@ -163,7 +198,9 @@ ssh -o BatchMode=yes \
 - 本地 socket 设置 `TCP_NODELAY`；不需要在 loopback 上启用 BBR，数据真正
   经过的 WAN/TCP 路径由 SSH 连接本身决定。
 - 隧道在发送阶段全程存活；正常完成、错误返回和提前取消时都必须 kill 并
-  wait 子进程，避免遗留 `ssh -N` 进程。
+  wait 子进程，避免遗留 `ssh -N` 进程。Linux 上为隧道子进程设置
+  `PR_SET_PDEATHSIG=SIGTERM`，发送端进程被 SIGKILL 等异常终止时 `ssh -N`
+  也会退出，不遗留本地监听端口和远端会话。
 - 隧道失败错误统一为 `QsyncError::DataConnection`（退出码 4）；启动 SSH
   进程本身失败可作为 `QsyncError::Ssh`（退出码 3），但错误文本必须包含
   "SSH data tunnel" 线索。
@@ -213,3 +250,31 @@ ssh -o BatchMode=yes \
 - 每个路径退出/错误后无遗留 `ssh -N` 子进程；直连成功时不启动隧道进程。
 - 明文 TCP 的既有安全边界文档更新：隧道内数据由 SSH 保护；直连 TCP 仍
   是明文，QUIC 保持 TLS。
+
+## 8. 验证记录
+
+2026-12-22 容器内真实 OpenSSH 验证（不记录部署环境细节）：
+
+- `--data-path direct` 与 `--data-path ssh`（256 MiB、`parallel=8`）均通过，
+  SHA-256 一致。
+- `--data-path auto --protocol tcp` 在 SSH config 别名无法从发送端直连解析时
+  回退到 SSH 隧道并通过；显式 `--data-path ssh` 经 `ProxyJump` 通过，SHA-256
+  一致。
+- 目标 sshd 设置 `AllowTcpForwarding=no` 时返回退出码 4，错误文本包含
+  `SSH data tunnel` 和 `AllowTcpForwarding` 提示，发送端无残留 `ssh -N`。
+- 1 GiB `--data-path ssh` 传输中 kill -9 发送端后重跑续传成功（8/64 chunk
+  复用，SHA-256 一致）；Linux `PR_SET_PDEATHSIG` 生效，无遗留 `ssh -N`
+  进程。
+
+2026-12-22 真实跨机 10GE 验证（1 GiB、`parallel=8`，不记录部署环境细节）：
+
+- `--data-path direct` 1105.4 MiB/s，`--data-path ssh` 172.6 MiB/s，SHA-256
+  一致（单次功能验证，非性能基准）。
+- `--data-path auto --protocol tcp` 在 SSH config 别名无法从发送端解析时
+  回退到 SSH 隧道并通过；显式 `--data-path ssh` 通过 `ProxyJump` 转发包装
+  验证，SHA-256 一致。
+- 隧道传输中 kill -9 发送端后重跑续传成功（8/64 chunk 复用，SHA-256
+  一致），发送端无遗留 `ssh -N`。
+- 10 GiB `--data-path ssh` 传输通过（`parallel=8`，163.0 MiB/s，640 chunks，
+  SHA-256 一致，无 sidecar 残留）。
+- 物理防火墙验证未执行。

@@ -27,8 +27,14 @@
 > 98.0/195.5/0/3 成功（N=8 失败，回退约 20–31%），主门槛未通过；
 > 停止 P6，继续 quinn，不改默认、不启动 P5。SSH 数据通道保底实现完成
 > （2026-12-15）：`--data-path auto|direct|ssh`，独立 `ssh -N -L` TCP 转发
-> 回退，控制协议不变；自动化 e2e 通过，真实 OpenSSH/ProxyJump/容器 10 GiB
-> 验证待执行。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
+> 回退，控制协议不变；自动化 e2e 通过，真实 OpenSSH 容器和跨机 10GE 验证
+> 完成（2026-12-22：显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、
+> `AllowTcpForwarding` 禁用错误路径、1 GiB kill -9 续传和跨机 10 GiB 传输
+> 通过），物理防火墙验证待执行。方案评审（2026-12-22）确定继续采用独立 `ssh -N -L`
+> 隧道，不复用控制 SSH stdio、不需要新增 SSH 服务端端口，隧道禁用压缩、
+> Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出子进程，按可达性保底定位不做
+> 多隧道优化。
+> SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 > `--data-path socks5` + `--socks5`，外部 SOCKS5 `CONNECT`（可选 RFC 1929
 > 认证），强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能
 > 基准待执行。常驻 server 实现完成（2026-12-15）：`qsync server
@@ -72,6 +78,10 @@
 > 流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 回退；
 > 均衡后 slave 约 50/50，FWD-P16 中位 5234.2 MiB/s，REV-P8 +26.4%）；
 > 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
+> 截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成 32 GiB LAN 基线
+> 39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后完整 LAN 复测、
+> 50GE WAN 正式矩阵（仅完成 netem/rxdiag/txdiag 可行性诊断，无 qsync
+> WAN 结论）和 NVMe 存储到存储测试均未执行，后续分析暂缓。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -365,7 +375,7 @@ required > budget => 退出码 2
 | 进度行（百分比/速率/ETA） | v0.1.1 已完成 | 10 GiB 场景可用性提升，成本低 |
 | IPv6 数据面 | v0.1.1 已完成双栈监听 | 同一端口接受 IPv4/IPv6；跨机路径待实测 |
 | `--verify` 全文件校验 | 暂缓 | 需要重读 10 GiB；现有帧/chunk 校验不覆盖落盘后位腐 |
-| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
+| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；SSH 方案评审完成（2026-12-22，独立 `ssh -N -L` 主方案，不复用控制 SSH stdio）；SSH 真实 OpenSSH 容器和跨机 10GE 验证完成（显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用、1 GiB kill -9 续传、10 GiB 传输），物理防火墙待执行；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；独立隧道复用现有 sshd 端口、不新增 SSH 服务端端口、禁用压缩、Linux `PR_SET_PDEATHSIG` 防遗留，作为可达性保底不做多隧道优化；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
 | QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2/Q3 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
@@ -612,6 +622,15 @@ required > budget => 退出码 2
   重复、P1 commit 重叠和 mmap 门控待做。
   协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
+  独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
+  不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
+  隧道显式设置 `Compression=no`，Linux 上对 `ssh` 子进程设置
+  `PR_SET_PDEATHSIG=SIGTERM`，避免发送端被 SIGKILL 后遗留 `ssh -N`。
+  容器内真实 OpenSSH 和跨机 10GE 验证通过：显式隧道、`auto` 回退（SSH
+  config 别名）、`ProxyJump`、`AllowTcpForwarding=no` 错误路径、1 GiB
+  kill -9 续传和 10 GiB 传输（163.0 MiB/s）。详见
+  [ssh-data-channel.md](ssh-data-channel.md)。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 

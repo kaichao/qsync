@@ -1,15 +1,19 @@
 # M9 高带宽 50GE 基线报告（常驻单 server 多连接路径）
 
 日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）
-状态：50GE LAN 阶段完成；使用常驻单 server、多连接/多会话复用路径，
-32 GiB 非周期随机 tmpfs 数据；netem 可行性 v2、接收端可行性诊断与
-netem v3、发送侧突发丢包定位（2026-12-21）完成：源端口均衡流 +
-UDP GRO 的无 netem 接收基线达到 47.0Gbps（约 48.4Gbps wire）且丢包
-0–0.002%；netem 下的发送侧突发丢包已定位为发送端 bond slave 叶子
-`fq_codel` 的 CoDel AQM 丢弃（增大 `limit`/`memory_limit` 无效，放宽/
-关闭 CoDel 或改 `pfifo` 叶子可消除），剩余为 netem 自身 0.01% 的
-GSO 粒度丢包和接收端 NIC `rx_discards_phy`（约 0.014–0.019%，无
-netem 的 baseline 也有 0.037–0.076%）；50GE WAN 正式矩阵仍未启动。
+状态：50GE LAN 基线阶段完成，50GE 完整实验矩阵尚未完成；使用常驻单
+server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据；netem
+可行性 v2、接收端可行性诊断与 netem v3、发送侧突发丢包定位（2026-12-21）
+完成：源端口均衡流 + UDP GRO 的无 netem 接收基线达到 47.0Gbps（约
+48.4Gbps wire）且丢包 0–0.002%；netem 下的发送侧突发丢包已定位为
+发送端 bond slave 叶子 `fq_codel` 的 CoDel AQM 丢弃（增大
+`limit`/`memory_limit` 无效，放宽/关闭 CoDel 或改 `pfifo` 叶子可消除），
+剩余为 netem 自身 0.01% 的 GSO 粒度丢包和接收端 NIC `rx_discards_phy`
+（约 0.014–0.019%，无 netem 的 baseline 也有 0.037–0.076%）；50GE WAN
+正式矩阵仍未启动。50GE 完整矩阵中仅完成 32 GiB LAN 基线 39/39 和优化后
+TCP 流均衡子集（21+21 measured），优化后未重跑完整 LAN（QUIC/`auto`/
+反向/扩展扫描），也未做 50GE WAN 正式矩阵和 NVMe 存储到存储测试；后续
+分析暂缓。
 2026-12-22 的 LAN 性能阶段完成 profiling、tmpfs 微基准、mmap 写路径、
 ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 流均衡：
 接收端 mmap 写预分配 `.part` 消除同 inode pwrite 争用；TCP 直连多连接在
@@ -720,6 +724,12 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
 
 ## 8. 决策与后续
 
+- **50GE 完整实验矩阵状态（截至 2026-12-22）**：未完成。已完成 32 GiB LAN
+  基线 39/39 正式测量（TCP/QUIC/`auto`、双向和扩展扫描）及优化后 TCP
+  流均衡子集（baseline/balanced 各 21 measured + 5 warmup）；未在优化后
+  重跑完整 LAN 矩阵，50GE WAN 正式矩阵未启动（仅完成 netem v2/v3、
+  rxdiag 和 txdiag 可行性诊断，无 qsync WAN 结论），NVMe 存储到存储测试
+  因当前节点无本地 NVMe 未执行。后续分析暂缓。
 - **2026-12-22 产品代码改动**：
   - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：预分配 `.part` 在
     `parallel > 1` 时使用 mmap 写路径，保留 pwrite 回退和提交不变量；

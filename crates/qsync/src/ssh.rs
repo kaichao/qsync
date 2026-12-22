@@ -34,10 +34,13 @@ pub fn tunnel_forward_spec(local_port: u16, remote_port: u16) -> String {
 }
 
 /// Build the `ssh -N -L` command that forwards all data connections over the
-/// same SSH target as the control channel.
+/// same SSH target as the control channel. Compression is disabled so user
+/// SSH config cannot spend CPU on incompressible transfer data.
 pub fn tunnel_command(ssh: &str, target: &str, local_port: u16, remote_port: u16) -> Command {
     let mut command = base_ssh_command(ssh);
     command
+        .arg("-o")
+        .arg("Compression=no")
         .arg("-o")
         .arg("ExitOnForwardFailure=yes")
         .arg("-N")
@@ -77,6 +80,27 @@ impl SshTunnel {
     pub fn spawn(ssh: &str, target: &str, remote_port: u16) -> Result<Self> {
         let local_port = allocate_local_port()?;
         let mut command = tunnel_command(ssh, target, local_port, remote_port);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+
+            let parent = unsafe { libc::getpid() };
+            // SAFETY: the pre-exec hook only calls async-signal-safe libc
+            // functions and runs before exec in the child process.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(std::io::Error::other(
+                            "parent exited before SSH data tunnel started",
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = command
             .spawn()
             .map_err(|err| QsyncError::Ssh(format!("spawn {ssh} for SSH data tunnel: {err}")))?;
@@ -387,6 +411,8 @@ mod tests {
                 "ServerAliveInterval=15",
                 "-o",
                 "ServerAliveCountMax=4",
+                "-o",
+                "Compression=no",
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-N",

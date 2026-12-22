@@ -182,13 +182,20 @@ N=8 0/3 成功（-19.8%/-30.6%，N=8 barrier 超时），且 s2n 旧内核
 `experiments/reports/m9-w2-p6.md`。
 
 SSH 数据通道保底完成（2026-12-15）：新增 `--data-path auto|direct|ssh`；
-独立 `ssh -N -L` 进程复用控制通道的 SSH 目标/配置，经本地 loopback
-转发到接收端 `ready.tcp_port`，控制协议和 server 不变。`auto` 仅在零条
+独立 `ssh -N -L` 进程复用控制通道的 SSH 目标/配置和现有 sshd 端口，
+不需要新增 SSH 服务端端口；经本地 loopback 转发到接收端
+`ready.tcp_port`，控制协议和 server 不变。`auto` 仅在零条
 直连 TCP 连接建立成功时回退，部分直连成功不混用隧道，QUIC 不经 SSH
 隧道；`ssh` 强制 TCP 且不探测 QUIC。fake SSH e2e 覆盖显式隧道、自动
 回退、直连不回退、拒绝 `quic+ssh`、隧道退出/禁用转发错误提示、进程
-清理和隧道路径续传；真实 OpenSSH/ProxyJump/仅 SSH 防火墙与容器 10 GiB
-验证待执行。设计见 `docs/ssh-data-channel.md`。
+清理和隧道路径续传；真实 OpenSSH 容器和跨机 10GE 验证完成（2026-12-22）：
+显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding`
+禁用错误路径和 1 GiB kill -9 续传通过，跨机 10 GiB 传输通过；物理防火墙
+验证待执行。
+方案评审（2026-12-22）确定继续采用独立 `ssh -N -L` 隧道，不复用控制 SSH
+stdio；隧道是可达性保底，不做多隧道或控制协议改造，仅禁用压缩、Linux 上
+设置 `PR_SET_PDEATHSIG` 避免发送端异常退出遗留 `ssh -N` 等低风险完善。
+设计见 `docs/ssh-data-channel.md`。
 
 SOCKS5 TCP 数据通道完成（2026-12-15）：新增 `--data-path socks5`、
 `--socks5 HOST:PORT` 及可选 `--socks5-user`/`--socks5-password`（RFC 1928
@@ -291,6 +298,10 @@ NVMe，不适合 50GE 存储到存储测试，后续需 NVMe 节点；checkpoint
 cp16/cp64 交错重复与 P1 commit 重叠待做。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
+**50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后
+TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN，50GE WAN 正式
+矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，无 qsync WAN 结论），
+NVMe 存储到存储测试未做；后续分析暂缓。
 
 M4/M5 已知限制：
 
@@ -311,10 +322,13 @@ M4/M5 已知限制：
 - 目标部署平台为 Rocky Linux 9+（内核 5.14+）；CentOS 7 仅作历史验证。
   WAN 场景必须启用 BBR；CUBIC 在 0.1% 丢包下吞吐低一个数量级（M7 报告）。
 - IPv6 双栈只在 loopback e2e 验证；跨机 IPv6 路径和防火墙场景尚未实测。
-- `--data-path ssh` 目前只在 fake SSH e2e 验证；真实 OpenSSH、SSH config
-  别名、`ProxyJump`、仅 SSH 防火墙和隧道模式 10 GiB/kill -9 续传待在容器
-  或跨机验证。隧道只支持 TCP（`AllowTcpForwarding` 必须开启），吞吐低于
-  直连；不做 UDP/QUIC 隧道、stdio 复用、`--data-host` 或 NAT 打洞。
+- `--data-path ssh` 已通过 fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证
+  （2026-12-22：显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、
+  `AllowTcpForwarding` 禁用错误路径、1 GiB kill -9 续传和跨机 10 GiB 传输
+  通过）；物理防火墙验证待执行。隧道只支持 TCP（`AllowTcpForwarding` 必须开启），复用现有 sshd
+  端口、不新增 SSH 服务端端口，禁用压缩，Linux 上用 `PR_SET_PDEATHSIG`
+  清理异常退出的 `ssh -N`；吞吐低于直连，不做多隧道、UDP/QUIC 隧道、
+  stdio 复用、`--data-host` 或 NAT 打洞。
 - 自动回退只在零条直连 TCP 连接建立成功时触发；部分直连连接已建立后失败
   不会混用隧道，直接报错，重跑命令按 `.part`/`.meta` 续传。
 - `--data-path socks5` 目前只在 fake SOCKS5 e2e 验证；真实代理、跨机 10 GiB/
@@ -342,9 +356,11 @@ M4/M5 已知限制：
   未达 50GE 线速；后续优化需先做接收端 profiling，不改默认值。
   2026-12-22 已完成 50GE LAN profiling、mmap 写路径、磁盘/tmpfs 和
   checkpoint 对照及 bond 自适应流均衡（均衡后 P16 中位 5234.2 MiB/s、
-  REV-P8 +26.4%，slave 约 50/50）；当前节点存储仅约 0.4–0.6 GB/s 写、
-  无本地 NVMe，50GE 存储到存储测试需换 NVMe 节点；mmap 门控与
-  checkpoint 交错重复仍待收尾。
+  REV-P8 +26.4%，slave 约 50/50）；50GE 完整实验矩阵尚未完成（优化后
+  仅重跑 TCP 流均衡子集，完整 LAN 复测、WAN 正式矩阵和 NVMe 存储测试
+  未做，后续分析暂缓）；当前节点存储仅约 0.4–0.6 GB/s 写、无本地 NVMe，
+  50GE 存储到存储测试需换 NVMe 节点；mmap 门控与 checkpoint 交错重复
+  仍待收尾。
   一次性基线使用 v0.3.0 一次性 `server --stdio`，常驻对照与 50GE
   使用 HEAD 常驻 server；50GE/200GE 需独立 bond 和 netem 可行性验证。
 - QUIC 产品路径：P1 后默认 8 MiB chunk/inflight1；T1/T2 后 10GE LAN
