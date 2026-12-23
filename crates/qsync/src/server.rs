@@ -33,6 +33,7 @@ pub fn run(args: ServerArgs) -> Result<()> {
 fn receiver_write_mode_from_env() -> ReceiverWriteMode {
     match std::env::var("QSYNC_WRITE_MODE").as_deref() {
         Ok("c1") => ReceiverWriteMode::SingleWriter,
+        Ok("c2") => ReceiverWriteMode::Direct,
         _ => ReceiverWriteMode::Buffered,
     }
 }
@@ -213,8 +214,12 @@ pub(crate) fn serve_after_ready<W: Write>(
     };
     let parallel = parallel as usize;
     let write_mode = receiver_write_mode_from_env();
-    if write_mode == ReceiverWriteMode::SingleWriter {
-        let extra = qsync_core::resource::single_writer_overhead(parallel);
+    let extra = match write_mode {
+        ReceiverWriteMode::SingleWriter => qsync_core::resource::single_writer_overhead(parallel),
+        ReceiverWriteMode::Direct => qsync_core::resource::direct_io_overhead(parallel),
+        ReceiverWriteMode::Buffered => 0,
+    };
+    if extra > 0 {
         if let Err(err) =
             qsync_core::resource::MemoryBudget::detect_with_extra(None, parallel, extra)
         {

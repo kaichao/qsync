@@ -84,6 +84,12 @@
 > 优化后完整 LAN 复测、50GE WAN 正式矩阵（仅完成 netem/rxdiag/txdiag
 > 可行性诊断，无 qsync WAN 结论）和 NVMe 存储到存储测试均未执行；
 > 面向具体环境的 50GE/LAG/NVMe/多 server 并发专项暂不启动（见 §10.5）。
+> 2026-12-23 完成 C1 单写者/写合并原型 50GE tmpfs A/B（回退
+> 38.7%–46.7%，保留 opt-in）和 C2 同 inode 对齐 `O_DIRECT` 原型验证：
+> NVMe/XFS A/B 提升 276.7%–291.5%，NVMe/ext4 提升 174.1%–198.1%，
+> P1 不变，XFS/ext4 `kill -9` 续传/SHA 通过，50GE tmpfs 自动回退 C0
+> 且与 buffered 无可见退化；C2 仍为 `QSYNC_WRITE_MODE=c2` opt-in，
+> 默认未改，默认化及 C1/C3 去留待决策（报告 §7.9）。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -698,6 +704,36 @@ required > budget => 退出码 2
   `experiments/results/m9-write-path-phase0-20261222/`，详见
   [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.7 和
   [write-path-optimization.md](write-path-optimization.md)。
+- **2026-12-23（C1 单写者/写合并 50GE tmpfs A/B，负结果）**：用同一
+  静态 musl 二进制（HEAD `d1066f4`）对比默认 buffered 与
+  `QSYNC_WRITE_MODE=c1`，32 GiB tmpfs、P4/P8/P16/P32 正向 + REV P8、
+  repeat 3。两臂全部 `rc=0`/size/SHA 通过，但 C1 中位数相对 buffered
+  回退 38.7%–46.7%（正向 C1 1592–1853 vs buffered 2598–3328 MiB/s；
+  REV P8 1259 vs 2362 MiB/s）；接收端 P16/P32 sys CPU 下降但 user CPU
+  上升、吞吐不随并行度扩展。判定 C1 不进入默认路径、不优先调优，保留
+  opt-in 原型；C2 仍为 Phase 1 优先候选。raw 见
+  `experiments/results/m9-hb-50ge-c1-20261223/`，详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.8 和
+  [write-path-optimization.md](write-path-optimization.md)。
+- **2026-12-23（C2 同 inode 对齐 O_DIRECT 原型 NVMe A/B 与 50GE tmpfs 回退回归）**：
+  实现 opt-in C2 原型（`QSYNC_WRITE_MODE=c2`，默认仍 buffered），同
+  静态 musl 二进制对比 buffered/c2。8 GiB loopback、warmup 1 +
+  measured 3、run1 SHA：NVMe/XFS 的 P4/P8/P16 由
+  1703.8/1822.4/1748.6 升至 6418.0/6962.7/6846.5 MiB/s
+  （+276.7%/+282.0%/+291.5%），P1 1147.2→1150.6；同节点 NVMe/ext4
+  由 1204.8/1223.2/1123.8 升至 3365.3/3353.1/3350.4 MiB/s
+  （+179.3%/+174.1%/+198.1%）；接收端 sys CPU 大幅下降，server RSS
+  增加约 parallel×1 MiB；XFS/ext4 `kill -9` 续传（跳过已提交
+  112/59 chunks）、SHA、无 sidecar 和 direct fd 通过。50GE tmpfs 8 GiB
+  小矩阵（FWD P4/P8/P16 + REV P8）自动回退 C0，与 buffered 差异
+  -0.3%–+1.2%。判定 C2 原型在已测 NVMe 环境显著正收益且 tmpfs 无
+  可见回退，但慢盘/网络 FS 兼容未覆盖；默认仍 buffered，保留 opt-in，
+  默认化及 C1/C3 去留待决策。raw 见
+  `experiments/results/m9-nvme-c2-20261223/`、
+  `experiments/results/m9-nvme-c2-ext4-20261223/`、
+  `experiments/results/m9-hb-50ge-c2-regress-20261223/`，详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.9 和
+  [write-path-optimization.md](write-path-optimization.md)。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -1015,15 +1051,18 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   上约 2.2 GiB/s 平台（T1 已约 2.25 GiB/s），仅靠增减同 inode 并发度
   未必突破；后续若优化写路径，需评估写合并、分片暂存后合并等方案和额外
   拷贝成本，并保持 ACK 前持久化顺序与内存有界。减少同 inode 并发写/
-  合并写作为后续通用候选：C1 单写者/写合并原型已于 2026-12-22 实现
-  （默认仍为 buffered，仅 `QSYNC_WRITE_MODE=c1` 原型开关启用，尚未做
-  NVMe A/B）；C2/C3 尚未实现或启动。候选设计与 Phase 0 验证计划见
-  [write-path-optimization.md](write-path-optimization.md)
-  （2026-12-22 设计草案，待评审）。Phase 0 微基准已于 2026-12-22 完成
-  （50GE 报告 §7.7）：同 inode `O_DIRECT` 达约 6.7–7.0 GiB/s，
-  16 MiB checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4），
-  C2 优先进入 Phase 1 原型、C3 保留回退；尚未修改默认值。
-  上述环境专项仍暂不启动。
+  合并写作为后续通用候选：C1 单写者/写合并原型已于 2026-12-22 实现，
+  2026-12-23 在 50GE tmpfs 完成 32 GiB A/B（默认 buffered 对照），
+  回退 38.7%–46.7%，判定不进入默认路径、保留 opt-in 原型（默认仍为
+  buffered，仅 `QSYNC_WRITE_MODE=c1` 启用）。C2 同 inode 对齐
+  `O_DIRECT` 原型已实现（默认仍 buffered，仅 `QSYNC_WRITE_MODE=c2`
+  启用）并在 2026-12-23 完成验证：NVMe/XFS P4/P8/P16 提升
+  276.7%–291.5%，NVMe/ext4 提升 174.1%–198.1%，P1 基本不变，
+  XFS/ext4 `kill -9` 续传/SHA 通过；50GE tmpfs 自动回退 C0 且与
+  buffered 无可见退化（50GE 报告 §7.9）。C2 暂保留 opt-in，默认化及
+  C1/C3 去留待决策；C3 尚未实现或启动。候选设计与验证结果见
+  [write-path-optimization.md](write-path-optimization.md)。上述环境
+  专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，
   或通用 profiling 证明某项改动具有跨环境收益；不提前实现或维护实验
   脚本，不基于单一环境单次测量修改默认值。

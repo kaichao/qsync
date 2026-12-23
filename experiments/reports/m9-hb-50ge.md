@@ -1,6 +1,6 @@
 # M9 高带宽 50GE 基线报告（常驻单 server 多连接路径）
 
-日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）
+日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）；C1 单写者/写合并原型 50GE tmpfs A/B 补充 2026-12-23（UTC）；C2 同 inode 对齐 O_DIRECT 原型 NVMe XFS/ext4 A/B 与 50GE tmpfs 回退回归补充 2026-12-23（UTC）
 状态：50GE LAN 基线阶段完成，50GE 完整实验矩阵尚未完成；使用常驻单
 server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据；netem
 可行性 v2、接收端可行性诊断与 netem v3、发送侧突发丢包定位（2026-12-21）
@@ -26,6 +26,18 @@ ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 
 产品代码保留 bond 自适应流均衡，mmap 写路径已移除；尚未修改协议、默认值或
 `auto` 策略。50GE 完整实验矩阵、WAN 和 NVMe 存储到存储矩阵等环境专项暂不启动
 （见 §8；独立 NVMe 单机路径最小验证见 §7.6）。
+2026-12-23 完成 C1 单写者/写合并原型的 50GE tmpfs A/B（32 GiB，
+P4/P8/P16/P32 正向 + REV P8，warmup 1 + measured 3，同一二进制分别
+清空/设置 `QSYNC_WRITE_MODE`）：全部 `rc=0`/size/SHA 通过，但 C1 相对
+buffered 回退 38.7%–46.7%（§7.8）；判定 C1 不进入默认路径、保留
+opt-in 原型。随后完成 C2 同 inode 对齐 `O_DIRECT` 原型（仅
+`QSYNC_WRITE_MODE=c2` 启用，默认仍 buffered）的 8 GiB loopback 验证
+（§7.9）：NVMe/XFS 中 C2 相对 C0 提升 276.7%–291.5%（P4/P8/P16
+6418–6963 vs 1704–1822 MiB/s），NVMe/ext4 提升 174.1%–198.1%
+（3350–3365 vs 1124–1223 MiB/s），P1 基本不变；XFS/ext4 `kill -9`
+续传、SHA、无 sidecar 和 direct fd 均通过。50GE tmpfs 小矩阵中 C2
+自动回退 C0，与 buffered 无可见退化（±1.2% 内）。C2 原型保留 opt-in，
+尚未修改默认值，默认化及 C1/C3 去留待决策。
 
 - **Config**：`experiments/configs/m9-hb-50ge.json`（占位主机 `node_a`/
   `node_b`，不记录实际部署细节；本阶段采用
@@ -53,6 +65,10 @@ ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 
   - 写路径磁盘/tmpfs 对照：`experiments/results/m9-hb-50ge-diskopt-20261222/`
   - checkpoint 与 tmpfs 32 GiB 对照：`experiments/results/m9-hb-50ge-diskopt2-20261222/`
   - bond 流均衡基线/均衡：`experiments/results/m9-hb-50ge-balance-20261222/`
+  - 写路径 C1 A/B（buffered/c1）：`experiments/results/m9-hb-50ge-c1-20261223/`
+  - 写路径 C2 NVMe A/B（XFS/ext4）：`experiments/results/m9-nvme-c2-20261223/`、
+    `experiments/results/m9-nvme-c2-ext4-20261223/`
+  - 写路径 C2 50GE tmpfs 回退回归：`experiments/results/m9-hb-50ge-c2-regress-20261223/`
 - **二进制**：HEAD `5cd8678` 静态 musl（qsync 0.3.0），两端一致，SHA-256
   `a018e9492faf99ded22fb16a3f137d64eddb311959244b468f9b02c73dc87ab0`
 - **源文件 / 目标**：32 GiB 非周期 `/dev/urandom` 随机数据；源、目标和
@@ -1016,6 +1032,154 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   - 未修改产品代码、协议、meta、默认值或现有测试；Phase 1 待评审
     启动。
 
+### 7.8 接收端 C1 单写者/写合并 50GE tmpfs A/B（2026-12-23）
+
+- **目的与范围**：验证 2026-12-22 实现的 C1 单写者/写合并原型（仅
+  `QSYNC_WRITE_MODE=c1` 启用，默认仍 buffered）在 50GE tmpfs 上相对
+  当前默认 buffered `pwrite` 的表现。tmpfs 不支持 `O_DIRECT`，本实验
+  只测 C1 buffered 路径，不涉及 C2/NVMe；不改产品默认值。
+- **方法**：使用同一静态 musl 二进制（HEAD `d1066f4`，qsync 0.3.0，
+  SHA-256 `08cadbca7fe6240d0161b9162493b33a0299d2ad49634f1130013fd71668c06a`），
+  两臂仅 wrapper 不同：`buffered` 清空 `QSYNC_WRITE_MODE`，`c1` 设置
+  `QSYNC_WRITE_MODE=c1`；已确认持久 server 继承该环境变量。32 GiB
+  非周期随机数据，源/目标 tmpfs，`server_mode=persistent`、常驻单
+  server `both`、数据面 TCP+BBR；FWD P4/P8/P16/P32 + REV P8，各
+  warmup 1 + measured 3，run1 校验 SHA-256；测试期 bond
+  `xmit_hash_policy=layer3+4`，结束后恢复 `layer2`，进程绑定 16 CPU。
+  两臂串行执行：buffered 00:31:09–00:46:17 UTC，c1
+  00:46:17–01:01:53 UTC。raw 见
+  `experiments/results/m9-hb-50ge-c1-20261223/`。
+- **结果**（measured 中位数；wall 为端到端秒，CPU 为接收端 user/sys
+  秒）：
+
+| case | buffered MiB/s | c1 MiB/s | 变化 | buffered wall | c1 wall | buffered recv user/sys | c1 recv user/sys |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FWD P4 | 3327.8 | 1852.6 | -44.3% | 17.78 | 25.42 | 10.77 / 36.43 | 16.94 / 58.65 |
+| FWD P8 | 3212.2 | 1712.0 | -46.7% | 18.00 | 27.07 | 11.01 / 67.31 | 17.20 / 64.41 |
+| FWD P16 | 2928.4 | 1640.9 | -44.0% | 19.16 | 27.79 | 11.02 / 100.22 | 17.85 / 66.21 |
+| FWD P32 | 2597.7 | 1592.1 | -38.7% | 20.35 | 28.39 | 10.47 / 118.95 | 18.56 / 66.63 |
+| REV P8 | 2362.4 | 1259.1 | -46.7% | 24.18 | 36.28 | 11.52 / 98.33 | 20.67 / 78.55 |
+
+  - 两臂各 15/15 measured + 5 warmup 全部 `rc=0`、`size_ok=true`，run1
+    SHA-256 全部通过；两臂测试期发送端最忙 slave 占比中位均为
+    50.0%–50.8%，非 LAG 偏斜。
+  - C1 在所有测点回退 38.7%–46.7%，正向吞吐仅 1592–1853 MiB/s 且随
+    并行度略降；buffered 正向为 2598–3328 MiB/s。
+  - 接收端 P16/P32 sys CPU 由 100.2/119.0 s 降至 66.2/66.6 s，说明并发
+    `pwrite` 争用下降；但 user CPU 由 10.5–11.5 s 升至 16.9–20.7 s，
+    接收端 RSS HWM 由约 40,568 KiB 升至 175,148 KiB（FWD），wall
+    增加约 7.6–12.1 s。推测单写者串行化及额外复制/队列开销成为更严重
+    瓶颈（未做逐项 profiling），收益不足以抵消。
+- **结论**：C1 在 50GE tmpfs 上为明确负结果，不进入默认路径、不优先
+  继续调优，保留 opt-in 原型；该结果只代表 tmpfs 上的 C1 buffered
+  路径，不代表 NVMe 或 C2；下一步优先实现 C2 同 inode 对齐 `O_DIRECT`
+  原型。
+
+### 7.9 接收端 C2 同 inode 对齐 O_DIRECT 原型 NVMe A/B 与 50GE tmpfs 回退回归（2026-12-23）
+
+- **目的与范围**：验证 2026-12-23 实现的 C2 同 inode 对齐直接 I/O 原型
+  （`ReceiverWriteMode::Direct`，仅 server 原型环境变量
+  `QSYNC_WRITE_MODE=c2` 启用，默认仍 `Buffered`）在真实 NVMe 上的收益、
+  正确性和回退。NVMe 为单机 loopback（TCP），不涉及 50GE 存储到存储；
+  50GE tmpfs 小矩阵只验证 `O_DIRECT` 不可用时自动回退 C0 及相对
+  buffered 无退化。
+- **原型实现**：
+  - `ReceiverWriteMode::Direct` 仅在 `parallel > 1`、多 chunk 且传输
+    未完成时启用；保留原 buffered fd，并对同一预分配 `.part` 另开
+    `O_DIRECT` fd。每个 worker 持有 1 MiB、4096 对齐的固定缓冲，复制
+    帧 payload 后，仅当 offset 和长度都 4096 对齐时直接写，否则（含末尾
+    非对齐尾块）走 buffered fd。固定额外内存
+    `direct_io_overhead(parallel) = parallel × 1 MiB` 计入 server 的
+    `MemoryBudget`。
+  - `open` 返回 `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 时回退 C0；运行中首个
+    direct 写返回这些错误时置降级标志并用 buffered fd 重试当前帧。
+    协议、`.part`/`.meta` 布局、`fdatasync → bitmap/meta → ACK_COMMIT`
+    顺序和 `finish`/续传语义均未变。
+  - `cargo fmt --all -- --check`、workspace clippy `-D warnings` 和
+    `cargo test --workspace`（215 个测试）通过；新增/扩展单测覆盖对齐
+    缓冲与对齐判定、unsupported 错误分类、Direct loopback 多连接/多
+    chunk/非对齐尾块、重复 chunk 幂等、续传和 tmpfs 回退。
+- **NVMe 方法**：同一静态 musl 二进制（qsync 0.3.0，工作区 C2 原型，
+  SHA-256 `d3fc59a3a46eee9664c6d4fcedb4980c1e3792e07165e35ec3c80cfa0366c189`），
+  两臂仅 wrapper 不同：`buffered` 清空 `QSYNC_WRITE_MODE`，`c2` 设置
+  `QSYNC_WRITE_MODE=c2`；已确认持久 server 继承该环境变量。源为 8 GiB
+  非周期随机 tmpfs 数据；目标分别为 NVMe/XFS（2×NVMe RAID0，
+  `reflink=1`）与同节点 NVMe/ext4（2×NVMe RAID1）；sender/server 绑定
+  NVMe 所在 NUMA 的 48 个逻辑 CPU，常驻 server TCP loopback，默认
+  16 MiB chunk/checkpoint。XFS 跑 P1/P4/P8/P16，ext4 跑 P4/P8/P16，各
+  warmup 1 + measured 3，run1 校验 SHA-256；C2 P4/P8 warmup 通过
+  `/proc/<pid>/fdinfo` 确认 `.part` 同时存在 buffered 与 `O_DIRECT`
+  fd（`O_DIRECT` 标志位存在；C0 无 direct fd）。
+- **XFS 结果**（measured 中位数；wall 为端到端秒，recv user/sys 为接收
+  端秒）：
+
+| case | C0 MiB/s | C2 MiB/s | 变化 | C0 wall | C2 wall | C0 recv user/sys | C2 recv user/sys |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| P1 | 1147.2 | 1150.6 | +0.3% | 7.226 | 7.224 | 1.74 / 6.79 | 1.69 / 6.83 |
+| P4 | 1703.8 | 6418.0 | +276.7% | 4.922 | 1.367 | 1.95 / 15.20 | 2.03 / 1.36 |
+| P8 | 1822.4 | 6962.7 | +282.0% | 4.622 | 1.267 | 1.75 / 33.55 | 2.25 / 2.14 |
+| P16 | 1748.6 | 6846.5 | +291.5% | 4.771 | 1.317 | 1.78 / 67.60 | 2.20 / 2.26 |
+
+  - XFS 共 8 warmup + 24 measured，全部 `rc=0`、`size_ok=true`、无
+    sidecar；8 个 measured run1 SHA-256 全部通过。P1 作为对照基本不变
+    （C2 在 P1 保持 C0）；C2 P4/P8/P16 为 6418–6963 MiB/s，且 wall
+    由 4.6–4.9 s 降至 1.27–1.37 s。
+  - 接收端 sys CPU P4/P8/P16 由 15.20/33.55/67.60 s 降至
+    1.36/2.14/2.26 s，user CPU 略升；server RSS HWM 由
+    5620/9152/18900 KiB 升至 9048/14008/33488 KiB（P16 约增加 14.2 MiB，
+    与 16 MiB 对齐缓冲相符）；client CPU/RSS 基本不变。
+- **ext4 结果**（同一二进制、同一方法）：
+
+| case | C0 MiB/s | C2 MiB/s | 变化 | C0 wall | C2 wall | C0 recv user/sys | C2 recv user/sys |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| P4 | 1204.8 | 3365.3 | +179.3% | 6.932 | 2.570 | 1.84 / 25.10 | 2.04 / 2.47 |
+| P8 | 1223.2 | 3353.1 | +174.1% | 6.833 | 2.569 | 1.80 / 51.63 | 2.00 / 2.51 |
+| P16 | 1123.8 | 3350.4 | +198.1% | 7.426 | 2.571 | 1.76 / 102.68 | 2.47 / 3.51 |
+
+  - ext4 共 6 warmup + 18 measured，全部 `rc=0`、`size_ok=true`、无
+    sidecar；6 个 measured run1 SHA-256 全部通过；C2 warmup 同样观察到
+    `O_DIRECT` fd。server RSS HWM P4/P8/P16 由
+    6932/7468/20044 KiB 升至 10008/13228/30068 KiB。
+  - ext4 C2 为 3350–3365 MiB/s，P4–P16 基本持平，明显低于 XFS 的
+    6418–6963 MiB/s；具体文件系统/RAID 层原因未做进一步 profiling，
+    结论仅限本节点与配置。
+- **kill -9 续传与不变量**：
+  - XFS C2 P8 在 `meta` 已出现提交更新后 `kill -9` server：sender
+    rc=4（wall 0.304 s），`.part`（8 GiB）和 `.meta`（16568 B）保留；
+    重启同模式 server 续传，跳过已提交 112 chunks（resumed=112），重发
+    400 chunks、6710886400 bytes，用时 0.955 s（6701.4 MiB/s），wall
+    1.029 s；size/SHA 通过、无 sidecar、direct fd 仍生效。
+  - ext4 C2 P8 同样 `kill -9`：sender rc=4（0.333 s），`.part`/`.meta`
+    保留；续传跳过已提交 59 chunks（resumed=59），重发 453 chunks、
+    7600078848 bytes，用时 2.132 s（3400.1 MiB/s），wall 2.206 s；
+    size/SHA 通过、无 sidecar、direct fd 仍生效。
+  - 既有 `cargo test --workspace` 覆盖 `fdatasync → bitmap/hash → meta →
+    ACK_COMMIT`、重复 chunk 幂等和崩溃恢复语义，全部通过。
+- **50GE tmpfs 回退回归**：8 GiB tmpfs、常驻 server `both`、TCP+BBR，
+  `buffered`/`c2` 两臂，FWD P4/P8/P16 + REV P8，warmup 1 + measured 3，
+  run1 SHA-256；bond 测试期 `layer3+4`，结束后恢复 `layer2`。tmpfs
+  不支持 `O_DIRECT`，C2 `open` 返回 `EINVAL` 后自动回退 C0。
+
+| case | buffered MiB/s | c2 MiB/s | 变化 |
+|---|---:|---:|---:|
+| FWD P4 | 3153.8 | 3178.6 | +0.8% |
+| FWD P8 | 3163.6 | 3201.1 | +1.2% |
+| FWD P16 | 2911.9 | 2902.2 | -0.3% |
+| REV P8 | 2193.8 | 2188.7 | -0.2% |
+
+  - 两臂各 4 warmup + 12 measured 全部 `rc=0`、`size_ok=true`、无
+    sidecar；run1 SHA-256 全部通过；差异在 ±1.2% 噪声内，无可见回退。
+- **结论**：C2 原型在 NVMe/XFS 和 NVMe/ext4 上均显著提升接收端吞吐并
+  降低并发 buffered `pwrite` 的 sys CPU；P1 保持不变；tmpfs 自动回退
+  C0 与 buffered 无可见退化；XFS/ext4 的 `kill -9` 续传、SHA、无 sidecar
+  和 direct fd 生效均验证通过。当前仅作为 opt-in 原型保留
+  （`QSYNC_WRITE_MODE=c2`），默认仍 `Buffered`，未修改协议、meta 或
+  默认值；默认化、慢盘/网络文件系统上 `O_DIRECT` 的兼容策略以及 C1/C3
+  去留待决策。raw 见
+  `experiments/results/m9-nvme-c2-20261223/`、
+  `experiments/results/m9-nvme-c2-ext4-20261223/` 和
+  `experiments/results/m9-hb-50ge-c2-regress-20261223/`。
+
 ## 8. 决策与后续
 
 - **50GE 完整实验矩阵状态（截至 2026-12-22）**：未完成。已完成 32 GiB LAN
@@ -1034,6 +1198,40 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   （分片暂存+合并）保留为回退候选；尚未修改产品代码、协议、meta 或
   默认值，Phase 1 待评审启动。raw 见
   `experiments/results/m9-write-path-phase0-20261222/`。
+- **2026-12-23 C1 单写者/写合并 50GE tmpfs A/B**：同一二进制对比
+  buffered 与 `QSYNC_WRITE_MODE=c1`，32 GiB tmpfs、P4/P8/P16/P32 正向
+  + REV P8、repeat 3（§7.8）。两臂全部 `rc=0`/size/SHA 通过，但 C1
+  中位数相对 buffered 回退 38.7%–46.7%（正向 1592–1853 vs
+  2598–3328 MiB/s，REV P8 1259 vs 2362 MiB/s）；接收端 P16/P32
+  sys CPU 下降但 user CPU 上升、吞吐不随并行度扩展。判定 C1 不进入
+  默认路径、不优先调优，保留 opt-in 原型；C2 仍为 Phase 1 优先候选。
+  raw 见 `experiments/results/m9-hb-50ge-c1-20261223/`。
+- **2026-12-23 C2 同 inode 对齐 O_DIRECT 原型 A/B**：同一静态 musl
+  二进制对比默认 buffered 与 `QSYNC_WRITE_MODE=c2`，8 GiB loopback、
+  warmup 1 + measured 3（§7.9）。NVMe/XFS 的 P4/P8/P16 由
+  1703.8/1822.4/1748.6 升至 6418.0/6962.7/6846.5 MiB/s
+  （+276.7%/+282.0%/+291.5%），P1 1147.2→1150.6 基本不变；
+  NVMe/ext4 由 1204.8/1223.2/1123.8 升至 3365.3/3353.1/3350.4 MiB/s
+  （+179.3%/+174.1%/+198.1%）；接收端 sys CPU P16 由 67.60/102.68 s
+  降至 2.26/3.51 s，server RSS 增加约 parallel×1 MiB；XFS/ext4
+  `kill -9` 续传（跳过已提交 112/59 chunks）、SHA、无 sidecar 和 direct
+  fd 均通过。50GE tmpfs 8 GiB 回归自动回退 C0，四测点与 buffered 差异
+  -0.3%–+1.2%。判定 C2 原型在已测 NVMe 环境显著正收益且无跨环境可见
+  回退，但慢盘/网络文件系统上接受 `O_DIRECT` 却更慢的风险尚未覆盖；
+  默认仍 buffered，仅保留 `QSYNC_WRITE_MODE=c2` opt-in，默认化及
+  C1/C3 去留待决策。raw 见 `experiments/results/m9-nvme-c2-20261223/`、
+  `experiments/results/m9-nvme-c2-ext4-20261223/` 和
+  `experiments/results/m9-hb-50ge-c2-regress-20261223/`。
+- **2026-12-23 C2 原型产品代码改动（工作区未提交）**：
+  `crates/qsync-core/src/fileio.rs` 新增对齐缓冲、`O_DIRECT` open/写
+  辅助和 unsupported 错误分类；`receiver.rs` 新增
+  `ReceiverWriteMode::Direct`、同 inode direct fd、worker 1 MiB 对齐
+  缓冲、尾块/不支持回退和降级重试；`resource.rs` 新增
+  `direct_io_overhead`；`server.rs` 新增 `QSYNC_WRITE_MODE=c2` 与额外
+  内存预算检查；`transfer_loopback.rs` 扩展 Direct 多连接/尾块、幂等、
+  续传和 tmpfs 回退测试。`cargo fmt --all -- --check`、clippy
+  `-D warnings`、`cargo test --workspace`（215 测试）通过；默认值、
+  协议和 meta 未改。
 - **2026-12-22 产品代码改动**：
   - `crates/qsync-core/src/fileio.rs` + `receiver.rs`：实验中曾加入预分配
     `.part` 的 mmap 写路径；该改动只对 tmpfs/高速页缓存有收益，ext4
@@ -1146,6 +1344,34 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   `env.txt`、`raw_notes.md`、`scripts/` 下的 C 微基准源和 runner，以及
   `/dev/shm` 清理前后记录（最终为空）。首次队列 tmpfs 步骤因临时父目录
   被清理失败，已用修正脚本重跑 `fail=0`；有效 tmpfs 结果取重跑文件。
+- 2026-12-23 写路径 C1 A/B 阶段：`experiments/results/m9-hb-50ge-c1-20261223/`
+  包含 `buffered/`、`c1/`（各含 `config.json`、`out/results.csv`、
+  `out/results.jsonl`、`out/env.json`、`out/logs/`、`out/status.json`）、
+  `overall.log`、`overall-status.json`、`orchestrate.sh`、`run_m9_hb.py`；
+  两臂各 15/15 measured + 5 warmup，全部 `rc=0`、`size_ok=true`、
+  run1 SHA-256 通过；测试后两端 bond 恢复 `layer2`，`rmem_max/wmem_max`
+  恢复 `212992`，TCP CC 恢复 `cubic`，测试目录
+  `/dev/shm/qsync-perfdiag` 已清理（原有 `/dev/shm/testfile` 等保留），
+  无残留 qsync 进程。
+- 2026-12-23 写路径 C2 NVMe A/B 阶段：`experiments/results/m9-nvme-c2-20261223/`
+  （XFS）和 `experiments/results/m9-nvme-c2-ext4-20261223/`（ext4）各包含
+  `results/` 下的 `results.csv`、`results.jsonl`、`env.json`、
+  `status.json`、`resume.json`、`logs/`，以及 `bin/` 下的 runner 脚本和
+  wrapper、`runner.out`；XFS 为 8 warmup + 24 measured，ext4 为
+  6 warmup + 18 measured，全部 `rc=0`、`size_ok=true`、无 sidecar，
+  measured run1 SHA-256 全部通过（XFS 8/8、ext4 6/6）；`resume.json`
+  记录 C2 `kill -9` 后续传的 size/SHA/无 sidecar/direct fd 结果。自建
+  测试目录已清理，`/dev/shm` 最终为空，无残留 qsync 进程。
+- 2026-12-23 写路径 C2 50GE tmpfs 回退回归阶段：
+  `experiments/results/m9-hb-50ge-c2-regress-20261223/` 包含
+  `buffered/`、`c2/`（各含 `config.json`、`out/results.csv`、
+  `out/results.jsonl`、`out/env.json`、`out/logs/`、`out/status.json`）、
+  `overall.log`、`overall-status.json`、`orchestrate.sh`、`run_m9_hb.py`；
+  两臂各 4 warmup + 12 measured，全部 `rc=0`、`size_ok=true`、无
+  sidecar，run1 SHA-256 全部通过；测试期 bond `layer3+4`，结束后两端
+  恢复 `layer2`，`rmem_max/wmem_max` 恢复 `212992`，TCP CC 恢复
+  `cubic`；自建 `/dev/shm/qsync-c2r` 及测试目录已清理（节点原有
+  `/dev/shm` 文件保留），无残留 qsync 进程。
 - 测试后检查：两端 bond `xmit_hash_policy` 恢复 `layer2`，`rmem_max`
   恢复 `212992`，`net.core.netdev_max_backlog` 恢复 `1000`，TCP CC 恢复
   `cubic`，A/B slave qdisc 均恢复默认 `mq 0:` + 63×`fq_codel`

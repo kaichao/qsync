@@ -57,6 +57,11 @@ pub fn single_writer_overhead(parallel: usize) -> u64 {
         .saturating_add(RECEIVER_SINGLE_WRITER_BATCH_BYTES as u64)
 }
 
+/// Per-worker aligned frame buffer used by the C2 prototype.
+pub fn direct_io_overhead(parallel: usize) -> u64 {
+    parallel.max(1) as u64 * MAX_FRAME_PAYLOAD as u64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryBudget {
     pub available: u64,
@@ -198,6 +203,12 @@ mod tests {
             RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES as u64 * MAX_FRAME_PAYLOAD as u64
                 + RECEIVER_SINGLE_WRITER_BATCH_BYTES as u64
         );
+    }
+
+    #[test]
+    fn direct_io_overhead_is_one_frame_per_worker() {
+        assert_eq!(direct_io_overhead(8), 8 * MAX_FRAME_PAYLOAD as u64);
+        assert_eq!(direct_io_overhead(0), MAX_FRAME_PAYLOAD as u64);
     }
 
     #[test]

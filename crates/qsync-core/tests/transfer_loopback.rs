@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -17,11 +17,15 @@ use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMod
 use qsync_core::transfer::sender::{SenderOptions, send, send_streams};
 
 fn temp_dir() -> PathBuf {
+    temp_dir_in(&std::env::temp_dir())
+}
+
+fn temp_dir_in(base: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
+    let path = base.join(format!(
         "qsync-transfer-test-{}-{nanos}",
         std::process::id()
     ));
@@ -563,6 +567,7 @@ fn hard_link_fallback_crash_between_link_and_unlink_resumes() {
 fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
     stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::Buffered);
     stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::SingleWriter);
+    stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::Direct);
 }
 
 fn stale_sender_bitmap_resends_committed_chunk_idempotently_with(write_mode: ReceiverWriteMode) {
@@ -689,7 +694,30 @@ fn run_loopback_case_with_mode(
     max_elapsed: Option<Duration>,
     write_mode: ReceiverWriteMode,
 ) {
-    let dir = temp_dir();
+    run_loopback_case_with_mode_in(
+        &std::env::temp_dir(),
+        size,
+        parallel,
+        inflight,
+        checkpoint_bytes,
+        checkpoint_interval,
+        max_elapsed,
+        write_mode,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loopback_case_with_mode_in(
+    base: &Path,
+    size: usize,
+    parallel: usize,
+    inflight: usize,
+    checkpoint_bytes: u64,
+    checkpoint_interval: Duration,
+    max_elapsed: Option<Duration>,
+    write_mode: ReceiverWriteMode,
+) {
+    let dir = temp_dir_in(base);
     let source_path = dir.join("source.bin");
     let dest_path = dir.join("dest.bin");
     let mut data = vec![0u8; size];
@@ -780,6 +808,52 @@ fn single_writer_loopback_handles_parallel_chunks_and_tail() {
         Duration::from_millis(50),
         None,
         ReceiverWriteMode::SingleWriter,
+    );
+}
+
+#[test]
+fn direct_loopback_handles_parallel_chunks_and_tail() {
+    run_loopback_case_with_mode(
+        17 * 1024 * 1024 + 1234,
+        4,
+        2,
+        4 * 1024 * 1024,
+        Duration::from_millis(50),
+        None,
+        ReceiverWriteMode::Direct,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn is_tmpfs(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::statfs(path.as_ptr(), &mut stats) };
+    result == 0 && stats.f_type as i64 == TMPFS_MAGIC
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_loopback_falls_back_on_tmpfs() {
+    let shm = Path::new("/dev/shm");
+    if !is_tmpfs(shm) {
+        return;
+    }
+    run_loopback_case_with_mode_in(
+        shm,
+        17 * 1024 * 1024 + 1234,
+        4,
+        2,
+        4 * 1024 * 1024,
+        Duration::from_millis(50),
+        None,
+        ReceiverWriteMode::Direct,
     );
 }
 

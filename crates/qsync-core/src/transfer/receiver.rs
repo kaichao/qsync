@@ -22,7 +22,10 @@ use crate::config::{
     MIN_PARALLEL,
 };
 use crate::error::{ErrorCode, QsyncError, Result};
-use crate::fileio::{preallocate, write_all_at};
+use crate::fileio::{
+    AlignedBuffer, direct_io_unsupported, is_direct_io_aligned, open_direct_write, preallocate,
+    write_all_at, write_all_direct_at,
+};
 use crate::protocol::control::{TOKEN_BYTES, TRANSFER_ID_BYTES, random_transfer_id};
 use crate::protocol::frame::{self, FrameReader, FrameType, MAX_FRAME_PAYLOAD};
 
@@ -32,12 +35,14 @@ const CHUNK_IN_PROGRESS: u8 = 1;
 const CHUNK_DONE: u8 = 2;
 
 /// Prototype receiver write path selection. `Buffered` is the production
-/// behavior; `SingleWriter` enables C1 only when explicitly selected.
+/// behavior; `SingleWriter` enables C1 and `Direct` enables C2 only when
+/// explicitly selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReceiverWriteMode {
     #[default]
     Buffered,
     SingleWriter,
+    Direct,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +120,7 @@ pub struct Receiver {
     state: Arc<ReceiverState>,
     parallel: usize,
     write_mode: ReceiverWriteMode,
+    direct: Option<Arc<DirectWriter>>,
     checkpoint_bytes: u64,
     checkpoint_interval: Duration,
     accept_timeout: Duration,
@@ -387,6 +393,44 @@ impl ReceiverState {
     }
 }
 
+struct DirectWriter {
+    file: File,
+    disabled: AtomicBool,
+}
+
+impl DirectWriter {
+    fn open(path: &Path) -> Result<Option<Arc<Self>>> {
+        match open_direct_write(path) {
+            Ok(file) => Ok(Some(Arc::new(Self {
+                file,
+                disabled: AtomicBool::new(false),
+            }))),
+            Err(err) if direct_io_unsupported(&err) => Ok(None),
+            Err(err) => Err(target(format!(
+                "open direct .part {}: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+    }
+
+    fn disable(&self) {
+        self.disabled.store(true, Ordering::Release);
+    }
+
+    fn write_aligned(
+        &self,
+        buffer: &AlignedBuffer,
+        len: usize,
+        offset: u64,
+    ) -> std::io::Result<()> {
+        write_all_direct_at(&self.file, &buffer.as_slice()[..len], offset)
+    }
+}
+
 struct ConnectionAck {
     writer: Mutex<StreamWriter>,
 }
@@ -593,6 +637,16 @@ impl Receiver {
         meta_path: PathBuf,
         already_committed: bool,
     ) -> Result<Self> {
+        let direct = if options.write_mode == ReceiverWriteMode::Direct
+            && options.parallel > 1
+            && plan.chunk_count() > 1
+            && !already_committed
+            && !meta.is_complete()
+        {
+            DirectWriter::open(&part_path)?
+        } else {
+            None
+        };
         let state = Arc::new(ReceiverState::new(plan, meta.clone())?);
         let file = Arc::new(file);
         Ok(Self {
@@ -605,6 +659,7 @@ impl Receiver {
             state,
             parallel: options.parallel,
             write_mode: options.write_mode,
+            direct,
             checkpoint_bytes: options.checkpoint_bytes,
             checkpoint_interval: options.checkpoint_interval,
             accept_timeout: options.accept_timeout,
@@ -734,6 +789,7 @@ impl Receiver {
             ack_handles.push(Arc::clone(&ack));
             let file = Arc::clone(&self.file);
             let queued = queued_writer.as_ref().map(|(writer, _)| Arc::clone(writer));
+            let direct = self.direct.as_ref().map(Arc::clone);
             let state = Arc::clone(&self.state);
             let token = self.token;
             let transfer_id = self.meta.transfer_id;
@@ -748,6 +804,7 @@ impl Receiver {
                         ack,
                         file,
                         queued,
+                        direct,
                         Arc::clone(&state),
                         transfer_id,
                         token,
@@ -927,6 +984,7 @@ fn handle_connection(
     ack: Arc<ConnectionAck>,
     file: Arc<File>,
     queued: Option<Arc<QueuedWriter>>,
+    direct: Option<Arc<DirectWriter>>,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
     token: [u8; TOKEN_BYTES],
@@ -958,6 +1016,10 @@ fn handle_connection(
     ack.send(FrameType::AuthOk, &[])?;
     state.touch();
 
+    let mut direct_buffer = direct
+        .as_ref()
+        .map(|_| AlignedBuffer::new(FRAME_SIZE))
+        .transpose()?;
     let mut current: Option<ActiveChunk> = None;
     while let Some(frame) = reader.next_frame().map_err(connection_io)? {
         state.touch();
@@ -1062,6 +1124,11 @@ fn handle_connection(
                     }
                     let wait = writer.submit(open.next_offset, frame.payload)?;
                     open.pending_writes.push_back(wait);
+                } else if let Some(direct) = direct.as_deref() {
+                    let buffer = direct_buffer
+                        .as_mut()
+                        .ok_or_else(|| internal("direct write buffer missing"))?;
+                    write_frame_direct(&file, direct, buffer, open.next_offset, frame.payload)?;
                 } else {
                     write_all_at(&file, frame.payload, open.next_offset)?;
                 }
@@ -1121,6 +1188,32 @@ fn handle_connection(
     ack.flush();
     finish();
     Ok(())
+}
+
+fn write_frame_direct(
+    buffered_file: &File,
+    direct: &DirectWriter,
+    buffer: &mut AlignedBuffer,
+    offset: u64,
+    payload: &[u8],
+) -> Result<()> {
+    if !direct.is_active() || !is_direct_io_aligned(offset, payload.len()) {
+        write_all_at(buffered_file, payload, offset)?;
+        return Ok(());
+    }
+    if payload.len() > buffer.len() {
+        return Err(internal("frame payload exceeds direct I/O buffer"));
+    }
+    buffer.as_mut_slice()[..payload.len()].copy_from_slice(payload);
+    match direct.write_aligned(buffer, payload.len(), offset) {
+        Ok(()) => Ok(()),
+        Err(err) if direct_io_unsupported(&err) => {
+            direct.disable();
+            write_all_at(buffered_file, payload, offset)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 struct OpenChunk {

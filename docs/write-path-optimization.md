@@ -1,10 +1,15 @@
 # 接收端写路径优化方案（设计草案）
 
 - **状态**：Phase 0 微基准已完成（2026-12-22）；Phase 1 的 C1
-  单写者/写合并原型已实现（2026-12-22，默认行为不变，仅通过原型开关
-  启用）。C2 尚未实现，待评审并待启动；除 C1 原型开关外未修改协议、
-  meta 布局或默认值。
-- **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.7：
+  单写者/写合并原型已实现，并在 50GE tmpfs 完成 A/B（2026-12-23）：
+  C1 相对默认 buffered 回退 38.7%–46.7%，不进入默认路径。C2 同 inode
+  对齐 `O_DIRECT` 原型已实现并完成 NVMe XFS/ext4 A/B 及 50GE tmpfs
+  回退回归（2026-12-23）：XFS 提升 276.7%–291.5%、ext4 提升
+  174.1%–198.1%，P1 基本不变，tmpfs 自动回退 C0 且无可见退化，
+  SHA/续传/direct fd 验证通过。C2 暂保留 `QSYNC_WRITE_MODE=c2`
+  opt-in，默认仍 `Buffered`；尚未修改协议、meta 布局或默认值，默认化
+  及 C1/C3 去留待决策。
+- **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.9：
   - 已确认通用瓶颈是接收端多个 worker 对同一 inode 的并发 buffered
     `pwrite` 争用，tmpfs 与 NVMe/XFS 都能复现。
   - NVMe 独立节点 8 GiB 单机 loopback：qsync P1/P4/P8/P16 为
@@ -22,6 +27,17 @@
     约 15.6 GiB/s，但分片 `fdatasync` 吞吐仅约 3.5–3.9 GiB/s；XFS 合并
     reflink/`copy_file_range` 近零成本，ext4/tmpfs 需真实拷贝和约 2×
     临时空间。
+  - C1 50GE tmpfs A/B（§7.8）：32 GiB、P4/P8/P16/P32 正向 + REV P8，
+    相对同一二进制的默认 buffered 路径回退 38.7%–46.7%；吞吐不随并行
+    度扩展，接收端 P16/P32 sys CPU 下降但 user CPU 上升；全部测量
+    `rc=0`、size/SHA 通过。结论：C1 不进入默认路径，不优先调优。
+  - C2 原型 A/B（§7.9）：8 GiB loopback，NVMe/XFS P4/P8/P16 由
+    1703.8/1822.4/1748.6 升至 6418.0/6962.7/6846.5 MiB/s；NVMe/ext4
+    由 1204.8/1223.2/1123.8 升至 3365.3/3353.1/3350.4 MiB/s；P1
+    1147.2→1150.6；接收端 sys CPU 大幅下降；XFS/ext4 `kill -9` 续传、
+    SHA、无 sidecar 和 direct fd 通过；50GE tmpfs 8 GiB 自动回退 C0，
+    与 buffered 差异 -0.3%–+1.2%。结论：C2 原型在已测 NVMe 环境显著
+    正收益且 tmpfs 无回退，保留 opt-in，默认未改。
 
 ## 1. 目标与边界
 
@@ -112,9 +128,22 @@
   在 `finish_chunk` 前等待该 chunk 所有写完成，保持
   `fdatasync → meta → ACK_COMMIT` 顺序；写入错误向等待的 worker 传播
   并中止提交。C0 路径不变。单元测试和 C1 loopback（多连接、多 chunk、
-  非对齐尾部、重复/续传）已通过；尚未在独立 NVMe 节点做 C1 A/B。
+  非对齐尾部、重复/续传）已通过。
+- **50GE tmpfs A/B（2026-12-23，负结果）**：同一静态 musl 二进制
+  （HEAD `d1066f4`）分别以默认 buffered 和 `QSYNC_WRITE_MODE=c1` 运行
+  32 GiB tmpfs 测试（TCP，P4/P8/P16/P32 正向 + REV P8，各 warmup 1 +
+  measured 3，run1 SHA-256，bond 均衡生效）。全部 `rc=0`/size/SHA 通过，
+  但 C1 中位数相对 buffered 回退 38.7%–46.7%：正向 C1 为
+  1592–1853 MiB/s（buffered 2598–3328 MiB/s），REV P8 为 1259 MiB/s
+  （buffered 2362 MiB/s）。接收端 P16/P32 sys CPU 虽由
+  100.2/119.0 s 降至 66.2/66.6 s，但 user CPU 由 10.5–11.5 s 升至
+  16.9–20.7 s，RSS 约 40 MiB→175 MiB，且吞吐不随并行度扩展；推测单写
+  者串行化及额外复制/队列开销成为主要瓶颈（未做逐项 profiling）。未做
+  NVMe A/B；tmpfs 不支持 `O_DIRECT`，该结果不代表 C2。raw 见
+  `experiments/results/m9-hb-50ge-c1-20261223/`。结论：C1 不进入默认
+  路径，不优先继续调优；C2 随后实现并验证，见下。
 
-### C2：同 inode 直接 I/O / 对齐写入（Phase 0 通过，优先原型候选）
+### C2：同 inode 直接 I/O / 对齐写入（Phase 0 通过，原型已实现并验证）
 
 - 试探在预分配 `.part` 上使用 `O_DIRECT`（或等价的对齐直接写）能否
   让多个 worker 对同一 inode 的不同偏移并行扩展，而不经过当前
@@ -138,6 +167,42 @@
   直接写返回 `EINVAL`，buffered 回退和对齐填充+`ftruncate` 均成功；
   ext4 支持直接 I/O；tmpfs `open(O_DIRECT)` 返回 `EINVAL`，需要回退到
   C0 buffered。
+- **原型实现（2026-12-23）**：`ReceiverWriteMode::Direct` 仅通过
+  server 原型环境变量 `QSYNC_WRITE_MODE=c2` 启用，默认仍 `Buffered`；
+  仅 `parallel > 1`、多 chunk 且传输未完成时生效，P1/单 chunk 保持 C0。
+  保留原 buffered fd，并对同一预分配 `.part` 另开 `O_DIRECT` fd；每个
+  worker 持有 1 MiB、4096 对齐固定缓冲，复制 payload 后仅对 offset 和
+  长度均 4096 对齐的帧直接写，非对齐尾块走 buffered fd。`open` 返回
+  `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 时回退 C0；运行中 direct 写返回这些
+  错误时置降级标志并用 buffered 重试当前帧。新增
+  `direct_io_overhead(parallel) = parallel × 1 MiB` 计入 server 的
+  `MemoryBudget`。协议、`.part`/`.meta` 布局、
+  `fdatasync → bitmap/meta → ACK_COMMIT` 顺序和 `finish`/续传语义未变。
+  `cargo fmt --all -- --check`、workspace clippy `-D warnings`、
+  `cargo test --workspace`（215 个测试）通过；loopback/单测覆盖对齐
+  缓冲、对齐判定、unsupported 分类、Direct 多连接/多 chunk/尾块、
+  重复 chunk 幂等、续传和 tmpfs 回退。
+- **NVMe A/B 与 50GE tmpfs 回退回归（2026-12-23）**：同一静态 musl
+  二进制（SHA-256 `d3fc59a3...`）对比默认 buffered 与
+  `QSYNC_WRITE_MODE=c2`，8 GiB 非周期随机 tmpfs 源、单机 loopback、
+  warmup 1 + measured 3、run1 SHA-256。NVMe/XFS（2×NVMe RAID0）：
+  P4/P8/P16 由 1703.8/1822.4/1748.6 升至 6418.0/6962.7/6846.5 MiB/s
+  （+276.7%/+282.0%/+291.5%），P1 1147.2→1150.6；接收端 sys CPU P16
+  67.60→2.26 s，server RSS HWM 增加约 parallel×1 MiB。同节点
+  NVMe/ext4（2×NVMe RAID1）：P4/P8/P16 由 1204.8/1223.2/1123.8 升至
+  3365.3/3353.1/3350.4 MiB/s（+179.3%/+174.1%/+198.1%），P16 sys CPU
+  102.68→3.51 s；ext4 C2 约 3.35 GiB/s 且 P4–P16 持平，低于 XFS。
+  XFS/ext4 全部运行 `rc=0`/size 通过、无 sidecar、run1 SHA 通过，C2
+  warmup 通过 `/proc/<pid>/fdinfo` 确认存在 `O_DIRECT` fd；C2 P8
+  `kill -9` 后续传分别跳过已提交 112/59 chunks，SHA/无 sidecar/direct
+  fd 均通过。50GE tmpfs 8 GiB（FWD P4/P8/P16 + REV P8）中 C2 自动回退
+  C0，与 buffered 差异 -0.3%–+1.2%，全部 `rc=0`/size/SHA 通过。
+  raw 见 `experiments/results/m9-nvme-c2-20261223/`、
+  `experiments/results/m9-nvme-c2-ext4-20261223/` 和
+  `experiments/results/m9-hb-50ge-c2-regress-20261223/`。结论：C2
+  原型在已测 NVMe/XFS、ext4 显著正收益，P1 不变，tmpfs 回退无可见
+  退化；保留 opt-in、默认仍 `Buffered`，慢盘/网络文件系统兼容和默认化
+  待决策。
 
 ### C3：多分片暂存 + 最终原子合并（回退候选）
 
@@ -251,13 +316,22 @@
   meta 或默认值。raw 见
   `experiments/results/m9-write-path-phase0-20261222/`。
 
-### Phase 1：原型实现（C1 已完成，C2/C3 待实现；默认行为不变，先用于 A/B）
+### Phase 1：原型实现（C1 A/B 回退，C2 原型验证通过；默认行为不变）
 
-- **C1 原型（2026-12-22）**：已新增 `ReceiverWriteMode` 和独立单写者
-  组件，默认仍为 C0；server 通过 `QSYNC_WRITE_MODE=c1` 启用，见 §3 C1。
-  `cargo fmt --all -- --check`、workspace clippy 和测试通过；尚未做
-  NVMe A/B，不修改默认值。
-- 建议的内部接口边界（实现时再定）：
+- **C1 原型（2026-12-22，2026-12-23 A/B 负结果）**：已新增
+  `ReceiverWriteMode` 和独立单写者组件，默认仍为 C0；server 通过
+  `QSYNC_WRITE_MODE=c1` 启用，见 §3 C1。`cargo fmt --all -- --check`、
+  workspace clippy 和测试通过。50GE tmpfs 32 GiB A/B 回退
+  38.7%–46.7%，不进入默认路径、不优先继续调优；C1 保留为 opt-in
+  原型。
+- **C2 原型（2026-12-23）**：已新增 `ReceiverWriteMode::Direct` 和
+  同 inode 对齐直接 I/O 写路径，默认仍为 C0；server 通过
+  `QSYNC_WRITE_MODE=c2` 启用，见 §3 C2。fmt/clippy/workspace 测试通过
+  （215 测试）；NVMe/XFS A/B 提升 276.7%–291.5%，NVMe/ext4 提升
+  174.1%–198.1%，P1 不变；50GE tmpfs 自动回退 C0 且无可见退化；
+  XFS/ext4 `kill -9` 续传、SHA、无 sidecar 和 direct fd 通过。C2 保留
+  opt-in，默认化待决策。
+- 后续 C3 及写后端的内部接口边界（实现时再定）：
   - 接收端写后端枚举/组件，封装 `write_frame`、`sync_pending`、
     `finish_merge`/`cleanup`；`Receiver::prepare` 根据已有 `.part` 或
     `.qsync.part.shard.*` 识别续传模式；新传输初期仅对
@@ -302,6 +376,12 @@
 环境，应保留 C0 作为回退或作为显式选择，不基于单次测量修改默认值；
 实现落地时同步更新 `docs/v0.1-implementation-spec.md`（sidecar/恢复语义
 如有变化）、`docs/roadmap.md`、实验报告和 `AGENTS.md`。
+- **C2 原型验证状态（2026-12-23）**：已测 NVMe/XFS、NVMe/ext4 正收益，
+  P1 不变，50GE tmpfs 自动回退 C0 无可见退化，SHA/续传/清理通过；
+  但慢盘（历史单流 `O_DIRECT` 约 134 MB/s）或网络/虚拟文件系统接受
+  `O_DIRECT` 却更慢的风险尚未覆盖，当前仅以 `QSYNC_WRITE_MODE=c2`
+  显式启用，默认仍 `Buffered`。是否默认启用、改为显式 CLI 选项或
+  保留 opt-in，以及 C1/C3 去留待决策。
 
 ## 5. 待确认问题
 
@@ -310,13 +390,15 @@
   checkpoint `fdatasync` 中位 0.04 ms（XFS）/0.13 ms（ext4）；ext4
   支持直接 I/O；tmpfs 不支持；尾块非对齐直接写返回 `EINVAL`，两条
   回退均成功。
-- C2 的回退策略：tmpfs/不支持直接 I/O 的文件系统需回退 C0；旧慢盘上
-  `O_DIRECT` 可能明显慢于 buffered 的历史风险如何避免（显式选项、
-  文件系统能力判断或其它不引入运行时自动调参的方案），需在 Phase 1
-  前明确。
-- 尾块处理选择：buffered fd 回退 vs 对齐填充后 `ftruncate`（二者在
-  Phase 0 均校验通过）；以及每 worker 固定对齐帧缓冲的内存/拷贝实现，
-  必须保持内存有界。
+- **已由 50GE tmpfs A/B 回答（2026-12-23）**：C1 单写者/写合并相对
+  buffered 回退 38.7%–46.7%，不进入默认路径、不优先调优；C2 原型
+  验证结果见 §3 C2 与上条。
+- **已由 C2 原型回答（2026-12-23）**：`open` 返回
+  `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 时自动回退 C0，运行中 direct 写返回这些
+  错误时降级并用 buffered 重试；尾块等非 4096 对齐帧走 buffered fd；
+  每 worker 一个 1 MiB 对齐缓冲并计入 `direct_io_overhead`。原型通过
+  `QSYNC_WRITE_MODE=c2` 显式启用，未做慢盘运行时探测；旧慢盘/NFS 等
+  接受 `O_DIRECT` 却更慢的风险仍是默认化的待决事项。
 - 目标文件系统分布：生产环境是否以 XFS/Btrfs（可能有 reflink）为主，
   还是 ext4/网络文件系统占多数；这决定 C3 拷贝合并代价是否可接受。
 - 可接受的最大临时空间（是否允许无 reflink 时约 2× `file_size`）。
@@ -325,6 +407,6 @@
 
 ## 6. 相关文档
 
-- 实验证据：`experiments/reports/m9-hb-50ge.md` §7.3–§7.6。
+- 实验证据：`experiments/reports/m9-hb-50ge.md` §7.3–§7.9。
 - 恢复与 meta 语义：`docs/v0.1-implementation-spec.md` §8/§9。
 - 当前决策与暂不启动项：`docs/roadmap.md` §7、§10.5。

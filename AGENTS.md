@@ -326,10 +326,31 @@ buffered 回退/对齐填充+`ftruncate` 均通过。分片 S=8 buffered 写入�
 reflink/`copy_file_range` 近零成本，ext4/tmpfs 需真实拷贝和约 2×
 临时空间。Phase 0 判定 C2 优先进入 Phase 1 原型、C3 保留回退；
 随后实现 C1 单写者/写合并原型（默认仍 buffered，仅
-`QSYNC_WRITE_MODE=c1` 原型开关启用，C1 单测/loopback 通过，尚未做
-NVMe A/B）；C2/C3 尚未实现或修改默认值，待评审。raw 见
-`experiments/results/m9-write-path-phase0-20261222/`。
-协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
+`QSYNC_WRITE_MODE=c1` 原型开关启用，C1 单测/loopback 通过）。
+2026-12-23 在 50GE tmpfs 完成 32 GiB C1 A/B（P4/P8/P16/P32 正向 +
+REV P8，repeat 3；raw 见
+`experiments/results/m9-hb-50ge-c1-20261223/`）：全部 `rc=0`/size/SHA
+通过，但相对默认 buffered 回退 38.7%–46.7%，吞吐不随并行度扩展；
+判定 C1 不进入默认路径、不优先调优，保留 opt-in 原型。
+C2 同 inode 对齐 `O_DIRECT` 原型已实现（默认仍 buffered，仅
+`QSYNC_WRITE_MODE=c2` 启用）并完成 2026-12-23 验证：8 GiB loopback、
+warmup 1 + measured 3、run1 SHA，NVMe/XFS 的 P4/P8/P16 由
+1703.8/1822.4/1748.6 升至 6418.0/6962.7/6846.5 MiB/s
+（+276.7%/+282.0%/+291.5%），P1 1147.2→1150.6；同节点 NVMe/ext4
+由 1204.8/1223.2/1123.8 升至 3365.3/3353.1/3350.4 MiB/s
+（+179.3%/+174.1%/+198.1%）；接收端 sys CPU 大幅下降，server RSS
+增加约 parallel×1 MiB；XFS/ext4 `kill -9` 续传（跳过已提交 112/59
+chunks）、SHA、无 sidecar 和 direct fd 通过。50GE tmpfs 8 GiB 回归
+（FWD P4/P8/P16 + REV P8）自动回退 C0，与 buffered 差异
+-0.3%–+1.2%，无可见退化。判定 C2 原型在已测 NVMe 环境显著正收益且
+tmpfs 无可见回退，但慢盘/网络 FS 兼容未覆盖；默认仍 buffered，保留
+opt-in，默认化及 C1/C3 去留待决策（raw 见
+`experiments/results/m9-nvme-c2-20261223/`、
+`experiments/results/m9-nvme-c2-ext4-20261223/`、
+`experiments/results/m9-hb-50ge-c2-regress-20261223/`）。
+Phase 0 raw 见 `experiments/results/m9-write-path-phase0-20261222/`。
+协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过
+（215 测试）。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
 **50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后
 TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN，50GE WAN 正式
