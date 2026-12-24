@@ -33,9 +33,10 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
 - 常驻模式支持 `--transport tcp|quic|both`，默认 `tcp`。`quic` 只提供 QUIC
   数据面；`both` 每个会话同时提供 TCP 和 QUIC，供客户端探测选择。
 - `--quic-connections`、`--quic-udp-buffer`（服务端）、`--port-range`、
-  `--idle-timeout`、checkpoint 参数都在常驻进程启动时固定。`quic`/`both`
-  且指定 `--port-range` 时，启动阶段校验端口数量不少于
-  `--quic-connections`。`--start` 会把这些参数完整转发给 detached 子进程。
+  `--idle-timeout`、`--tcp-socket-buffer`（接收侧）、checkpoint 参数都在
+  常驻进程启动时固定。`quic`/`both` 且指定 `--port-range` 时，启动阶段校验
+  端口数量不少于 `--quic-connections`。`--start` 会把这些参数完整转发给
+  detached 子进程。
 - `--start` 派生 detached 子进程（`setsid`，stdin/stdout/stderr 重定向到
   `/dev/null`），父进程轮询控制 socket 的 `ping` 就绪后打印
   `qsync server started: pid=... socket=...` 并退出；失败返回非零。日志由
@@ -55,6 +56,9 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
   侧参数以常驻进程启动时为准，send 传入非默认值会报配置错误（退出码 2）。
   `--parallel`、`--chunk-size`、`--overwrite`、`--blake3`、`--protocol`
   和 `--quic-udp-buffer`（发送端 UDP 缓冲预算）仍按会话生效。
+  `--tcp-socket-buffer` 在常驻模式下接收侧以 server 启动参数为准，`send
+  --server-socket --tcp-socket-buffer` 配置发送端 socket；需要两端同时生效时
+  分别在 server 启动和 send 时指定。
 
 ## 2. 控制 socket 与鉴权边界
 
@@ -79,7 +83,9 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
     错误只结束当前会话，server 继续服务。
   - 每次会话生成新 token，并按启动配置创建本会话数据面：
     - TCP：按启动参数 `--port-range` 绑定 TCP listener，启用
-      `SO_REUSEADDR`，`ready.tcp_port` 返回本会话端口；
+      `SO_REUSEADDR`，`ready.tcp_port` 返回本会话端口；若启动参数包含
+      `--tcp-socket-buffer SIZE`，在发送 `ready` 前对 listener 设置
+      `SO_SNDBUF`/`SO_RCVBUF`，accepted TCP socket 继承该设置；
     - QUIC：调用 `QuicServer::bind`，在 `--port-range` 内绑定
       `--quic-connections` 个 UDP socket，创建独立的 Tokio runtime、
       quinn endpoint 和新的自签证书，`ready.quic` 返回

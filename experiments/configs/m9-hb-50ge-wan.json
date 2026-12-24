@@ -1,0 +1,91 @@
+{
+  "description": "M9 high-bandwidth plan, 50GE WAN forward matrix over simulated netem (100/200 ms x 0.01/0.1/1% loss, 50gbit). Uses the persistent single-server multi-transfer path and 32 GiB cases. Host endpoints and runtime overrides are supplied locally so this file records no deployment details. Requires pfifo bond-slave leaf qdiscs, ring 1024, and preheating per the 2026-12-24 50GE WAN baseline; netem_limit 1000000 covers the 50GE BDP.",
+  "base_config": "m9-hb-50ge.json",
+  "netem_limit": 1000000,
+  "cases": [
+    {
+      "name": "HB50-WAN-FWD-D100-P001",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 100ms 0.01% loss 50gbit, 32 GiB default protocol matrix"
+    },
+    {
+      "name": "HB50-WAN-FWD-D100-P01",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 100ms 0.1% loss 50gbit, 32 GiB default protocol matrix"
+    },
+    {
+      "name": "HB50-WAN-FWD-D100-P1",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 100ms 1% loss 50gbit, 32 GiB default protocol matrix"
+    },
+    {
+      "name": "HB50-WAN-FWD-D200-P001",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 200ms 0.01% loss 50gbit, 32 GiB default protocol matrix"
+    },
+    {
+      "name": "HB50-WAN-FWD-D200-P01",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 200ms 0.1% loss 50gbit, 32 GiB default protocol matrix"
+    },
+    {
+      "name": "HB50-WAN-FWD-D200-P1",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "50GE WAN forward 200ms 1% loss 50gbit, 32 GiB default protocol matrix"
+    }
+  ]
+}

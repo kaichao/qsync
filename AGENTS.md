@@ -48,6 +48,11 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   由 `auto` 选 QUIC，不作为默认 TCP WAN 目标平台。Q4 仍需在目标内核和
   真实 WAN 路径复核。
 - 不做服务管理器、Web UI、自动并行度探测或运行时自适应调参。
+- 避免过度设计与面向单一环境的过度优化：优先通用传输工具的功能、正确性、
+  可移植性和跨环境收益。面向具体测试环境（特定 NIC/LAG/bond、存储、文件
+  系统、CPU/NUMA 拓扑或带宽）的调优、参数、脚本和实验只作为诊断与验证，
+  不作为通用实现前提或默认值；只有被 profiling/实验证明是通用瓶颈且跨环境
+  无明显回退的优化，才进入产品代码和默认路径。环境专项按需启动，不预先维护。
 - 默认每次 `qsync send` 通过 SSH 启动一次性 `qsync server --stdio`；可选常驻
   server（`--control-socket`/`--start`/`--stop`，`--transport tcp|quic|both`）
   通过权限 0600 本机 Unix socket 控制，`send --server-socket` 经 SSH
@@ -90,8 +95,9 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
 M6 发布闭环已完成：`v0.1.0` tag 触发 CI 构建并上传 GitHub Release，产物已
 通过 SHA-256 校验和真实跨机传输验证。
 v0.1.1 已完成最小进度行（百分比/速率/ETA）和 IPv4/IPv6 双栈数据监听。
-物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK、socket buffer 或
-Tokio 化。v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
+物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK 或 Tokio 化；TCP
+socket buffer 默认仍由 OS 自动调优，仅提供显式可选 `--tcp-socket-buffer`。
+v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
 
 M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象、
@@ -263,16 +269,51 @@ QUIC 扩展扫描 N=1/4/8/16 中位数 505.1/1695.4/2098.8/1916.1
 pinned iperf3 进程链路基线 5616.7 MiB/s（约 47.1 Gbps），qsync
 尚未用满 50GE；正向 P8 存在 LACP slave 偏斜（最忙 slave 20.3–24.2
 Gbps），P1 单连接与 P32 接收端扩展是后续 profiling 重点。50GE WAN
-仍未启动：接收端可行性诊断（2026-12-21）在源端口均衡流 + UDP GRO
+在 2026-12-21 仍未启动：接收端可行性诊断在源端口均衡流 + UDP GRO
 下取得无 netem 47.0Gbps（约 48.4Gbps wire）、0–0.002% 丢包基线；
 txdiag（2026-12-21）将发送侧突发丢包定位为 A bond slave 叶子
 `fq_codel` 的 CoDel AQM 丢弃（增大 limit/memory 无效，`target=50ms`/
 `interval=500ms` 或 `pfifo` 叶子可消除），A mlx5 TX 驱动无丢弃；
 剩余为 netem 0.01% 的 GSO 46 分段粒度丢包和 B 端 NIC
-`rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%）。50GE WAN
-正式矩阵暂不启动，待决定叶子配置、GSO 丢包语义和 B 端 PHY 丢包
-处理。未修改产品代码或默认值。详见 `experiments/reports/m9-hb-50ge.md`
-（配置 `m9-hb-50ge.json`，runner `run_m9_hb.py`）。
+`rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%）。2026-12-24
+完成 50GE WAN 6 条件仿真基线（`pfifo` leaf、ring 1024、预热；
+0.01%/0.1%/1% 条件下总丢包约为 netem 注入 + B 端约 0.003%–0.018%
+PHY 底噪，GSO 46 分段粒度 max gap 46/92/138），仿真基线可用；随后
+qsync 产品路径 1 GiB/32 GiB 烟测通过（32 GiB `auto` 选 TCP+BBR，
+`205.7 MiB/s`），正式前向矩阵启动后按计划于 2026-12-24 中止（完成
+18/18 warmup 和 20/54 measured，余下待优化后复测），partial raw 见
+`experiments/results/m9-hb-50ge-wan-formal-partial-20261224/`。单轮优化
+round 1/2（100ms/0.01%/50gbit、8 GiB 单次）确认默认 TCP socket buffer
+上限为主要限制：TCP P16/P32 为 398.0/772.9 MiB/s（P8 205.1），临时将
+两端 `tcp_wmem/tcp_rmem` 最大值升至 32 MiB 后 P8/P16 达
+1058.3/1835.1 MiB/s，QUIC N8 为 908.9 MiB/s；测试后 sysctl/bond/qdisc
+已恢复。随后实现通用可选 `--tcp-socket-buffer`（默认未设置、保持 OS 自动
+调优；显式请求 TCP 数据 socket 的 SO_SNDBUF/SO_RCVBUF，截断/失败告警，
+不修改 sysctl；仅影响 TCP，不计入 `--memory-limit`），一次性 server 由
+send 透传，常驻 server 接收侧由启动参数固定；默认参数/协议未变，
+fmt/clippy/218 项 workspace 测试及静态 musl 构建通过。随后用新二进制完成
+50GE WAN 产品路径 8 GiB 小覆盖（100/200ms × 0.01%/0.1%/1%，系统
+`tcp_wmem/tcp_rmem` 保持默认，P16+BUF32）：P16 为
+2086.8/1906.7/1423.1/1200.4/1066.8/778.5 MiB/s，较默认 TCP P8
+（205.1/190.7/131.0/97.3/86.6/57.5）提升约 10–13.5×；P8+BUF32 在
+0.01% 为 1458.2/741.2 MiB/s；全部 rc=0/size/SHA 通过（raw 见
+`m9-hb-50ge-wan-opt3-20261224/`、`...-opt4-20261224/`，报告
+§7.12–§7.14）。随后完成 QUIC 32 GiB 稳态 round 5（100ms/0.01%/50gbit、
+`parallel=32`、默认 chunk 8 MiB/inflight 1/UDP buffer 64 MiB）：N4/N8
+分别为 988.2/1110.0 MiB/s（传输段 33.160/29.520 s，全部 rc=0/size/SHA
+通过）；N8 相对 N4 仅 +12.3%、仍约 1 GiB/s 且扩展次线性，CPU 约
+3–3.8 核未饱和、UDP 错误 0（raw 见 `m9-hb-50ge-wan-opt5-20261224/`，
+报告 §7.15）。随后完成 QUIC `--inflight-chunks 2` round 6：N4
+977.6（持平）、N8 1346.9 MiB/s（相对 opt5 +21.3%，传输段
+24.328 s），仍约为每连接 32 MiB 窗口上限的 53%；N8 代价为 recv
+CPU 696.5%（约 7 核）、RSS 409.7 MiB、recv UDP rcvbuf 错误 2345
+（N4 24），全部 rc=0/size/SHA 通过（raw 见
+`m9-hb-50ge-wan-opt6-20261224/`，报告 §7.16）；下一步可选 N8
+inflight=4 或两端 UDP buffer 128 MiB 小探索，随后收敛 QUIC 调参。
+PHY 底噪作为环境限制单列，不继续做 NIC 专项调参。详见
+`experiments/reports/m9-hb-50ge.md` §7.10–§7.16
+（配置 `m9-hb-50ge.json`、`m9-hb-50ge-wan.json`，runner
+`run_m9_hb.py`）。
 
 50GE LAN 性能优化阶段完成（2026-12-22）：profiling、tmpfs 微基准、
 8/32 GiB 磁盘与 tmpfs 写路径、checkpoint 对照、本地存储评估和传输层
@@ -352,10 +393,13 @@ Phase 0 raw 见 `experiments/results/m9-write-path-phase0-20261222/`。
 协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过
 （215 测试）。
 详见 `experiments/reports/m9-hb-50ge.md` §7。
-**50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39 和优化后
-TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN，50GE WAN 正式
-矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，无 qsync WAN 结论），
-50GE NVMe 存储到存储矩阵未做（独立 NVMe 单机路径最小验证已完成）；
+**50GE 完整实验矩阵尚未完成**：仅完成 32 GiB LAN 基线 39/39、优化后
+TCP 流均衡子集（21+21 measured）、2026-12-24 WAN 6 条件仿真基线、
+qsync 1 GiB/32 GiB 烟测、8 GiB 产品路径小覆盖、QUIC 32 GiB 稳态探索和
+`--inflight-chunks 2` 探索；
+50GE WAN 正式矩阵已启动并按计划中止（保留
+20 行 measured partial raw，转入单轮优化探索），50GE NVMe 存储到存储
+矩阵未做（独立 NVMe 单机路径最小验证已完成）；
 50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动，当前优先通用写路径
 与提交流水线（见 `docs/roadmap.md` §10.5）。
 
@@ -405,11 +449,24 @@ M4/M5 已知限制：
   0–0.002% 丢包；txdiag 将发送侧突发丢包定位为 A bond slave 叶子
   `fq_codel` 的 CoDel AQM（bigfq 无效，`aqmoff`/`pfifo` 叶子可消除），
   逐项账目闭合；剩余为 netem 0.01% 的 GSO 46 分段粒度丢包和 B
-  `rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%）。50GE WAN
-  正式矩阵暂不启动；WAN 反向/老内核 CUBIC、10GE 扩展扫描（QUIC N=4/8、
-  TCP parallel=8/32）、200GE 和 50GE WAN qsync 矩阵未执行。50GE 初测
-  显示正向 TCP 受 LACP slave 偏斜、单连接约 1 GiB/s 和接收端扩展限制，
-  未达 50GE 线速；后续优化需先做接收端 profiling，不改默认值。
+  `rx_discards_phy`（0.014–0.019%，baseline 0.037–0.076%）。2026-12-24
+  完成 50GE WAN 仿真 6 条件基线（`pfifo` leaf、ring 1024、预热；
+  100/200ms × 0.01%/0.1%/1% 均可运行，总丢包约为 netem 注入 + B 端
+  约 0.003%–0.018% PHY 底噪，max gap 46/92/138，残差 0 到 -184 段）；
+  PHY 底噪和 GSO 粒度作为环境限制单列，不继续做 NIC 专项调参；qsync
+  产品路径 1 GiB/32 GiB 烟测通过（32 GiB `auto` 选 TCP+BBR，
+  `205.7 MiB/s`），正式前向矩阵已启动并按计划中止（`m9-hb-50ge-wan.json`，
+  保留 20 行 measured partial raw，转入单轮优化探索）；随后完成 8 GiB
+  TCP `--tcp-socket-buffer 32MiB` 小覆盖（P16 100ms/0.01% 2086.8
+  MiB/s）和 QUIC 32 GiB 稳态探索（N4/N8 988.2/1110.0 MiB/s，N8
+  相对 N4 仅 +12.3%、次线性）；`--inflight-chunks 2` 使 N8
+  升至 1346.9 MiB/s（+21.3%），但 N8 接收端 CPU 约 7 核、RSS 约
+  410 MiB、UDP rcvbuf 错误 2345。WAN 反向/老内核
+  CUBIC、10GE 扩展扫描（QUIC N=4/8、TCP
+  parallel=8/32）、200GE 和 50GE WAN 正式结果未完成。50GE 初测显示
+  正向 TCP 受 LACP slave 偏斜、单连接
+  约 1 GiB/s 和接收端扩展限制，未达 50GE 线速；后续优化需先做接收端
+  profiling，不改默认值。
   2026-12-22 已完成 50GE LAN profiling、mmap 写路径实验（随后因普通
   磁盘回退移除，恢复 pwrite）、磁盘/tmpfs 和 checkpoint 对照及 bond
   自适应流均衡（均衡后 P16 中位 5234.2 MiB/s、REV-P8 +26.4%，slave

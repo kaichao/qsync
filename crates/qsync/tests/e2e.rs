@@ -588,6 +588,41 @@ fn real_binary_transfers_over_loopback_with_fake_ssh() {
 }
 
 #[test]
+fn real_binary_transfers_with_tcp_socket_buffer() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 3 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--tcp-socket-buffer", "1MiB", "--verbose"],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    assert!(
+        stderr.contains("TCP socket buffer"),
+        "expected TCP socket buffer log, stderr={stderr}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_binary_auto_transfers_over_loopback_with_fake_ssh() {
     let dir = temp_dir();
     let source = dir.join("source.bin");
@@ -2025,7 +2060,11 @@ fn persistent_server_serves_sequential_transfers_and_resumes() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let range = format!("{port}-{port}");
-    let mut server = ForegroundServer::start(&dir, &socket, &["--port-range", &range]);
+    let mut server = ForegroundServer::start(
+        &dir,
+        &socket,
+        &["--port-range", &range, "--tcp-socket-buffer", "1MiB"],
+    );
     assert_eq!(
         fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
@@ -2040,7 +2079,7 @@ fn persistent_server_serves_sequential_transfers_and_resumes() {
         &source_one,
         &format!("fake@127.0.0.1:{}", dest_one.display()),
         &fake_ssh,
-        &["--server-socket", socket_arg],
+        &["--server-socket", socket_arg, "--tcp-socket-buffer", "1MiB"],
     )
     .output()
     .unwrap();
@@ -2069,7 +2108,7 @@ fn persistent_server_serves_sequential_transfers_and_resumes() {
         &source_two,
         &format!("fake@127.0.0.1:{}", dest_two.display()),
         &fake_ssh,
-        &["--server-socket", socket_arg],
+        &["--server-socket", socket_arg, "--tcp-socket-buffer", "1MiB"],
     )
     .output()
     .unwrap();

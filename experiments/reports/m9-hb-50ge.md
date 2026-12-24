@@ -1,6 +1,6 @@
 # M9 高带宽 50GE 基线报告（常驻单 server 多连接路径）
 
-日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）；C1 单写者/写合并原型 50GE tmpfs A/B 补充 2026-12-23（UTC）；C2 同 inode 对齐 O_DIRECT 原型 NVMe XFS/ext4 A/B 与 50GE tmpfs 回退回归补充 2026-12-23（UTC）
+日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）；C1 单写者/写合并原型 50GE tmpfs A/B 补充 2026-12-23（UTC）；C2 同 inode 对齐 O_DIRECT 原型 NVMe XFS/ext4 A/B 与 50GE tmpfs 回退回归补充 2026-12-23（UTC）；50GE WAN 仿真基线（leaf/PHY 诊断与 6 条件）补充 2026-12-24（UTC）；50GE WAN qsync 产品路径烟测补充 2026-12-24（UTC）；50GE WAN 正式矩阵部分结果、单轮优化探索、TCP socket buffer 选项实现与产品路径小覆盖补充 2026-12-24（UTC）；50GE WAN QUIC 32 GiB 稳态探索（round 5）与 inflight=2 探索（round 6）补充 2026-12-24（UTC）
 状态：50GE LAN 基线阶段完成，50GE 完整实验矩阵尚未完成；使用常驻单
 server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据；netem
 可行性 v2、接收端可行性诊断与 netem v3、发送侧突发丢包定位（2026-12-21）
@@ -10,10 +10,27 @@ server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据�
 `limit`/`memory_limit` 无效，放宽/关闭 CoDel 或改 `pfifo` 叶子可消除），
 剩余为 netem 自身 0.01% 的 GSO 粒度丢包和接收端 NIC `rx_discards_phy`
 （约 0.014–0.019%，无 netem 的 baseline 也有 0.037–0.076%）；50GE WAN
-正式矩阵仍未启动。50GE 完整矩阵中仅完成 32 GiB LAN 基线 39/39 和优化后
+正式矩阵随后于 2026-12-24 启动，并按计划中止（保留 20 行 measured
+partial raw，见 §7.12）。2026-12-24 完成 50GE WAN 仿真基线（§7.10）：`pfifo`
+leaf 消除 A 端 AQM 丢弃、ring 保持 1024、预热后无 netem baseline 为
+0/0/164 帧；`100/200ms × 0.01%/0.1%/1%` 6 条件诊断全部可运行，
+总丢包约为 netem 注入 + B 端约 0.003%–0.018% PHY 底噪，GSO 46 分段
+粒度（max gap 46/92/138）已量化。2026-12-24 随后完成 qsync 产品路径
+50GE WAN 烟测（§7.11）：1 GiB 与 32 GiB 在 100ms + 0.01% 条件下均
+`rc=0`、size/SHA 通过，`auto` 选择 TCP+BBR，32 GiB 为 `205.7 MiB/s`；
+已启动 6 条件 × `tcp`/`quic`/`auto` × 32 GiB 正式矩阵，已按计划中止
+（保留 18/18 warmup 和 20/54 measured partial raw，见 §7.12），转入单轮
+优化探索；round 1/2 确认默认 TCP socket buffer 上限是主要限制，详见
+§7.12；随后实现可选 `--tcp-socket-buffer` 选项（默认未启用，§7.13）
+并完成 6 条件 8 GiB 产品路径小覆盖（§7.14：100ms/0.01% P16 2086.8
+MiB/s、200ms/0.01% P16 1200.4 MiB/s）；随后完成 QUIC 32 GiB 稳态探索
+（§7.15：N4 988.2、N8 1110.0 MiB/s，N8 相对 N4 仅 +12.3%，仍约
+1 GiB/s 且扩展次线性）；round 6（§7.16）用 `--inflight-chunks 2`
+验证后 N4 977.6（持平）、N8 1346.9 MiB/s（+21.3%），但 N8 接收端
+CPU 升至约 7 核、RSS 约 410 MiB、UDP rcvbuf 错误 2345。50GE 完整矩阵中仅完成 32 GiB LAN 基线 39/39 和优化后
 TCP 流均衡子集（21+21 measured），优化后未重跑完整 LAN（QUIC/`auto`/
-反向/扩展扫描），也未做 50GE WAN 正式矩阵和 NVMe 存储到存储测试；后续
-分析暂缓。
+反向/扩展扫描），尚未完成 50GE WAN 正式矩阵和 NVMe 存储到存储测试；
+后续分析暂缓。
 2026-12-22 的 LAN 性能阶段完成 profiling、tmpfs 微基准、mmap 写路径实验、
 ext4/tmpfs 与 checkpoint 对照、本地存储评估和传输层自适应 bond 流均衡：
 接收端 mmap 写预分配 `.part` 消除同 inode pwrite 争用（该写路径因普通
@@ -69,6 +86,8 @@ opt-in 原型。随后完成 C2 同 inode 对齐 `O_DIRECT` 原型（仅
   - 写路径 C2 NVMe A/B（XFS/ext4）：`experiments/results/m9-nvme-c2-20261223/`、
     `experiments/results/m9-nvme-c2-ext4-20261223/`
   - 写路径 C2 50GE tmpfs 回退回归：`experiments/results/m9-hb-50ge-c2-regress-20261223/`
+  - 50GE WAN 仿真基线（leaf/PHY 诊断 + 6 条件）：`experiments/results/m9-hb-50ge-wan-sim-20261224/`
+  - 50GE WAN qsync 产品路径烟测：`experiments/results/m9-hb-50ge-wan-smoke-20261224/`
 - **二进制**：HEAD `5cd8678` 静态 musl（qsync 0.3.0），两端一致，SHA-256
   `a018e9492faf99ded22fb16a3f137d64eddb311959244b468f9b02c73dc87ab0`
 - **源文件 / 目标**：32 GiB 非周期 `/dev/urandom` 随机数据；源、目标和
@@ -1180,14 +1199,348 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   `experiments/results/m9-nvme-c2-ext4-20261223/` 和
   `experiments/results/m9-hb-50ge-c2-regress-20261223/`。
 
+### 7.10 50GE WAN 仿真基线与 6 条件诊断（2026-12-24）
+
+- **目的**：在 qsync 产品路径 50GE WAN 烟测前，确认 netem/GSO 仿真可用性、
+  发送端 leaf qdisc、B 端 PHY 丢包和 6 个目标条件，并量化环境限制。
+  本阶段只使用 UDP GSO 诊断收发器（源端口均衡 + UDP GRO），不是 qsync。
+- **方法**：50GE 两节点 2×25G `bond0`，测试期 `layer3+4`、结束恢复
+  `layer2`；P32，目标 payload 约 47Gbps（约 48.4Gbps wire），发送 8s/
+  接收 14s，进程绑定 CPU 32–47；netem 挂 A 端 `bond0` egress：
+  `delay + loss + limit 1000000 + rate 50gbit`（无 rate 对照除外）。
+  发送端 slave 叶子 qdisc 可临时在 `fq_codel` 默认、`aqmoff`
+  （`target=50ms`/`interval=500ms`）和 `pfifo` 间切换，结束恢复默认；
+  B 端 ring 保持 1024，仅在对照试例临时改 8192。raw 见
+  `experiments/results/m9-hb-50ge-wan-sim-20261224/`。
+- **leaf/PHY 诊断**：
+  - 默认 `fq_codel` leaf 在 `delay 100ms + loss 0.01% + rate 50gbit`
+    下仍有 A 端 AQM 丢弃 90 skb（约 4140 分段）；`aqmoff` 和 `pfifo`
+    叶子丢弃均为 0，接收端侧账目分别闭合到 B PHY 丢弃。
+  - 无 netem baseline 中 B 端 ring 8192 造成 5.8062% 丢包
+    （PHY 丢弃 1,949,268 帧、pause 29684），恢复 1024 后为
+    0/0/164 帧；ring 保持默认 1024。
+  - 预热必要：冷启动首轮 baseline 为 4311–71717 帧 PHY 丢弃
+    （0.037%–0.214%）；预热后无 netem baseline 为 0/0/164 帧。
+  - 稳定试例中 B 端仍有约 633–6396 帧（随条件/时序波动）的
+    `rx_discards_phy`，主机侧 `rx_drop`、`rx_out_of_buffer`、UDP
+    `RcvbufErrors` 均为 0，与 `rx_buffer_passed_thres_phy`、pause 帧
+    相关；归因于该 NIC 接收突发底噪，不作为 qsync 问题或继续做环境
+    专项调参。
+- **6 条件仿真基线**：固定 `pfifo` leaf、ring 1024，1 轮预热 + 两轮
+  `100/200ms × 0.01%/0.1%/1%`（每轮含 `rate 50gbit`），共 13/13
+  成功；结果如下（总丢包为发送分段减接收分段，PHY 为 B 端
+  `rx_discards_phy` 帧数）：
+
+| 条件 | 总丢包 r1 / r2 | netem drop skb r1/r2 | B PHY r1/r2 | 接收 Gbps r1/r2 | max gap |
+|---|---:|---:|---:|---:|---:|
+| 100ms, 0.01% | 0.0224% / 0.0224% | 74 / 79 | 4113 / 3887 | 46.990 / 46.990 | 46 |
+| 100ms, 0.1% | 0.1011% / 0.1005% | 704 / 708 | 1552 / 1180 | 46.953 / 46.953 | 92 / 46 |
+| 100ms, 1% | 0.9867% / 1.0320% | 7167 / 7510 | 1758 / 1059 | 46.537 / 46.516 | 138 |
+| 200ms, 0.01% | 0.0159% / 0.0197% | 79 / 67 | 1714 / 3522 | 46.993 / 46.991 | 46 |
+| 200ms, 0.1% | 0.1137% / 0.1094% | 778 / 746 | 2490 / 2397 | 46.947 / 46.949 | 92 |
+| 200ms, 1% | 0.9913% / 1.0002% | 7171 / 7169 | 2963 / 6094 | 46.535 / 46.531 | 138 / 92 |
+
+  - 丢包账目：`总丢失 ≈ netem drop skb × 46 + A leaf drop × 46 + B PHY`，
+    A leaf drop 全部为 0，残差 0 到 -184 分段（≤4 个 GSO skb）；预热
+    试例总丢包 0.0629%（PHY 17775），不计入正式条件。
+  - 0.01% 条件受 B PHY 底噪影响最大，总丢包约 0.0159%–0.0224%；
+    0.1% 条件约 0.1005%–0.1137%；1% 条件约 0.9867%–1.0320%。所有
+    条件主机侧 `rx_drop`、`rx_out_of_buffer`、B UDP 错误为 0。
+  - GSO 粒度：netem 按约 64KB GSO skb（46×1400B 分段）丢包，max gap
+    随注入丢包率为 46/92/138（1–3 个 GSO skb），不是逐 MTU 独立丢包。
+- **结论**：50GE WAN 仿真 6 条件诊断基线可用，`pfifo` leaf + ring 1024 +
+  预热作为固定配置；结果必须在报告中标注 B 端 PHY 环境底噪和 netem
+  GSO 粒度。属于具体环境问题，不继续做 NIC 专项调参。下一步做 qsync
+  产品路径的 50GE WAN 烟测（先 TCP/`auto` 默认参数、单个条件），正式
+  WAN 矩阵仍未启动，目前没有 50GE WAN qsync 性能结论。raw 见
+  `experiments/results/m9-hb-50ge-wan-sim-20261224/`。
+
+### 7.11 50GE WAN qsync 产品路径烟测（2026-12-24）
+
+- **目的**：验证 50GE WAN 仿真固定配置下 qsync 产品路径（常驻 `both`
+  server、`--protocol auto`、TCP 默认 `parallel=8`）的连通性、数据正确性、
+  qdisc/bond 恢复和 32 GiB 默认参数基线，为正式矩阵做准备。
+- **方法**：静态 musl qsync 0.3.0（SHA-256 `d3fc59a3...6c189`，两端
+  一致）；A→B 正向，`delay 100ms`、`loss 0.01%`、`rate 50gbit`、
+  `limit 1000000`，测试期 `xmit_hash_policy=layer3+4`，A 端 slave 叶子
+  临时使用 `pfifo limit 1000000`，ring 保持 1024，进程绑定 CPU 32–47；
+  未设置 `QSYNC_WRITE_MODE`（默认 buffered）。先跑 1 GiB 功能烟测，
+  通过后跑 32 GiB（无额外独立 warm-up）。raw 见
+  `experiments/results/m9-hb-50ge-wan-smoke-20261224/`。
+- **结果**：
+
+| 用例 | 大小 | selected | wall | 吞吐 | rc / size / SHA | CPU（发送/接收） | RSS（发送/接收） |
+|---|---:|---|---:|---:|---|---|---:|
+| HB50-WAN-SMOKE-1G | 1024 MiB | Tcp+BBR | 7.689 s | 181.0 MiB/s | 0 / true / true | 12.7% / 16.7% | 10.8 / 12.2 MiB |
+| HB50-WAN-SMOKE-32G | 32768 MiB | Tcp+BBR | 168.472 s | 205.7 MiB/s | 0 / true / true | 15.8% / 25.4% | 10.9 / 12.9 MiB |
+
+  - 1 GiB：sender/recv UDP 错误、`rx_drop`、`tx_drop` 均为 0。
+  - 32 GiB：两 slave 发送量 `17.946/17.982 GB`（约 50/50），`rx_drop`/
+    `tx_drop` 为 0；接收端出现 `udp_in_datagrams=743`、
+    `udp_rcvbuf_errors=33`（TCP 路径不受影响，作为观察项记录）。
+  - 测试后 `overall.log` 记录 leaf qdisc 恢复默认 `mq/fq_codel`（rc=0），
+    两端 bond `xmit_hash_policy` 恢复 `layer2`，ring 保持 1024，无残留
+    qsync 进程；烟测自建 `/dev/shm` 目录已清理。
+- **结论**：50GE WAN 仿真下 qsync 产品路径功能与 32 GiB 默认参数基线
+  通过，`auto` 在可用 BBR 的新内核发送端选择 TCP+BBR。随后启动
+  `experiments/configs/m9-hb-50ge-wan.json` 定义的正式前向矩阵（6 条件 ×
+  `tcp`/`quic`/`auto` × warmup 1 + measured 3，32 GiB，固定 `pfifo`
+  leaf、ring 1024、`limit 1000000`）；该矩阵于 2026-12-24T04:25Z 按计划
+  中止，完成 18/18 warmup 和 20/54 measured，保留 partial raw 并转入
+  单轮优化探索（§7.12）。runner 新增可选 `netem_limit` 配置项（默认仍
+  100000，不改变既有实验）。本阶段不修改产品代码或默认值。
+
+### 7.12 50GE WAN 正式矩阵部分结果与单轮优化探索（2026-12-24）
+
+- **目的**：不继续完整 3 轮正式矩阵，先用已有 run 1 数据定位瓶颈，再做
+  少量单轮小实验确认可优化点；本阶段为探索性结果，不作为完整 50GE WAN
+  正式结论。raw 见
+  `experiments/results/m9-hb-50ge-wan-formal-partial-20261224/`、
+  `...-opt1-20261224/`、`...-opt2-20261224/`。
+- **正式矩阵部分结果**：`m9-hb-50ge-wan.json` 于 2026-12-24T00:59:54Z
+  启动，原计划 18 warmup + 54 measured；04:25Z 按计划中止，完成 18/18
+  warmup 和 20/54 measured，全部 `rc=0`、`size_ok=true`、`sha_ok=true`。
+  run 1 六个条件（32 GiB，`parallel=8`，QUIC `connections=1`）如下，
+  单位 MiB/s；`auto` 在可用 BBR 的新内核发送端均选 TCP+BBR：
+
+  | 条件 | TCP | QUIC | `auto`（selected） |
+  |---|---:|---:|---|
+  | 100 ms / 0.01% | 205.1 | 253.5 | 206.0（Tcp） |
+  | 100 ms / 0.1% | 190.7 | 194.2 | 190.6（Tcp） |
+  | 100 ms / 1% | 131.0 | 149.7 | 132.3（Tcp） |
+  | 200 ms / 0.01% | 97.3 | 129.9 | 97.3（Tcp） |
+  | 200 ms / 0.1% | 86.6 | 100.2 | 86.7（Tcp） |
+  | 200 ms / 1% | 57.5 | 74.4 | 57.2（Tcp） |
+
+  run 2 仅完成 D100-P001 的 `tcp` 205.5、`quic` 255.5；中止时进行中的
+  `auto` run 2 未写入结果行。
+- **窗口瓶颈与基线判断**：各条件吞吐基本与有效在途窗口/RTT 成正比
+  （100 ms/0.01%：TCP 约 20.5 MiB、QUIC 约 25.4 MiB）；CPU 仅约
+  5–18%/7–27%，两 slave 发 tx_drop 为 0；与既有 10GE WAN 相同条件
+  TCP 203.4/97.4 MiB/s 基本一致，说明瓶颈不是 50GE 链路/NIC，而是
+  单连接窗口：节点默认 `tcp_wmem=4 MiB`、`tcp_rmem=6 MiB`，qsync
+  未显式设置 TCP `SO_SNDBUF/SO_RCVBUF`（自动调优受上述上限约束）；
+  QUIC 每连接窗口 32 MiB（与有效在途约 25 MiB 一致），且单 QUIC 连接
+  全部走一个 bond slave。
+- **单轮优化 round 1（100 ms / 0.01% / 50gbit，8 GiB，单次，无 warmup）**：
+  固定 A→B、常驻 `both` server、`pfifo` leaf/ring 1024/CPU 32–47，
+  沿用默认 sysctl 和产品二进制，结果（全部 `rc=0`/size/SHA 通过）：
+
+  | 候选 | MiB/s | wall s | sender/recv CPU % | slave tx share |
+  |---|---:|---:|---:|---|
+  | TCP P16 | 398.0 | 25.132 | 32.9 / 41.8 | 50.0% / 50.0% |
+  | TCP P32 | 772.9 | 17.128 | 55.0 / 65.7 | 46.9% / 53.1% |
+  | QUIC N2, parallel=32 | 486.0 | 19.679 | 180.9 / 168.8 | 0.0% / 100.0% |
+  | QUIC N4, parallel=32 | 777.7 | 13.519 | 360.4 / 279.1 | 23.8% / 76.2% |
+  | QUIC N8, parallel=32 | 908.9 | 12.439 | 568.8 / 295.9 | 74.6% / 25.4% |
+
+  观察：TCP P16/P32 相对默认 P8（205.1）为 1.94×/3.77×，接近线性；
+  UDP rcvbuf/sndbuf 错误、rx/tx drop 均为 0；RSS 最高约 271 MiB。
+  QUIC N2/N4/N8 相对 N1（253.5）为 1.92×/3.07×/3.59×，N4 后明显
+  次线性；CPU 未饱和（N8 sender 约 5.69 核、recv 约 2.96 核），
+  多连接在 bond 上分布偏斜（N2 全单 slave）。8 GiB 短跑中 QUIC N8
+  进度速率仍持续上升（约 362→970 MiB/s），且 `wall_s` 含建连/收尾
+  （TCP P32 传输段 10.599 s、wall 17.128 s），短跑可能低估稳态。
+- **单轮优化 round 2（TCP socket buffer 归因诊断）**：同一 100 ms/
+  0.01%/50gbit、8 GiB、复用 round 1 源文件；临时将 A/B
+  `tcp_wmem`/`tcp_rmem` 最大值调为 32 MiB（结束后恢复）：
+
+  | 候选 | MiB/s | wall s | sender/recv CPU % | slave tx share | 相对默认同 P |
+  |---|---:|---:|---:|---|---:|
+  | TCP P8 + BUF32 | 1058.3 | 11.425 | 80.3 / 88.2 | 49.8% / 50.2% | 5.16× |
+  | TCP P16 + BUF32 | 1835.1 | 9.133 | 136.5 / 142.9 | 50.0% / 50.0% | 4.61× |
+
+  两者 `rc=0`/size/SHA 通过，rx/tx drop 为 0，两 slave 约 50/50，
+  RSS 10.7–20.8 MiB；P16 传输段 4.464 s、wall 9.133 s。提高 TCP
+  自动调优上限显著解除吞吐限制（P8 205.1→1058.3、P16 398.0→1835.1），
+  且 TCP P16+BUF32 快于 QUIC N8（908.9）且 CPU 低得多，确认默认 TCP
+  socket buffer 上限是当前主要限制。
+- **结论与下一步**：50GE WAN 仿真中，默认参数下吞吐受有效窗口/RTT
+  限制而非 50GE 链路限制；提高 TCP 并行度或 socket buffer 均有效，
+  QUIC 多连接可提高吞吐但存在次线性、CPU 和 bond 分布偏斜。下一步
+  评估通用 TCP socket buffer 配置/受控显式设置的产品改动（不把测试机
+  sysctl 写死为默认），并做小覆盖确认（100/200 ms × 0.01%，再抽测
+  0.1%/1%）；QUIC 更长稳态和窗口可配置原型按后续结果决定。探索阶段
+  未修改产品代码或默认值；后续实现见 §7.13。
+
+### 7.13 通用 TCP socket buffer 选项实现（2026-12-24）
+
+- **设计复盘与取舍**：§7.12 证明默认 OS TCP 自动调优上限会限制高 BDP
+  路径吞吐；产品改动采用显式可选参数而非自动调参或默认开启，避免改变
+  低延时/LAN 场景行为和把测试机 sysctl 写死：
+  - `send` 和 `server` 新增 `--tcp-socket-buffer SIZE`；未设置时完全保持
+    OS 自动调优，不调用 socket buffer setsockopt。
+  - 显式指定时为每条 TCP 数据 socket 请求 `SO_SNDBUF`/`SO_RCVBUF`
+    （每 socket 请求值，不是总预算）；发送端在建立 TCP 数据 stream 后
+    配置；server 在发送 `ready` 前配置 TCP listener，Linux accepted
+    socket 继承该设置，使接收窗口缩放按请求值协商。
+  - 一次性 server 由 `send` 通过 `remote_command` 透传参数；常驻 server
+    的接收侧由 `server --tcp-socket-buffer` 启动参数固定，`send
+    --server-socket --tcp-socket-buffer` 配置发送侧；需要两端同时生效时
+    分别指定。控制协议保持 v3 不变。
+  - 内核可能翻倍或按 `net.core.rmem_max`/`wmem_max` 截断；helper 读取
+    实际生效值，`--verbose` 记录，低于预期或 setsockopt 失败时记录告警
+    并继续（不修改 sysctl）。仅影响 TCP 数据 socket，对 QUIC 无影响。
+  - 该参数为显式内核 socket 缓冲请求，不按 `--memory-limit` 动态计算/
+    不计入进程预算；文档说明每连接缓冲上限随 SIZE 和 `--parallel` 增长。
+- **实现位置**：`crates/qsync/src/tcp.rs`（helper 与 listener 继承单测）、
+  `cli.rs`（`SendArgs`/`ServerArgs` 字段与解析测试）、`client.rs`
+  （TCP 数据 stream 配置与参数透传）、`server.rs`（listener 配置）、
+  `persistent.rs`（`--start` 转发）、`ssh.rs`（远端命令构造与测试）、
+  `tests/e2e.rs`（一次性与常驻模式带参传输）。
+- **文档同步**：`docs/user-guide.md`、`docs/v0.1-implementation-spec.md`、
+  `docs/persistent-server.md`、`docs/roadmap.md`、`AGENTS.md`、
+  `docs/README.md` 已补充参数语义、内核上限/内存说明和常驻模式分工。
+- **本地验证**：`cargo fmt --all -- --check`、workspace clippy
+  （`-D warnings`）、workspace 测试 **218 项**全部通过（含新增 CLI 解析、
+  socket buffer helper/listener 继承、remote command 和一次性/常驻 e2e），
+  静态 musl release 构建通过；默认值、协议和 `auto` 策略未改变。
+- **后续验证**：已用静态 musl 二进制在 50GE WAN 仿真完成 6 条件 8 GiB
+  产品路径小覆盖（round 3/4，见 §7.14）；验证了不依赖测试机
+  `tcp_wmem/tcp_rmem` 调整的实际收益；QUIC 更长稳态/窗口原型按后续结果
+  决定。
+
+### 7.14 50GE WAN 产品路径 TCP socket buffer 小覆盖（2026-12-24）
+
+- **配置**：产品二进制 SHA-256
+  `24a7ba4accff21d01e9e1dffb231615dfca8a8608804e21a91272885529abe77`
+  （含 `--tcp-socket-buffer`）；A→B 正向、常驻 `both` server（启动参数
+  `--tcp-socket-buffer 32MiB`）与 `send`（`--tcp-socket-buffer 32MiB`）
+  两端生效；`100/200 ms × 0.01%/0.1%/1%`、`rate 50gbit`、`limit 1000000`、
+  `pfifo` leaf、ring 1024、bond `layer3+4`、CPU 32–47；8 GiB 随机源文件、
+  单次 measured、无 warmup；系统 `tcp_wmem/tcp_rmem` 保持默认 4/6 MiB，
+  runner 仅准备/恢复 `net.core.rmem_max/wmem_max=256 MiB`。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt3-20261224/`、
+  `...-opt4-20261224/`。
+- **结果（MiB/s；全部 `rc=0`、`size_ok=true`、`sha_ok=true`）**：
+
+  | 条件 | 默认 TCP P8（正式 run 1） | 产品 P8+BUF32 | 产品 P16+BUF32 | P16/默认 |
+  |---|---:|---:|---:|---:|
+  | 100 ms / 0.01% | 205.1 | 1458.2 | 2086.8 | 10.17× |
+  | 100 ms / 0.1% | 190.7 | — | 1906.7 | 10.00× |
+  | 100 ms / 1% | 131.0 | — | 1423.1 | 10.86× |
+  | 200 ms / 0.01% | 97.3 | 741.2 | 1200.4 | 12.34× |
+  | 200 ms / 0.1% | 86.6 | — | 1066.8 | 12.32× |
+  | 200 ms / 1% | 57.5 | — | 778.5 | 13.54× |
+
+- **观察**：
+  - 未修改系统 `tcp_wmem/tcp_rmem` 即取得 7.1–13.5× 提升，确认产品选项
+    直接解决了默认自动调优上限；100ms 显式请求 32 MiB（内核翻倍为
+    64 MiB 有效）高于 round 2 sysctl 32 MiB 诊断值（P8 1058.3、
+    P16 1835.1 MiB/s）。
+  - CPU 仍低（sender 61.7–165.4%，recv 61.3–249.7%）；RSS 10.5–15.3 /
+    12.6–21.8 MiB；UDP rcvbuf/sndbuf 错误与 sender_tx_drop 均为 0。
+  - slave 占比多在约 46/54–58/42 范围，200ms P8 为 62.5/37.5、
+    P16 为 38.1/61.9；D100-P01 `recv_rx_drop=6239`（其余 run 为 0），
+    SHA 通过，作为环境/rx 观察项记录。
+  - 200ms 显著低于 100ms（窗口/RTT 及 8 GiB 短跑 ramp）；`wall_s` 含
+    建连/收尾（如 P16 100ms 100/0.01% 传输段 3.926 s、wall 8.557 s；
+    200ms 200/0.01% 6.824 s / 13.901 s）。本结果是小覆盖/探索性验证，
+    不是完整 3 轮正式矩阵结论；后续可在稳态长跑、默认策略和全量覆盖中
+    继续确认。
+
+### 7.15 50GE WAN QUIC 32 GiB 稳态探索（2026-12-24）
+
+- **目的**：round 1 的 QUIC N4/N8 仅做 8 GiB 短跑且进度速率仍在上升，
+  用 32 GiB 单次稳态确认多连接 QUIC 的持续吞吐及随连接数扩展性。
+- **配置**：产品二进制同 round 3/4（含 `--tcp-socket-buffer`，QUIC 代码
+  未改，SHA-256
+  `24a7ba4accff21d01e9e1dffb231615dfca8a8608804e21a91272885529abe77`）；
+  A→B 正向、常驻 `both` server，`100 ms / 0.01% / 50gbit`
+  （`limit 1000000`），`parallel=32`、QUIC N4/N8，默认 chunk 8 MiB、
+  inflight 1、UDP buffer 总预算 64 MiB；32 GiB 随机源文件，单次
+  measured、无 warmup；`pfifo` leaf、ring 1024、bond `layer3+4`、
+  CPU 32–47；系统 `tcp_wmem/tcp_rmem` 保持默认，runner 仅准备/恢复
+  `net.core.rmem_max/wmem_max=256 MiB`。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt5-20261224/`。
+- **结果**（全部 `rc=0`、`size_ok=true`、`sha_ok=true`）：
+
+  | case | N | MiB/s | 传输段 s | wall s | sender/recv CPU % | slave tx share | RSS MiB | UDP rcvbuf/sndbuf err |
+  |---|---:|---:|---:|---:|---:|---|---:|---:|
+  | OPT5-D100-P001-QUIC-N4 | 4 | 988.2 | 33.160 | 41.897 | 298.0 / 310.8 | 50.0 / 50.0 | 215.0 / 134.8 | 0 / 0 |
+  | OPT5-D100-P001-QUIC-N8 | 8 | 1110.0 | 29.520 | 38.774 | 375.7 / 336.9 | 62.6 / 37.4 | 289.3 / 138.0 | 0 / 0 |
+
+- **观察**：
+  - 32 GiB 稳态 N4/N8 为 988.2/1110.0 MiB/s，比 round 1 同配置 8 GiB
+    短跑（777.7/908.9）高 27.1%/22.1%，确认 8 GiB 受建连/ramp 影响，
+    但稳态仍仅约 1 GiB/s；进度日志中 N4 约 976–1035、N8 约
+    1118–1173 MiB/s，非收尾瞬时值。
+  - N8 相对 N4 仅 +12.3%，扩展明显次线性；相对正式矩阵默认 N1 32 GiB
+    （253.5）为 3.90×/4.38×。两端 CPU 约 3–3.8 核、UDP
+    rcvbuf/sndbuf 错误与 rx/tx drop 为 0；N4 slave 50/50，N8 为
+    62.6/37.4，但总吞吐约 9 Gbps，距离单 slave 25GE 上限很远。
+  - 与 8 GiB 产品 TCP P16+BUF32 的 2086.8 MiB/s 相比，QUIC N8 稳态约
+    53%，且 CPU 更高；两者文件长度/传输不同，仅作量级对照。
+  - 当前 QUIC 默认每 stream `inflight=1`：`sender_worker` 发送完一个
+    8 MiB chunk 后等待 `ACK_COMMIT` 才取下一 chunk，无法隐藏 commit/ACK
+    往返；N4/N8 均固定 32 streams，N8 每连接 stream 更少也可能是次线性
+    来源。现有 `--inflight-chunks` 即可在不改产品代码下验证该假设：
+    下一轮优先做 `100ms/0.01%/50gbit`、32 GiB、`parallel=32`、N4/N8、
+    `--inflight-chunks 2` 单次探索；若仍平台化，再评估 N16、较大
+    `--quic-udp-buffer` 或窗口可配置原型。默认值暂不修改。
+- **raw**：`experiments/results/m9-hb-50ge-wan-opt5-20261224/`（2 行
+  measured、逐 run 日志/metrics、`raw_notes.md`）。
+
+### 7.16 50GE WAN QUIC inflight=2 探索（2026-12-24）
+
+- **目的**：round 5 显示 32 GiB 稳态 QUIC N4/N8 约 0.99–1.11 GiB/s
+  且 N8 相对 N4 仅 +12.3%；用现有 `--inflight-chunks 2` 验证每 stream
+  默认 `inflight=1` 等待 `ACK_COMMIT` 的影响，不改产品代码。
+- **配置**：产品二进制同 round 3–5（SHA-256
+  `24a7ba4accff21d01e9e1dffb231615dfca8a8608804e21a91272885529abe77`）；
+  A→B 正向、常驻 `both` server，`100 ms / 0.01% / 50gbit`
+  （`limit 1000000`），`parallel=32`、QUIC N4/N8、
+  `--inflight-chunks 2`，默认 chunk 8 MiB、UDP buffer 总预算 64 MiB；
+  32 GiB 随机源文件，单次 measured、无 warmup；`pfifo` leaf、ring 1024、
+  bond `layer3+4`、CPU 32–47；系统 `tcp_wmem/tcp_rmem` 保持默认，runner
+  仅准备/恢复 `net.core.rmem_max/wmem_max=256 MiB`。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt6-20261224/`。
+- **结果**（全部 `rc=0`、`size_ok=true`、`sha_ok=true`）：
+
+  | case | N | MiB/s | 传输段 s | wall s | sender/recv CPU % | slave tx share | RSS MiB | UDP rcvbuf/sndbuf err |
+  |---|---:|---:|---:|---:|---:|---|---:|---:|
+  | OPT6-D100-P001-QUIC-N4-I2 | 4 | 977.6 | 33.517 | 42.163 | 290.4 / 320.0 | 25.3 / 74.7 | 224.0 / 141.6 | 24 / 0 |
+  | OPT6-D100-P001-QUIC-N8-I2 | 8 | 1346.9 | 24.328 | 33.544 | 480.1 / 696.5 | 62.4 / 37.6 | 357.8 / 409.7 | 2345 / 0 |
+
+- **观察**：
+  - N4 inflight=2 为 977.6 MiB/s，与 opt5 的 988.2 基本持平（-1.1%，
+    噪声）；N8 为 1346.9 MiB/s，相对 opt5 1110.0 提高 **21.3%**
+    （传输段 29.520→24.328 s）。日志中 N4 约 921–1034、N8 约
+    1275–1425 MiB/s。
+  - 与窗口模型一致：N4 每连接 8 streams × 8 MiB = 64 MiB 需求，已超过
+    每连接 32 MiB 窗口，inflight=1 即可填窗；N8 每连接 4 streams ×
+    8 MiB = 32 MiB 需求刚好等于窗口，inflight=2 后需求增至 64 MiB，
+    可在等待 ACK 时继续发送。N8 仍约为窗口上限 2560 MiB/s
+    （8×32 MiB / 100 ms）的 53%，N4 约为 1280 MiB/s 上限的 76%。
+  - 代价明显：N8 sender CPU 375.7%→480.1%、recv CPU 336.9%→696.5%
+    （约 7 核），RSS 289.3/138.0→357.8/409.7 MiB；recv UDP rcvbuf
+    错误 0→2345（N4 为 24），sndbuf 错误与 rx/tx drop 为 0；N4
+    CPU/RSS 基本不变。N8 slave 62.4/37.6、N4 25.3/74.7（hash 随机性），
+    总吞吐约 11.3 Gbps，仍远低于单 slave 25GE 上限。
+  - N8 1346.9 约为 8 GiB TCP P16+BUF32（2086.8）的 64.5%，QUIC 仍
+    更慢且 CPU 显著更高。下一步可选小探索：N8 inflight=4 确认是否受
+    连接窗口/流控限制，或把两端 `--quic-udp-buffer` 提到 128 MiB
+    （runner 需为常驻 server 启动参数补透传）观察 rcvbuf 错误与吞吐；
+    随后收敛 QUIC 连接调参，转向稳态验证/正式矩阵或窗口实现评估。
+    默认值暂不修改。
+- **raw**：`experiments/results/m9-hb-50ge-wan-opt6-20261224/`（2 行
+  measured、逐 run 日志/metrics、`raw_notes.md`）。
+
 ## 8. 决策与后续
 
-- **50GE 完整实验矩阵状态（截至 2026-12-22）**：未完成。已完成 32 GiB LAN
-  基线 39/39 正式测量（TCP/QUIC/`auto`、双向和扩展扫描）及优化后 TCP
-  流均衡子集（baseline/balanced 各 21 measured + 5 warmup）；未在优化后
-  重跑完整 LAN 矩阵，50GE WAN 正式矩阵未启动（仅完成 netem v2/v3、
-  rxdiag 和 txdiag 可行性诊断，无 qsync WAN 结论），NVMe 存储到存储测试
-  因当前节点无本地 NVMe 未执行（独立 NVMe 节点单机路径最小验证见 §7.6）。
+- **50GE 完整实验矩阵状态（截至 2026-12-24）**：未完成。已完成 32 GiB
+  LAN 基线 39/39 正式测量（TCP/QUIC/`auto`、双向和扩展扫描）、优化后
+  TCP 流均衡子集（baseline/balanced 各 21 measured + 5 warmup）、
+  2026-12-24 WAN 仿真 6 条件基线和 qsync 1/32 GiB 烟测；50GE WAN 正式
+  矩阵已启动并按计划中止（完成 18/18 warmup 和 20/54 measured，保留
+  partial raw，见 §7.12），尚未给出完整 WAN 结论，已转入单轮优化探索；
+  已实现可选 `--tcp-socket-buffer`（§7.13）并完成 6 条件 8 GiB 产品路径
+  小覆盖（§7.14）；完成 QUIC 32 GiB 稳态探索（§7.15：N4/N8
+  988.2/1110.0 MiB/s，N8 相对 N4 仅 +12.3%，仍约 1 GiB/s、扩展次线性）；
+  round 6 的 `--inflight-chunks 2` 使 N8 升至 1346.9 MiB/s（+21.3%），
+  N4 977.6 持平，但 N8 接收端 CPU 约 7 核、RSS 约 410 MiB；未在优化后
+  重跑完整 LAN 矩阵，NVMe 存储到存储测试因
+  当前节点无本地 NVMe 未执行（独立 NVMe 节点单机路径最小验证见 §7.6）。
   后续分析暂缓。
 - **2026-12-22 接收端写路径 Phase 0 微基准**：在独立 NVMe 节点完成
   同 inode O_DIRECT、分片写入/`fdatasync` 与合并微基准（§7.7）。同 inode
@@ -1275,10 +1628,74 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   `aqmoff` target 50ms/interval 500ms 或 `pfifo` 叶子可消除），A
   mlx5 TX 驱动无丢弃；关闭 A 叶子 AQM 后剩余约 0.025–0.029% 为 netem
   0.01% 的 GSO 46 分段丢包 + B 端 NIC `rx_discards_phy`
-  （0.014–0.019%，baseline 0.037–0.076%）。因此仍不启动 50GE WAN
-  正式矩阵；下一步需决定是否采用 aqmoff/pfifo 叶子配置并单独定位 B
-  端 PHY 接收丢弃，同时确认 GSO 丢包语义是否可接受；否则考虑硬件
-  损伤仪或更高性能仿真。本报告不给出 50GE WAN qsync 结论。
+  （0.014–0.019%，baseline 0.037–0.076%）。2026-12-24 已补齐 50GE WAN
+  仿真基线（§7.10）并完成 qsync 产品路径烟测（§7.11），随后启动 6 条件
+  正式矩阵，但该矩阵按计划中止并保留 partial raw（§7.12）；本报告暂不
+  给出完整 50GE WAN 正式矩阵结论。
+- **2026-12-24 50GE WAN 仿真基线（leaf/PHY 诊断 + 6 条件）**：使用既有
+  UDP GSO 诊断收发器（非 qsync），完成 7 个 leaf 试例、9 个 PHY/ring
+  试例和 13 个 6 条件试例（§7.10）。`pfifo`/`aqmoff` 叶子丢弃为 0，
+  默认 `fq_codel` 有 AQM 丢弃；B 端 ring 8192 严重恶化、保持 1024；
+  预热后 baseline 为 0/0/164 帧；6 条件均可运行，总丢包约为 netem 注入
+  + B 端约 0.003%–0.018% PHY 底噪，残差 0 到 -184 分段，GSO 粒度
+  max gap 46/92/138。PHY 底噪和 GSO 粒度作为环境限制单列，不继续做
+  NIC 专项调参；下一步 qsync 产品路径 50GE WAN 烟测。raw 见
+  `experiments/results/m9-hb-50ge-wan-sim-20261224/`。
+- **2026-12-24 50GE WAN qsync 烟测与正式矩阵中止**：使用静态 musl
+  qsync 0.3.0 在同一 `100ms + 0.01% + 50gbit` 条件下完成 1 GiB 与
+  32 GiB 烟测（§7.11），均 `rc=0`、size/SHA 通过，`auto` 选择 TCP+BBR，
+  32 GiB 为 `205.7 MiB/s`、两 slave 约 50/50，测试后 qdisc/bond 恢复。
+  随后启动 `experiments/configs/m9-hb-50ge-wan.json` 正式前向矩阵（6 条件
+  × `tcp`/`quic`/`auto`，warmup 1 + measured 3，32 GiB，默认
+  `parallel=8`、`quic_connections=1`、常驻 `both` server）；矩阵于
+  2026-12-24T04:25Z 按计划中止，完成 18/18 warmup 和 20/54 measured，
+  partial raw 见
+  `experiments/results/m9-hb-50ge-wan-formal-partial-20261224/`，烟测
+  raw 见 `experiments/results/m9-hb-50ge-wan-smoke-20261224/`；转入单轮
+  优化探索（§7.12）。
+- **2026-12-24 50GE WAN 单轮优化探索 round 1/2**：在 `100ms/0.01%/
+  50gbit`、8 GiB 单次条件下，round 1 测得 TCP P16/P32 为 398.0/772.9
+  MiB/s（默认 P8 205.1，接近线性）、QUIC N2/N4/N8 为
+  486.0/777.7/908.9 MiB/s（N4 后次线性、bond 分布偏斜、UDP 错误 0）；
+  round 2 临时将两端 `tcp_wmem/tcp_rmem` 最大值提高到 32 MiB，TCP P8/
+  P16 提升至 1058.3/1835.1 MiB/s（约为默认同 P 的 5.16×/4.61×），
+  两 slave 50/50、CPU 低，确认默认 TCP socket buffer 上限为主要限制；
+  测试后 sysctl/bond/qdisc 全部恢复。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt1-20261224/`、
+  `...-opt2-20261224/`，详见 §7.12；随后实现可选
+  `--tcp-socket-buffer`（默认未启用），见 §7.13。
+- **2026-12-24 通用 TCP socket buffer 选项与 50GE WAN 产品路径小覆盖**：
+  实现 `--tcp-socket-buffer`（默认未启用，保持 OS 自动调优；一次性 server
+  由 send 透传，常驻 server 接收侧由启动参数固定；内核截断/失败告警；
+  218 项 workspace 测试、fmt/clippy、静态 musl 构建通过）；用新二进制在
+  `100/200ms × 0.01%/0.1%/1%`、8 GiB 单次、P16+BUF32 完成小覆盖：P16
+  为 2086.8/1906.7/1423.1/1200.4/1066.8/778.5 MiB/s（默认 P8 为
+  205.1/190.7/131.0/97.3/86.6/57.5），P8+BUF32 在 0.01% 为
+  1458.2/741.2 MiB/s；全部 rc=0/size/SHA 通过，系统
+  `tcp_wmem/tcp_rmem` 保持默认。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt3-20261224/`、
+  `...-opt4-20261224/`，详见 §7.13–§7.14。
+- **2026-12-24 50GE WAN QUIC 32 GiB 稳态探索（round 5）**：`100ms/
+  0.01%/50gbit`、32 GiB 单次，QUIC N4/N8（`parallel=32`，默认
+  chunk 8 MiB/inflight 1/UDP buffer 64 MiB）分别 988.2/1110.0 MiB/s
+  （传输段 33.160/29.520 s，全部 rc=0/size/SHA 通过）；N4 相对 8 GiB
+  短跑 +27.1%、N8 +22.1%，但 N8 相对 N4 仅 +12.3%，扩展次线性；CPU
+  约 3–3.8 核未饱和，UDP 错误 0，N4 slave 50/50、N8 62.6/37.4，总吞吐
+  约 9 Gbps 未接近 25G slave 上限。下一步优先用现有 `--inflight-chunks 2`
+  验证每 stream `inflight=1` 等待 ACK 的影响（N4/N8 32 GiB 单次），仍
+  平台化再评估 N16/UDP buffer/窗口原型；默认值不变。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt5-20261224/`，详见 §7.15。
+- **2026-12-24 50GE WAN QUIC inflight=2 探索（round 6）**：同条件、32 GiB
+  单次，N4/N8 加 `--inflight-chunks 2`：N4 977.6（与 opt5 988.2 持平）、
+  N8 1346.9 MiB/s（相对 opt5 1110.0 +21.3%，传输段 29.520→24.328 s），
+  全部 rc=0/size/SHA 通过。与每连接 32 MiB 窗口模型一致：N4 8 streams/
+  conn 已填窗，N8 4 streams/conn 在 inflight=2 后才填窗；N8 仍约为
+  窗口上限 2560 MiB/s 的 53%。代价是 N8 sender/recv CPU 480.1%/696.5%
+  （约 7 核 recv）、RSS 357.8/409.7 MiB、recv UDP rcvbuf 错误 2345
+  （N4 24）；slave N4 25.3/74.7、N8 62.4/37.6。下一步可选 N8 inflight=4
+  或两端 QUIC UDP buffer 128 MiB 小探索，随后收敛 QUIC 调参并转向稳态
+  验证/正式矩阵或窗口实现评估；默认值不变。raw 见
+  `experiments/results/m9-hb-50ge-wan-opt6-20261224/`，详见 §7.16。
 - **200GE 未启动**；10GE 扩展扫描（QUIC N=4/8、TCP parallel=8/32）仍待
   补做。
 - 相关入口：`experiments/configs/m9-hb-50ge.json`、
@@ -1372,6 +1789,80 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   恢复 `layer2`，`rmem_max/wmem_max` 恢复 `212992`，TCP CC 恢复
   `cubic`；自建 `/dev/shm/qsync-c2r` 及测试目录已清理（节点原有
   `/dev/shm` 文件保留），无残留 qsync 进程。
+- 2026-12-24 50GE WAN 仿真基线阶段：
+  `experiments/results/m9-hb-50ge-wan-sim-20261224/` 包含
+  `leaf_check/`（`results_leaf_check.json`、`run.log`、runner，7/7
+  `ok=true`）、`phy_probe/`（`results_phy_probe.json`、
+  `run_phy_probe.log`、runner，9/9 `ok=true`）、`sim_matrix/`
+  （`results_sim_matrix.json`、`run_sim_matrix.log`、runner，13/13
+  `ok=true`）、`tools/`（快照/汇总脚本和诊断收发器 C 源码）和
+  `raw_notes.md`；归档结果与远端本地校验一致。测试后 bond policy、
+  sysctl、qdisc/filter、B 端 ring 均恢复，无残留 `gsosend2`/`gsorecv3`
+  进程，节点原有 `/dev/shm` 文件未触碰。
+- 2026-12-24 50GE WAN qsync 烟测阶段：
+  `experiments/results/m9-hb-50ge-wan-smoke-20261224/` 包含 `out_1g/`、
+  `out_32g/`（`results.jsonl`、`results.csv`、`env.json`、`status.json`、
+  `logs/`）、`overall.log`、`overall-status.json`、`orchestrate.sh`、
+  `set_leaf_pfifo.py`、`config.json`、`run_m9_hb_wan.py`、`deploy_smoke.sh`
+  和 `raw_notes.md`；两阶段 `rc=0`、size/SHA 通过，结果文件与远端
+  SHA-256 一致；`overall.log` 记录 leaf 恢复默认 `mq/fq_codel`，两端
+  bond 恢复 `layer2`，ring 保持 1024，无残留 qsync 进程；烟测自建
+  `/dev/shm/m9-hb-50ge-wan-smoke` 已清理，节点原有 `/dev/shm` 文件保留。
+- 2026-12-24 50GE WAN 正式矩阵部分 raw：
+  `experiments/results/m9-hb-50ge-wan-formal-partial-20261224/` 包含
+  `out/`（`results.jsonl` 20 行、`results.csv`、`env.json`、`status.json`、
+  `logs/` 38 个 `.log` + 76 个 `.metrics`）、`overall.log`、
+  `overall-status.json`、`config.json`、`orchestrate.sh`、
+  `set_leaf_pfifo.py`、`run_m9_hb.py` 和 `raw_notes.md`；20 行 measured
+  全部 `rc=0`、`size_ok=true`、`sha_ok=true`，结果文件 SHA-256 与远端
+  一致；`overall.log` 记录 leaf 恢复默认 `mq/fq_codel`，复核 A/B bond
+  恢复 `layer2`、sysctl 恢复 `212992`/`cubic`、ring 1024、无残留进程；
+  中断时进行中的 D100-P001 `auto` run 2 未写入结果行。
+- 2026-12-24 单轮优化 round 1：`experiments/results/m9-hb-50ge-wan-opt1-20261224/`
+  包含 `out/`（5 行 measured、`env.json`、`status.json`、逐 run 日志和
+  metrics）、`overall.log`、`overall-status.json`、`config.json`、
+  `orchestrate.sh`、`set_leaf_pfifo.py`、`run_m9_hb.py` 和
+  `raw_notes.md`；5/5 `rc=0`/size/SHA 通过，结果文件与远端 SHA-256
+  一致；`overall.log` 记录 bond 恢复 `layer2`、leaf 恢复 `mq/fq_codel`。
+- 2026-12-24 单轮优化 round 2（TCP buffer 诊断）：
+  `experiments/results/m9-hb-50ge-wan-opt2-20261224/` 包含同结构 raw
+  （2 行 measured、逐 run 日志/metrics、`raw_notes.md`）；2/2
+  `rc=0`/size/SHA 通过；`overall.log` 记录两端 `tcp_wmem/tcp_rmem`
+  恢复默认、bond 恢复 `layer2`、leaf 恢复 `mq/fq_codel`，结果文件与
+  远端 SHA-256 一致。
+- 2026-12-24 单轮优化 round 3（产品路径 `--tcp-socket-buffer 32MiB`，
+  100/200ms × 0.01%）：
+  `experiments/results/m9-hb-50ge-wan-opt3-20261224/` 包含 `out/`（4 行
+  measured、逐 run 日志/metrics）、`overall.log`、`overall-status.json`、
+  `config.json`、`orchestrate.sh`、`set_leaf_pfifo.py`、`run_m9_hb.py`
+  和 `raw_notes.md`；4/4 `rc=0`/size/SHA 通过，结果文件与远端 SHA-256
+  一致；`overall.log` 记录 bond/leaf 恢复。
+- 2026-12-24 单轮优化 round 4（产品路径 `--tcp-socket-buffer 32MiB`，
+  100/200ms × 0.1%/1%）：
+  `experiments/results/m9-hb-50ge-wan-opt4-20261224/` 包含同结构 raw
+  （4 行 measured、逐 run 日志/metrics、`raw_notes.md`）；4/4
+  `rc=0`/size/SHA 通过；`overall.log` 记录 bond/leaf 恢复；结果文件与
+  远端 SHA-256 一致。
+- 2026-12-24 单轮优化 round 5（QUIC 32 GiB 稳态 N4/N8）：
+  `experiments/results/m9-hb-50ge-wan-opt5-20261224/` 包含 `out/`
+  （2 行 measured、逐 run 日志/metrics）、`overall.log`、
+  `overall-status.json`、`config.json`、`orchestrate.sh`、
+  `set_leaf_pfifo.py`、`run_m9_hb.py` 和 `raw_notes.md`；2/2
+  `rc=0`/size/SHA 通过，结果文件与远端 SHA-256 一致（`results.jsonl`
+  `809223fd...`）；`overall.log` 记录 bond 恢复 `layer2`、leaf 恢复
+  `mq/fq_codel`，复核 A/B sysctl 默认、TCP CC `cubic`、ring 1024、
+  无残留进程；自建 `/dev/shm/m9-hb-50ge-wan-opt5` 已清理，节点原有
+  `/dev/shm/testfile*` 保留。
+- 2026-12-24 单轮优化 round 6（QUIC inflight=2 N4/N8）：
+  `experiments/results/m9-hb-50ge-wan-opt6-20261224/` 包含 `out/`
+  （2 行 measured、逐 run 日志/metrics）、`overall.log`、
+  `overall-status.json`、`config.json`、`orchestrate.sh`、
+  `set_leaf_pfifo.py`、`run_m9_hb.py` 和 `raw_notes.md`；2/2
+  `rc=0`/size/SHA 通过，结果文件与远端 SHA-256 一致（`results.jsonl`
+  `51dee99e...`）；`overall.log` 记录 bond 恢复 `layer2`、leaf 恢复
+  `mq/fq_codel`，复核 A/B sysctl 默认、TCP CC `cubic`、ring 1024、
+  无残留进程；自建 `/dev/shm/m9-hb-50ge-wan-opt6` 已清理，节点原有
+  `/dev/shm/testfile*` 保留。
 - 测试后检查：两端 bond `xmit_hash_policy` 恢复 `layer2`，`rmem_max`
   恢复 `212992`，`net.core.netdev_max_backlog` 恢复 `1000`，TCP CC 恢复
   `cubic`，A/B slave qdisc 均恢复默认 `mq 0:` + 63×`fq_codel`

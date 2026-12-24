@@ -87,6 +87,7 @@ pub fn run(args: SendArgs) -> Result<()> {
                 port_range: args.port_range.as_deref(),
                 quic_connections: args.quic_connections,
                 quic_udp_buffer: args.quic_udp_buffer,
+                tcp_socket_buffer: args.tcp_socket_buffer,
                 verbose: args.verbose,
                 checkpoint_bytes: args.checkpoint_bytes,
                 checkpoint_interval: args.checkpoint_interval,
@@ -856,7 +857,7 @@ fn connect_tcp_for_path(
     socks5: Option<&Socks5Config>,
     tunnel: &mut Option<SshTunnel>,
 ) -> Result<Vec<TcpStream>> {
-    match args.data_path {
+    let streams = match args.data_path {
         DataPath::Direct => connect_streams(
             &remote.connect_host,
             port,
@@ -867,7 +868,7 @@ fn connect_tcp_for_path(
         .map_err(|failure| match failure {
             DirectConnectFailure::NoneEstablished(error) => error,
             DirectConnectFailure::Partial { error, .. } => error,
-        }),
+        })?,
         DataPath::Ssh => {
             let (started, streams) = start_tunnel_and_connect(
                 &args.ssh,
@@ -877,7 +878,7 @@ fn connect_tcp_for_path(
                 args.connect_timeout,
             )?;
             *tunnel = Some(started);
-            Ok(streams)
+            streams
         }
         DataPath::Socks5 => {
             let config = socks5.ok_or_else(|| {
@@ -890,7 +891,7 @@ fn connect_tcp_for_path(
                 args.parallel,
                 args.connect_timeout,
                 auto_bbr,
-            )
+            )?
         }
         DataPath::Auto => match connect_streams(
             &remote.connect_host,
@@ -899,7 +900,7 @@ fn connect_tcp_for_path(
             args.connect_timeout,
             auto_bbr,
         ) {
-            Ok(streams) => Ok(streams),
+            Ok(streams) => streams,
             Err(DirectConnectFailure::NoneEstablished(direct_error)) => {
                 tracing::warn!(
                     error = %direct_error,
@@ -914,16 +915,22 @@ fn connect_tcp_for_path(
                 ) {
                     Ok((started, streams)) => {
                         *tunnel = Some(started);
-                        Ok(streams)
+                        streams
                     }
-                    Err(tunnel_error) => Err(tunnel_fallback_error(direct_error, tunnel_error)),
+                    Err(tunnel_error) => {
+                        return Err(tunnel_fallback_error(direct_error, tunnel_error));
+                    }
                 }
             }
             Err(DirectConnectFailure::Partial { established, error }) => {
-                Err(partial_direct_error(established, args.parallel, error))
+                return Err(partial_direct_error(established, args.parallel, error));
             }
         },
+    };
+    for stream in &streams {
+        crate::tcp::apply_socket_buffer(stream, args.tcp_socket_buffer, "sender");
     }
+    Ok(streams)
 }
 
 fn start_tunnel_and_connect(
@@ -1596,6 +1603,10 @@ mod tests {
         assert_eq!(
             validate_args(&parse_send(&["--protocol", "quic"])).unwrap(),
             Protocol::Quic
+        );
+        assert_eq!(
+            validate_args(&parse_send(&["--tcp-socket-buffer", "32MiB"])).unwrap(),
+            Protocol::Auto
         );
 
         for extra in [

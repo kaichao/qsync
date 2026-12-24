@@ -259,6 +259,10 @@ ssh node01 "qsync server --stop --control-socket /tmp/qsync.sock"
   `--parallel`、`--chunk-size`、`--overwrite`、`--blake3`、`--protocol` 以及
   `--quic-udp-buffer`（发送端 UDP 缓冲预算）仍按会话生效；QUIC 连接数由
   server 启动参数决定，`--parallel` 必须不少于该连接数。
+  `--tcp-socket-buffer` 在常驻模式下分两侧生效：启动 server 时用
+  `server --tcp-socket-buffer SIZE` 固定接收侧 TCP listener/accepted
+  socket 的 buffer，`send --server-socket --tcp-socket-buffer SIZE` 配置
+  发送端 socket；需要两端同时生效时分别在 server 启动和 send 时指定。
 - `--protocol` 行为：服务端仅提供 TCP 时用 TCP（显式 `quic` 报错）；仅提供
   QUIC 时用 QUIC（显式 `tcp` 报错）；`both` 下显式 `tcp`/`quic` 按指定传输，
   `auto` 在发送端本机可用 BBR 时直接选 TCP，不可用 BBR 时沿用 QUIC 握手
@@ -499,6 +503,20 @@ sysctl -w net.core.rmem_max=268435456 net.core.wmem_max=268435456
 227 MiB/s，丢包为 0。未提高上限时 qsync 只记录告警，行为与旧版一致，
 不会回退。
 
+TCP 数据 socket 默认由内核自动调优，qsync 不修改系统 `tcp_wmem`/`tcp_rmem`。
+在 RTT 较高的路径上，如果 OS 自动调优上限小于每连接 BDP，窗口可能成为吞吐
+瓶颈；可显式传入 `--tcp-socket-buffer SIZE`（例如 `32MiB`）为每条 TCP 数据
+socket 请求 `SO_SNDBUF`/`SO_RCVBUF`。该值是每 socket 请求，内核通常翻倍并
+受两端 `net.core.rmem_max`/`net.core.wmem_max` 限制；要让请求完整生效，
+两端 sysctl 上限应不低于请求值。qsync 在 `--verbose` 下记录实际生效值，被
+截断或设置失败时告警，不会自动修改 sysctl。未指定该参数时保持 OS 自动调优。
+一次性 server 由 `send` 通过远端命令透传；常驻 server 的接收侧在启动时固定
+（`server --start ... --tcp-socket-buffer SIZE`），发送端在 `send
+--server-socket ... --tcp-socket-buffer SIZE` 指定，需要两端生效时分别指定。
+该选项只影响 TCP 数据 socket，对 QUIC 无影响；它也不计入 `--memory-limit`
+的进程内存预算，内核 socket 缓冲上限约为每连接 4×SIZE（双向、内核翻倍），
+应按 `--parallel` 和可用内存评估。
+
 checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
 QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
 提交，吞吐明显下降。TCP 和磁盘目标已实测无回退，见
@@ -605,6 +623,7 @@ qsync send <source> <user@host:path> [options]
 | `--port-range A-B` | 数据端口范围；QUIC 至少包含 N 个端口 | 临时端口 |
 | `--quic-connections N` | 独立 QUIC 连接数；要求 N ≤ `--parallel` | 1，1～16 |
 | `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算，按连接均分 | 64 MiB |
+| `--tcp-socket-buffer SIZE` | 每 TCP 数据 socket 的 `SO_SNDBUF`/`SO_RCVBUF` 请求；仅显式指定时生效，未设置由 OS 自动调优；受 `net.core.rmem_max`/`wmem_max` 限制 | 未设置 |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
 | `--server-socket PATH` | 远端常驻 qsync server 的控制 socket；经 SSH `server --attach` 控制，支持 TCP/QUIC；服务端传输由启动参数决定 | 无 |
@@ -631,6 +650,15 @@ qsync send <source> <user@host:path> [options]
 能力为准（见 3.7 节）。
 `--connect-timeout` 同时控制直连、SSH 隧道本地连接以及 SOCKS5 连接+握手的
 单次尝试超时。
+`--tcp-socket-buffer` 是每 socket 的 TCP 发送/接收缓冲请求，只在显式传入时
+调用 `setsockopt(SO_SNDBUF/SO_RCVBUF)`；不传时保持系统自动调优。一次性
+server 由 `send` 通过远端命令透传，常驻 server 的接收侧需在 server 启动时
+指定（见 3.7 节）；`send --tcp-socket-buffer` 只配置发送端 socket。内核通常
+把请求翻倍并受 `net.core.rmem_max`/`net.core.wmem_max` 限制；完整生效需要
+两端 sysctl 上限不低于请求值。`--verbose` 会记录实际生效值，被内核截断或设置
+失败时 qsync 记录告警但不修改 sysctl；该选项只影响 TCP 数据 socket，不影响
+QUIC，也不计入 `--memory-limit` 的进程内存预算（每连接缓冲内存随
+`--parallel` 和该值增长，按可用内存设置）。
 
 ### `qsync server`
 
@@ -639,7 +667,7 @@ qsync send <source> <user@host:path> [options]
 qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
   [--checkpoint-interval DURATION] [--idle-timeout DURATION] \
   [--port-range A-B] [--quic-connections N] [--quic-udp-buffer SIZE] \
-  [--verbose]
+  [--tcp-socket-buffer SIZE] [--verbose]
 
 # 常驻模式（TCP/QUIC/both）
 qsync server --control-socket PATH [--transport tcp|quic|both] [server options]
@@ -650,7 +678,9 @@ qsync server --stop --control-socket PATH
 `--stdio` 是内部接收端命令，通常不需要手工执行；它由 `qsync send` 通过 SSH
 启动。`--transport` 由 `qsync send` 根据 `--protocol` 传入；
 `--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 也由
-`qsync send` 自动传入，手工执行时才需要显式指定。
+`qsync send` 自动传入，手工执行时才需要显式指定。`--tcp-socket-buffer` 可
+由 `qsync send` 透传，也可在手工启动 server 时显式指定；在发送 `ready` 前
+设置到 TCP listener，accepted socket 继承该设置。
 
 `--control-socket` 启动前台常驻 server；`--start` 派生后台常驻进程并在
 就绪后输出 pid/socket；`--stop` 通过控制 socket 停止并清理。常驻模式支持

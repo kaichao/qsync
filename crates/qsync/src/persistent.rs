@@ -153,6 +153,9 @@ pub fn start(args: ServerArgs) -> Result<()> {
     command
         .arg("--quic-udp-buffer")
         .arg(format!("{}B", args.quic_udp_buffer));
+    if let Some(size) = args.tcp_socket_buffer {
+        command.arg("--tcp-socket-buffer").arg(format!("{size}B"));
+    }
     if let Some(range) = &args.port_range {
         command.arg("--port-range").arg(range);
     }

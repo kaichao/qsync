@@ -65,7 +65,12 @@ where
 
     let listener = if want_tcp {
         match bind_listener(args.port_range.as_deref()) {
-            Ok(listener) => Some(listener),
+            Ok(listener) => {
+                // Set listener buffers before Ready so window scaling is
+                // negotiated with the requested receiver window.
+                crate::tcp::apply_socket_buffer(&listener, args.tcp_socket_buffer, "listener");
+                Some(listener)
+            }
             Err(err) => {
                 send_error(output, &err);
                 return Err(err);

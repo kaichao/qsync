@@ -70,6 +70,7 @@ FIELDS = [
     "handshake_lost_packets",
     "quic_connections",
     "parallel",
+    "tcp_socket_buffer_mib",
     "chunk_mib",
     "inflight",
     "size_mib",
@@ -561,6 +562,10 @@ def start_persistent_server(receiver, transport, socket_path, quic_connections=1
         f"{shlex.quote(socket_path)} >/dev/null 2>&1; true",
         timeout=60,
     )
+    tcp_buffer = CFG.get("tcp_socket_buffer_mib")
+    tcp_buffer_arg = (
+        f" --tcp-socket-buffer {int(tcp_buffer)}MiB" if tcp_buffer is not None else ""
+    )
     command = (
         f"{cpu_prefix(CFG.get('receiver_cpu_affinity') or CFG.get('cpu_affinity'))}"
         f"{shlex.quote(qbin)} server --start "
@@ -568,7 +573,7 @@ def start_persistent_server(receiver, transport, socket_path, quic_connections=1
         f"--transport {transport} --port-range {port}-{port + connections - 1} "
         f"--quic-connections {connections} --quic-udp-buffer 67108864B "
         "--checkpoint-bytes 16777216B --checkpoint-interval 100ms "
-        "--idle-timeout 60000ms"
+        f"--idle-timeout 60000ms{tcp_buffer_arg}"
     )
     result = call_on(receiver, command, timeout=60)
     if result.returncode != 0:
@@ -919,7 +924,8 @@ def apply_netem(host, case):
         loss = f"loss gemodel {case['gemodel']}"
     else:
         loss = f"loss {case.get('loss_pct', 0):g}%"
-    netem = f"netem delay {case['delay_ms']}ms {loss} limit 100000"
+    limit = int(CFG.get("netem_limit", 100000))
+    netem = f"netem delay {case['delay_ms']}ms {loss} limit {limit}"
     if case.get("rate"):
         netem += f" rate {case['rate']}"
     port = CFG["data_port"]
@@ -1011,6 +1017,10 @@ def qsync_command(case, protocol, src, dst, persistent_socket=None):
     if "quic_udp_buffer_mib" in case:
         values.extend(
             ["--quic-udp-buffer", f"{int(case['quic_udp_buffer_mib'])}MiB"]
+        )
+    if CFG.get("tcp_socket_buffer_mib") is not None:
+        values.extend(
+            ["--tcp-socket-buffer", f"{int(CFG['tcp_socket_buffer_mib'])}MiB"]
         )
     command = " ".join(shlex.quote(value) for value in values)
     sender_cpus = CFG.get("sender_cpu_affinity") or CFG.get("cpu_affinity")
@@ -1201,6 +1211,7 @@ def base_row(case, run_index, protocol, phase):
         "handshake_lost_packets": "",
         "quic_connections": int(case.get("quic_connections", 1)),
         "parallel": int(case.get("parallel", CFG["tcp"]["parallel"])),
+        "tcp_socket_buffer_mib": CFG.get("tcp_socket_buffer_mib", ""),
         "chunk_mib": "",
         "inflight": "",
         "size_mib": case["size_mib"],

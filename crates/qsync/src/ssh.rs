@@ -242,6 +242,7 @@ pub struct RemoteServerOptions<'a> {
     pub port_range: Option<&'a str>,
     pub quic_connections: usize,
     pub quic_udp_buffer: u64,
+    pub tcp_socket_buffer: Option<u64>,
     pub verbose: bool,
     pub checkpoint_bytes: u64,
     pub checkpoint_interval: Duration,
@@ -267,6 +268,10 @@ pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
     command.push_str(&shell_escape(&options.quic_connections.to_string()));
     command.push_str(" --quic-udp-buffer ");
     command.push_str(&shell_escape(&format!("{}B", options.quic_udp_buffer)));
+    if let Some(size) = options.tcp_socket_buffer {
+        command.push_str(" --tcp-socket-buffer ");
+        command.push_str(&shell_escape(&format!("{size}B")));
+    }
     command.push_str(" --checkpoint-bytes ");
     command.push_str(&shell_escape(&format!("{}B", options.checkpoint_bytes)));
     command.push_str(" --checkpoint-interval ");
@@ -337,6 +342,7 @@ mod tests {
             port_range: Some("41000-41010"),
             quic_connections: 1,
             quic_udp_buffer: 64 * 1024 * 1024,
+            tcp_socket_buffer: Some(32 * 1024 * 1024),
             verbose: true,
             checkpoint_bytes: 256 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(2),
@@ -344,7 +350,7 @@ mod tests {
         });
         assert_eq!(
             command,
-            "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --quic-connections '1' --quic-udp-buffer '67108864B' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
+            "'/opt/q sync/qsync' server --stdio --transport tcp --verbose --port-range '41000-41010' --quic-connections '1' --quic-udp-buffer '67108864B' --tcp-socket-buffer '33554432B' --checkpoint-bytes '268435456B' --checkpoint-interval '2000ms' --idle-timeout '1500ms'"
         );
     }
 
@@ -364,6 +370,7 @@ mod tests {
             port_range: None,
             quic_connections: 4,
             quic_udp_buffer: 128 * 1024 * 1024,
+            tcp_socket_buffer: None,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),
@@ -383,6 +390,7 @@ mod tests {
             port_range: None,
             quic_connections: 2,
             quic_udp_buffer: 64 * 1024 * 1024,
+            tcp_socket_buffer: None,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),

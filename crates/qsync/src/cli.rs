@@ -105,6 +105,10 @@ pub struct SendArgs {
     /// Total QUIC UDP socket buffer budget, split across connections.
     #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
     pub quic_udp_buffer: u64,
+    /// Per-socket TCP send/receive buffer request (SO_SNDBUF/SO_RCVBUF);
+    /// unset keeps OS auto-tuning.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub tcp_socket_buffer: Option<u64>,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -218,6 +222,10 @@ pub struct ServerArgs {
     /// Total QUIC UDP socket buffer budget, split across connections.
     #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
     pub quic_udp_buffer: u64,
+    /// Per-socket TCP send/receive buffer request for accepted data sockets;
+    /// unset keeps OS auto-tuning.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub tcp_socket_buffer: Option<u64>,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -509,6 +517,7 @@ mod tests {
         };
         assert_eq!(args.quic_connections, 1);
         assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
+        assert_eq!(args.tcp_socket_buffer, None);
 
         let cli = Cli::try_parse_from(["qsync", "server", "--stdio"]).unwrap();
         let Command::Server(args) = cli.command else {
@@ -516,6 +525,44 @@ mod tests {
         };
         assert_eq!(args.quic_connections, 1);
         assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
+        assert_eq!(args.tcp_socket_buffer, None);
+    }
+
+    #[test]
+    fn parses_tcp_socket_buffer() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--tcp-socket-buffer",
+            "32MiB",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.tcp_socket_buffer, Some(32 * 1024 * 1024));
+
+        let cli =
+            Cli::try_parse_from(["qsync", "server", "--stdio", "--tcp-socket-buffer", "16MiB"])
+                .unwrap();
+        let Command::Server(args) = cli.command else {
+            panic!("expected server command");
+        };
+        assert_eq!(args.tcp_socket_buffer, Some(16 * 1024 * 1024));
+
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--tcp-socket-buffer",
+                "0",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -552,6 +599,8 @@ mod tests {
         assert_eq!(send.data_path, DataPath::Auto);
         assert_eq!(send.chunk_size, None);
         assert_eq!(send.inflight_chunks, None);
+        assert_eq!(send.tcp_socket_buffer, None);
+        assert_eq!(server.tcp_socket_buffer, None);
         assert_eq!(send.connect_timeout, Duration::from_secs(10));
     }
 

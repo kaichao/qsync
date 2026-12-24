@@ -7,6 +7,7 @@ mod server;
 mod session;
 mod socks;
 mod ssh;
+mod tcp;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;

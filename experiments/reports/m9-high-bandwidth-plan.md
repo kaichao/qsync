@@ -13,7 +13,19 @@
   无效，`target=50ms`/`interval=500ms` 或 `pfifo` 叶子可消除），剩余为
   netem 0.01% GSO 粒度丢包和 B `rx_discards_phy`（0.014–0.019%，
   baseline 0.037–0.076%），且 GSO 丢包粒度仍为 46 个分段，50GE WAN
-  正式矩阵暂不启动。2026-12-22 完成 50GE LAN 性能优化：profiling、
+  正式矩阵暂不启动。2026-12-24 完成 50GE WAN 仿真 6 条件基线与
+  leaf/PHY 诊断（`pfifo` leaf、ring 1024、预热；PHY 底噪约
+  0.003%–0.018%，GSO 46 分段粒度 max gap 46/92/138）；qsync 产品
+  路径 1 GiB/32 GiB 烟测通过，正式 WAN 矩阵启动后按计划中止（完成
+  18/18 warmup 和 20/54 measured，保留 partial raw，转入单轮优化探索：
+  round 1/2 确认 TCP socket buffer 上限并实现可选
+  `--tcp-socket-buffer`，round 3/4 完成 6 条件 8 GiB 产品路径小覆盖，
+  P16+BUF32 100/200ms 0.01% 达 2086.8/1200.4 MiB/s；round 5 完成 QUIC
+  32 GiB 稳态探索，N4/N8 为 988.2/1110.0 MiB/s，N8 相对 N4 仅 +12.3%、
+  仍约 1 GiB/s；round 6 `--inflight-chunks 2` 使 N8 升至 1346.9
+  MiB/s（+21.3%）、N4 977.6 持平，N8 接收端 CPU 约 7 核、RSS 约 410
+  MiB，详见 50GE 报告 §7.13–§7.16）。
+  2026-12-22 完成 50GE LAN 性能优化：profiling、
   mmap 写路径实验（随后因普通磁盘回退移除，恢复 pwrite）、磁盘/tmpfs
   与 checkpoint 对照、存储评估及传输层 bond 自适应流均衡
   （`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 检测后回退）；
@@ -22,7 +34,10 @@
   后续需 NVMe 节点。WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描和
   200GE 阶段待执行。**50GE 完整实验矩阵尚未完成**：仅完成 50GE LAN
   基线 39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后完整
-  LAN 复测、50GE WAN 正式矩阵和 50GE NVMe 存储到存储测试均未执行；
+  LAN 复测、50GE NVMe 存储到存储测试均未执行；50GE WAN 正式矩阵已启动
+  并按计划中止（保留 20 行 measured partial raw，转入单轮优化探索，
+  已完成 8 GiB 产品路径小覆盖、QUIC 32 GiB 稳态和 inflight=2 探索，见
+  50GE 报告 §7.12–§7.16）；
   50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动，等环境或硬件
   可用且需求明确后再评估（见 [路线图](../../docs/roadmap.md) §10.5）。
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
@@ -180,7 +195,11 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    0.4–0.6 GB/s、无本地 NVMe，50GE 存储到存储测试需先切换到受支持的
    NVMe 环境。截至 2026-12-22，50GE 完整实验矩阵未完成：优化后仅重跑
    TCP 流均衡子集，未重跑完整 LAN 矩阵，50GE WAN 正式矩阵和 NVMe 存储
-   到存储测试未做；50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动。
+   到存储测试未做；2026-12-24 已完成 50GE WAN 6 条件仿真基线
+   （`m9-hb-50ge-wan-sim-20261224/`，报告 §7.10）和 qsync 1 GiB/32 GiB
+   烟测（报告 §7.11），正式前向矩阵已启动并按计划中止（保留 20 行
+   measured partial raw，转入单轮优化探索）；
+   50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动。
 4. **200GE 基线**：先确认硬件、内存/大文件与链路基线；使用尽可能大的测试
    文件跑 LAN 基线。若确认受 P5、窗口或并发架构限制，再另行立项改造。
 5. **结果复测与收敛**：只对稳定复现的瓶颈做产品改动；改动后必须回归
@@ -206,7 +225,12 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
   （`drop_overlimit=0`/`drop_overmemory=0`；增大缓冲仍丢 230 skb，
   `aqmoff`/`pfifo` 叶子为 0），逐项账目闭合；剩余为 netem 0.01% 的
   GSO 46 分段丢包（低速率验证 506 分段=11×46）和 B `rx_discards_phy`
-  （0.014–0.019%，baseline 0.037–0.076%）。仍需确认 GSO 丢包语义、
-  正式矩阵的叶子 qdisc 配置和 B 端 PHY 丢弃，或改用硬件损伤仪/更高
-  性能仿真；200GE 尚未评估。
+  （0.014–0.019%，baseline 0.037–0.076%）。2026-12-24 完成 6 条件
+  仿真基线（`pfifo` leaf、ring 1024、预热）：100/200ms × 0.01%/0.1%/1%
+  均可运行，总丢包约为 netem 注入 + B 端约 0.003%–0.018% PHY 底噪，
+  GSO 粒度 max gap 46/92/138；仿真基线可用，PHY 底噪和 GSO 粒度
+  作为环境限制单列，不继续做 NIC 专项调参；2026-12-24 qsync 产品
+  路径 1 GiB/32 GiB 烟测通过，正式前向矩阵已启动并按计划中止
+  （`m9-hb-50ge-wan.json`，保留 20 行 measured partial raw，转入单轮
+  优化探索）；200GE 尚未评估。
 - 各阶段预注册的判定/停止条件，以及原始结果目录和报告命名。
