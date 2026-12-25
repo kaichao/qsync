@@ -1,7 +1,7 @@
 # M9 高带宽 50GE 基线报告（常驻单 server 多连接路径）
 
-日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）；C1 单写者/写合并原型 50GE tmpfs A/B 补充 2026-12-23（UTC）；C2 同 inode 对齐 O_DIRECT 原型 NVMe XFS/ext4 A/B 与 50GE tmpfs 回退回归补充 2026-12-23（UTC）；50GE WAN 仿真基线（leaf/PHY 诊断与 6 条件）补充 2026-12-24（UTC）；50GE WAN qsync 产品路径烟测补充 2026-12-24（UTC）；50GE WAN 正式矩阵部分结果、单轮优化探索、TCP socket buffer 选项实现与产品路径小覆盖补充 2026-12-24（UTC）；50GE WAN QUIC 32 GiB 稳态探索（round 5）与 inflight=2 探索（round 6）补充 2026-12-24（UTC）；16 小时后台矩阵（A1/A2/B1/B2/C/D，含完整 WAN 默认/调优矩阵与 LAN 全量回归）补充 2026-12-24（UTC）；最小验证（P1/P1B LAN 回归 A/B 与 P2 QUIC 流控窗口原型）补充 2026-12-25（UTC）；C2 同 inode 对齐 `O_DIRECT` 写路径产品化（`--write-mode`）验证补充 2026-12-25（UTC）
-状态：50GE LAN 基线阶段完成；2026-12-24 16 小时后台矩阵（A1/A2/B1/B2/C/D）完成，WAN 默认正式矩阵与 LAN 全量回归补齐；2026-12-25 最小验证完成（P1/P1B 未复现 LAN 回归、P2 窗口增大无收益）；2026-12-25 C2 写路径产品化完成（`--write-mode buffered|direct`，默认 buffered，C1 移除，验证见 §7.19），NVMe 存储到存储和 10GE 扩展矩阵待做；使用常驻单
+日期：2026-12-18（UTC）；接收端可行性诊断、netem v3 与发送侧突发丢包定位补充 2026-12-21（UTC）；50GE LAN 性能 profiling、写路径/checkpoint 与流均衡优化补充 2026-12-22（UTC）；独立 NVMe 路径最小验证补充 2026-12-22（UTC）；C1 单写者/写合并原型 50GE tmpfs A/B 补充 2026-12-23（UTC）；C2 同 inode 对齐 O_DIRECT 原型 NVMe XFS/ext4 A/B 与 50GE tmpfs 回退回归补充 2026-12-23（UTC）；50GE WAN 仿真基线（leaf/PHY 诊断与 6 条件）补充 2026-12-24（UTC）；50GE WAN qsync 产品路径烟测补充 2026-12-24（UTC）；50GE WAN 正式矩阵部分结果、单轮优化探索、TCP socket buffer 选项实现与产品路径小覆盖补充 2026-12-24（UTC）；50GE WAN QUIC 32 GiB 稳态探索（round 5）与 inflight=2 探索（round 6）补充 2026-12-24（UTC）；16 小时后台矩阵（A1/A2/B1/B2/C/D，含完整 WAN 默认/调优矩阵与 LAN 全量回归）补充 2026-12-24（UTC）；最小验证（P1/P1B LAN 回归 A/B 与 P2 QUIC 流控窗口原型）补充 2026-12-25（UTC）；C2 同 inode 对齐 `O_DIRECT` 写路径产品化（`--write-mode`）验证补充 2026-12-25（UTC）；50GE 最小回归与 commit 流水线 NVMe A/B 验证补充 2026-12-25（UTC）
+状态：50GE LAN 基线阶段完成；2026-12-24 16 小时后台矩阵（A1/A2/B1/B2/C/D）完成，WAN 默认正式矩阵与 LAN 全量回归补齐；2026-12-25 最小验证完成（P1/P1B 未复现 LAN 回归、P2 窗口增大无收益）；2026-12-25 C2 写路径产品化完成（`--write-mode buffered|direct`，默认 buffered，C1 移除，验证见 §7.19）；2026-12-25 50GE 最小回归与 commit 流水线 NVMe A/B 验证完成（§7.20），NVMe 存储到存储和 10GE 扩展矩阵待做；使用常驻单
 server、多连接/多会话复用路径，32 GiB 非周期随机 tmpfs 数据；netem
 可行性 v2、接收端可行性诊断与 netem v3、发送侧突发丢包定位（2026-12-21）
 完成：源端口均衡流 + UDP GRO 的无 netem 接收基线达到 47.0Gbps（约
@@ -73,6 +73,15 @@ direct` 拒绝检查和 XFS/ext4 `kill -9` 续传）全部通过：XFS P4/P8/P16
 ext4 由 1226.6/1187.6/1126.8 升至 3423.0/3394.3/3452.2 MiB/s
 （+179.1%–206.4%），接收端 sys CPU 大幅下降；tmpfs 自动回退 buffered 且与
 buffered 持平（-0.0%）；默认值、协议、meta 和续传语义未改。
+2026-12-25 50GE 最小回归（§7.20）用当前二进制完成 5 次 measured 传输
+（LAN 默认 TCP 3191.0、LAN 调优 QUIC 1244.6、LAN 调优 TCP P16+BUF32
+direct 回退 2846.6、WAN 调优 TCP 2669.7、WAN 调优 QUIC 1363.4 MiB/s），
+全部 `rc=0`/size/SHA 通过；WAN 与 16h 基线一致，tmpfs direct 回退日志
+验证通过（`lan-direct` phase 因脚本未剥离 ANSI 颜色码被误标失败）。
+独立 NVMe commit 流水线真实磁盘 A/B（§7.20）32 行全部通过：buffered
+模式 current 相对无流水线 control，XFS 1944.3 vs 1436.7（+35.3%）、
+ext4 1191.1 vs 1058.0（+12.6%）；direct 模式基本无差异（0.0%/+0.7%）；
+保留当前 `receiver.rs` 流水线，不改默认值。
 
 - **Config**：`experiments/configs/m9-hb-50ge.json`（占位主机 `node_a`/
   `node_b`，不记录实际部署细节；本阶段采用
@@ -1907,6 +1916,75 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
 - **清理**：测试后自建 tmpfs 目录已清理，无残留 qsync 进程；远端临时目录
   在本地归档并核对 SHA-256 后删除，节点原有文件保留。
 
+### 7.20 50GE 最小回归与 commit 流水线 NVMe 真实磁盘 A/B（2026-12-25）
+
+- **目的与范围**：两项短测在 C2 产品化后执行：① 用当前静态 musl
+  二进制在 50GE LAN/WAN 做少量代表性回归，不改产品代码；② 在独立
+  NVMe 节点验证 `receiver.rs` 已有 commit 等待流水线与真实磁盘
+  `fdatasync`/commit 的关系，不改仓库、不改默认值。
+- **50GE 最小回归**：
+  - 二进制 SHA-256 `1b46d6ed...`（C2 产品化版本）；常驻 server
+    `--transport both`，32 GiB 非周期随机 tmpfs，warmup 1 + measured 1，
+    每个 measured 校验 SHA-256。LAN 阶段使用默认 leaf；WAN 阶段设置
+    `100ms/0.01%/50gbit` netem 与 `pfifo` leaf，结束后恢复。
+  - 结果（MiB/s，measured；括号为 warmup）：
+
+    | 场景 | 配置 | measured | warmup |
+    |---|---|---:|---:|
+    | LAN 默认 TCP | P8 | 3191.0 | 3209.5 |
+    | LAN 调优 QUIC | N8, P32, inflight2 | 1244.6 | 1253.9 |
+    | LAN 调优 TCP + direct 回退 | P16, BUF32 | 2846.6 | 2844.8 |
+    | WAN 调优 TCP | 100ms/0.01%/50gbit, P16, BUF32 | 2669.7 | 2609.2 |
+    | WAN 调优 QUIC | 100ms/0.01%/50gbit, N8, P32, inflight2 | 1363.4 | 1350.6 |
+
+  - 5 次 measured 全部 `rc=0`、`size_ok=true`、`sha_ok=true`。
+    `lan-direct` 常驻 server 前景日志明确记录
+    `requested_write_mode=direct`、`effective_write_mode=buffered` 和
+    “used buffered I/O”告警；该 phase 因测试脚本字符串匹配未剥离 ANSI
+    颜色码被标为失败（overall rc=1），属测试脚本误报，传输本身成功，
+    未重跑。
+  - 与 16h 基线比较：WAN 调优 TCP 2669.7 vs 2627.8 MiB/s（+1.6%）、
+    WAN 调优 QUIC 1363.4 vs 1358.7 MiB/s（+0.3%），基本一致；LAN
+    默认 TCP 3191.0 vs D 3743.8 MiB/s（-14.8%），本次为单轮且本会话
+    LAN 绝对值整体偏低，P1/P1B 同轮 old/new A/B 已排除代码回归。
+    默认值/`auto`/协议均未改。
+  - 耗时约 13 分 24 秒；环境恢复复核 bond `layer2`、
+    `rmem_max/wmem_max=212992`、TCP CC `cubic`、leaf 默认
+    `mq/fq_codel`，自建 `/dev/shm` 工作目录已清理。raw 见
+    `experiments/results/m9-hb-50ge-r1-20261225/`。
+- **commit 流水线 NVMe A/B**：
+  - 方法：独立 NVMe 节点，XFS（2×NVMe RAID0）与 ext4（NVMe RAID1）
+    目标，8 GiB 非周期随机 tmpfs 源，单机 loopback TCP，常驻 server
+    TCP，绑定 NVMe 所在 NUMA 的 48 个逻辑 CPU；16 MiB chunk、
+    16 MiB/100 ms checkpoint；P8，`buffered`/`direct` 两模式，各
+    `warmup 1 + measured 3`，measured run1 校验 SHA-256。current 为
+    C2 产品化二进制（SHA-256 `1b46d6ed...`）；control 为同一 HEAD 在
+    仓库外关闭 commit 重叠（worker 完成 chunk 后等待 commit 再继续
+    读取下一 chunk）构建的二进制（SHA-256 `097654f4...`）。
+  - 结果（MiB/s，measured 中位数；括号为 3 轮范围）：
+
+    | FS | 模式 | current（含流水线） | control（无流水线） | 变化 |
+    |---|---|---:|---:|---:|
+    | XFS | buffered | 1944.3 (1940.0–1972.5) | 1436.7 (1436.7–1447.0) | +35.3% |
+    | XFS | direct | 6847.4 (6575.3–6903.6) | 6844.7 (6731.5–6848.9) | 0.0% |
+    | ext4 | buffered | 1191.1 (1184.1–1293.2) | 1058.0 (1049.8–1097.7) | +12.6% |
+    | ext4 | direct | 3351.1 (3338.3–3406.5) | 3326.3 (3286.5–3409.2) | +0.7% |
+
+  - 全部 32 行（每 FS 16 行：4 warmup + 12 measured）`rc=0`、
+    `size_ok=true`、无 sidecar；每 FS 4 个 measured run1 SHA-256 通过；
+    warmup fd 采样确认 direct 臂有 `O_DIRECT` fd（flags
+    `2100002,2140002`），buffered 臂只有 `2100002`。接收端 sys CPU
+    中位（current/control）：XFS buffered 30.19/24.06 s、ext4 buffered
+    51.21/34.66 s；direct 两 FS 约 2.0–2.5 s 基本一致。
+  - 结论：commit 等待流水线在真实 NVMe 的 buffered 模式有明确收益
+    （XFS +35.3%、ext4 +12.6%），direct 模式基本无差异（0.0%/+0.7%）；
+    保留当前 `receiver.rs` 流水线，不回退、不进一步调参，不改默认值。
+    耗时约 4 分 25 秒。raw 见
+    `experiments/results/m9-nvme-pipeline-ab-20261225/`。
+- **归档**：两个 raw 目录均含 `raw_notes.md` 和 `SHA256SUMS`
+  （分别覆盖 59 和 119 个文件，全部校验通过）；本地归档与远端 raw
+  保留。
+
 ## 8. 决策与后续
 
 - **50GE 完整实验矩阵状态（截至 2026-12-24 16:40Z）**：默认 WAN 6 条件
@@ -1916,7 +1994,8 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   61 warmup 全部 `rc=0`/size/SHA 通过（§7.17）。50GE WAN 默认与调优、
   LAN 基线/优化后回归已覆盖双向/扩展扫描、TCP/QUIC/`auto`；尚未完成
   50GE NVMe 存储到存储（当前节点无本地 NVMe，独立 NVMe 单机路径最小
-  验证见 §7.6）和 10GE 扩展/反向/老内核矩阵。
+  验证见 §7.6）和 10GE 扩展/反向/老内核矩阵；2026-12-25 50GE 最小回归
+  与 commit 流水线真实磁盘验证已完成（§7.20）。
 - **2026-12-24 后续工作候选与 16 小时后台矩阵（已完成）**：后续候选按
   三类记录于
   [m9-high-bandwidth-plan.md](m9-high-bandwidth-plan.md) §5：独立实验
@@ -1955,7 +2034,7 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
      QUIC `--quic-connections 8` + `parallel=32` + `--inflight-chunks 2`），
      默认值/`auto` 不变；后续通用产品功能按优先级评估 C2 `O_DIRECT`
      写路径产品化（已完成，见第 5 条）及 commit 流水线在真实磁盘上的
-     验证。
+     验证（已完成，见第 6 条）。
   4. **暂不启动**：50GE NVMe 存储到存储（无本地 NVMe）、200GE（无环境）、
      10GE 扩展/反向/老内核补全矩阵（补全性，优先级次之）；不改默认值、
      不把 50GE 环境参数写死到产品默认路径。
@@ -1968,6 +2047,18 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
      （217 项）通过，NVMe 产品化小验证全部通过（XFS +229.7%–248.1%、
      ext4 +179.1%–206.4%，tmpfs 回退且 -0.0%），见 §7.19，raw 归档
      `experiments/results/m9-nvme-c2-product-20261225/`。
+  6. **50GE 最小回归与 commit 流水线 NVMe 真实磁盘 A/B（已完成，§7.20）**：
+     当前二进制 5/5 measured 通过（LAN 默认 TCP 3191.0、LAN 调优 QUIC
+     1244.6、LAN 调优 TCP P16+BUF32 direct 回退 2846.6、WAN 调优 TCP
+     2669.7、WAN 调优 QUIC 1363.4 MiB/s），WAN 与 16h 基线一致，
+     tmpfs direct 回退日志与告警验证通过（`lan-direct` phase 因 ANSI
+     匹配误标失败，非传输失败）；独立 NVMe 8 GiB A/B（current vs 同一
+     HEAD 无流水线对照）显示 commit 流水线在 buffered 模式有明确收益
+     （XFS +35.3%、ext4 +12.6%），direct 模式基本无差异（0.0%/+0.7%），
+     保留当前流水线、不改默认值。下一步不再启动新优化方向；仅保留
+     10GE 扩展/反向/老内核补全矩阵等补全性矩阵（环境允许时）和
+     环境受限项（50GE NVMe 存储到存储、200GE），详见
+     [m9-high-bandwidth-plan.md](m9-high-bandwidth-plan.md) §5。
 - **2026-12-22 接收端写路径 Phase 0 微基准**：在独立 NVMe 节点完成
   同 inode O_DIRECT、分片写入/`fdatasync` 与合并微基准（§7.7）。同 inode
   `O_DIRECT` 在 T1–T16 约 6.7–7.0 GiB/s，达到独立文件 direct 的约
@@ -2352,6 +2443,36 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   XFS/ext4 P8 `kill -9` 续传全部通过；本地归档与远端 SHA-256 一致；
   自建 tmpfs 目录和远端临时目录已清理，`/dev/shm` 为空，无残留 qsync
   进程，节点原有文件保留。
+- 2026-12-25 50GE 最小回归：
+  `experiments/results/m9-hb-50ge-r1-20261225/` 包含
+  `out/{lan,lan-direct,wan-tcp,wan-quic}/`（`results.csv`、
+  `results.jsonl`、`env.json`、`status.json`、`logs/`）、
+  `config-lan.json`、`config-lan-direct.json`、`config-wan-tcp.json`、
+  `config-wan-quic.json`、`run_m9_hb.py`、`set_leaf_pfifo.py`、
+  `orchestrate-r1.sh`、`qsync-r1`、`overall.log`、
+  `overall-status.json`、`launcher.pid`、`orchestrate.out`、
+  `raw_notes.md` 和 `SHA256SUMS`（59 文件校验通过）；5 个 measured
+  全部 `rc=0`、`size_ok=true`、`sha_ok=true`；`overall-status.json`
+  为 `finished_with_errors`/rc=1 仅因 `lan-direct` 脚本未剥离 ANSI
+  颜色码的匹配误报，`overall.log` 中 server 日志包含
+  `requested_write_mode=direct`、`effective_write_mode=buffered` 与
+  “used buffered I/O”告警；`overall.log` 记录 bond 恢复 `layer2`、
+  `rmem_max/wmem_max=212992`、TCP CC `cubic`、leaf 恢复默认
+  `mq/fq_codel`，自建 `/dev/shm` 工作目录已清理、无残留 `qsync-r1`
+  进程；本地归档与 SHA-256 一致，远端 raw 目录保留。
+- 2026-12-25 commit 流水线 NVMe A/B：
+  `experiments/results/m9-nvme-pipeline-ab-20261225/` 包含
+  `xfs/results/`、`ext4/results/`（`results.csv`、`results.jsonl`、
+  `env.json`、`status.json`、`logs/`）、`bin/`（current/control 二进制、
+  runner、`ssh-local`）、`logs/{xfs,ext4}.runner.out`、`overall.log`、
+  `overall-status.json`、`orchestrate_pipeline_ab.sh`、
+  `orchestrate.out`、`launcher.pid`、`orchestrate.pid`、`raw_notes.md`
+  和 `SHA256SUMS`（119 文件校验通过）；每 FS 16 行（4 warmup +
+  12 measured），合计 32 行全部 `rc=0`、`size_ok=true`、无 sidecar，
+  每 FS 4 个 measured run1 SHA-256 通过；warmup fd 采样确认 direct
+  臂为 `2100002,2140002`、buffered 臂仅 `2100002`；自建 tmpfs 源与
+  目标数据已清理，无残留 qsync server；本地归档与 SHA-256 一致，
+  远端 raw 目录保留。
 - 测试后检查：两端 bond `xmit_hash_policy` 恢复 `layer2`，`rmem_max`
   恢复 `212992`，`net.core.netdev_max_backlog` 恢复 `1000`，TCP CC 恢复
   `cubic`，A/B slave qdisc 均恢复默认 `mq 0:` + 63×`fq_codel`

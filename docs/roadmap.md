@@ -101,7 +101,12 @@
 > `--write-mode buffered|direct`（默认仍 buffered），C1 原型与
 > `QSYNC_WRITE_MODE` 环境变量已移除，C3 不启动；8 GiB 产品路径验证通过
 > （XFS direct 相对 buffered +229.7%–248.1%、ext4 +179.1%–206.4%，
-> tmpfs 回退且 -0.0%），见报告 §7.19。
+> tmpfs 回退且 -0.0%），见报告 §7.19。2026-12-25 50GE 最小回归与
+> commit 流水线 NVMe 真实磁盘 A/B 完成：5/5 measured 通过（WAN TCP
+> 2669.7、QUIC 1363.4 MiB/s，tmpfs direct 回退日志验证通过）；
+> commit 流水线 buffered XFS 1944.3 vs 1436.7（+35.3%）、ext4 1191.1
+> vs 1058.0（+12.6%），direct 无显著差异（0.0%/+0.7%），保留流水线，
+> 见报告 §7.20。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -676,6 +681,28 @@ required > budget => 退出码 2
   退化；一次性 direct smoke、常驻启动参数固定和拒绝检查、XFS/ext4
   P8 `kill -9` 续传均通过；raw 见 50GE 报告 §7.19 和
   `experiments/results/m9-nvme-c2-product-20261225/`。C3 不启动。
+- **2026-12-25（50GE 最小回归与 commit 流水线真实磁盘 A/B）**：
+  - 50GE 当前静态 musl 二进制（C2 产品化版本 SHA `1b46d6ed...`）
+    5 次 measured 全部 `rc=0`/size/SHA 通过：LAN 默认 TCP 3191.0、
+    LAN 调优 QUIC N8 P32 I2 1244.6、LAN 调优 TCP P16+BUF32 direct
+    回退 2846.6、WAN 调优 TCP D100/P001 2669.7、WAN 调优 QUIC
+    D100/P001 1363.4 MiB/s；WAN 与 16h 基线基本一致，LAN 绝对值偏低
+    属本会话/单轮变化（P1/P1B A/B 已排除代码回归）。tmpfs direct 回退
+    日志 `requested_write_mode=direct`、`effective_write_mode=buffered`
+    与告警验证通过（`lan-direct` phase 因测试脚本未剥离 ANSI 颜色码
+    被标失败，属误报）。raw：
+    `experiments/results/m9-hb-50ge-r1-20261225/`。
+  - commit 流水线 NVMe 8 GiB A/B（独立 NVMe、XFS/ext4、P8、
+    buffered/direct、warmup 1 + measured 3，current vs 同一 HEAD 仓库外
+    关闭流水线 control）32 行全部通过：buffered 模式 XFS 1944.3 vs
+    1436.7 MiB/s（+35.3%）、ext4 1191.1 vs 1058.0 MiB/s（+12.6%）；
+    direct 模式 XFS 6847.4 vs 6844.7（0.0%）、ext4 3351.1 vs 3326.3
+    （+0.7%）；SHA 与 direct fd 检查通过。结论：保留当前 `receiver.rs`
+    commit 流水线，不回退、不继续调参、不修改默认 checkpoint。raw：
+    `experiments/results/m9-nvme-pipeline-ab-20261225/`。
+  - 后续：不再启动新优化方向；仅 10GE 扩展/反向/老内核补全矩阵待做，
+    50GE NVMe 存储到存储与 200GE 受环境限制暂不启动；详见 50GE 报告
+    §7.20 和 §8。
 - **2026-12-22（后续取舍）**：按“通用工具功能和正确性优先”原则，
   50GE 完整 LAN 复测与矩阵脚本、50GE WAN qdisc/GSO/PHY 决策及正式矩阵、
   NVMe 存储到存储矩阵、bond/LAG 策略扩展验证与多常驻 server 并发实验、
@@ -1127,8 +1154,13 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   未复现 QUIC N8/N16 降幅（无代码回归），P2 QUIC 流控窗口放大到
   64/128 MiB 无吞吐收益，冻结 QUIC 调参；显式高 BDP 调优用法已写入
   用户指南，默认不变。C2 `O_DIRECT` 写路径已产品化为 `--write-mode
-  buffered|direct`（默认 buffered，C1 原型移除）。详见
-  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.19。
+  buffered|direct`（默认 buffered，C1 原型移除）。2026-12-25 50GE
+  最小回归 5/5 measured 通过：WAN 调优 TCP/QUIC 与 16h 基线一致，
+  tmpfs direct 回退日志与告警通过；独立 NVMe commit 流水线 A/B 显示
+  buffered 模式 XFS +35.3%、ext4 +12.6%，direct 无显著差异
+  （0.0%/+0.7%），保留当前流水线。剩余待补为 10GE 扩展/反向/老内核
+  补全矩阵，详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.20。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
   后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
   必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
@@ -1218,8 +1250,10 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
 - **暂不启动**：
   1. 优化后的 50GE 完整 LAN 复测矩阵及 50GE WAN 正式矩阵已由
      2026-12-24 16 小时矩阵完成（默认/调优 WAN 正式矩阵和 LAN 全量回归，
-     见 50GE 报告 §7.17），2026-12-25 最小验证完成 LAN 回归 A/B 归因和
-     QUIC 流控窗口原型（见报告 §7.18），不再列为暂不启动项；
+     见 50GE 报告 §7.17），2026-12-25 最小验证完成 LAN 回归 A/B 归因、
+     QUIC 流控窗口原型、C2 产品化、50GE 最小回归和 commit 流水线真实
+     磁盘 A/B（见报告 §7.18–§7.20），不再列为暂不启动项；10GE 补全
+     矩阵仍为补全性待办；
   2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
      `pwrite` 路径的正确性、续传、提交不变量和独立 NVMe 单机最小验证
      已于 2026-12-22 完成（50GE 报告 §7.6），不再重复启动该最小验证；
@@ -1245,6 +1279,8 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   2026-12-25 C2 已产品化为显式 `--write-mode buffered|direct`（默认
   仍 buffered），`QSYNC_WRITE_MODE` 原型开关已移除，协议/meta/默认值
   不变；慢盘/网络文件系统未自动探测，属显式可选调优。C3 不启动。
+  2026-12-25 commit 流水线真实磁盘 A/B 显示 buffered 模式 XFS +35.3%、
+  ext4 +12.6%，direct 无显著差异（0.0%/+0.7%），保留当前流水线。
   候选设计与验证结果见
   [write-path-optimization.md](write-path-optimization.md)。上述环境
   专项仍暂不启动。

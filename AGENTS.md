@@ -336,10 +336,29 @@ new/old 差异为 -1.5%/-3.9%/+0.4% 与 -1.5%/+0.8%，未复现 D 的
 UDP rcvbuf 错误增加；冻结 QUIC 调参，不新增 `--quic-window`，推荐
 `--quic-connections 8 --parallel 32 --inflight-chunks 2`。显式高 BDP
 调优用法已写入用户指南，默认值/`auto` 不变；C2 `O_DIRECT` 产品化
-已完成（见下条 2026-12-25 C2 产品化），commit 流水线真实磁盘验证保留
-为后续通用功能。raw 归档
+已完成（见下条 2026-12-25 C2 产品化），commit 流水线真实磁盘验证已
+完成（见下条 2026-12-25 50GE 最小回归与 commit 流水线验证）。raw 归档
 `experiments/results/m9-hb-50ge-p1-lan-ab-20261225/`、
 `...-p1b-lan-32g-ab-20261225/`、`...-p2-quic-window-20261225/`。
+
+2026-12-25 50GE 最小回归与 commit 流水线真实磁盘 A/B 完成（报告 §7.20）：
+当前静态 musl 二进制（C2 产品化版本 SHA `1b46d6ed...`）5/5 measured
+通过：LAN 默认 TCP 3191.0、LAN 调优 QUIC N8 P32 I2 1244.6、LAN 调优
+TCP P16+BUF32 direct 回退 2846.6、WAN 调优 TCP D100/P001 2669.7、WAN
+调优 QUIC D100/P001 1363.4 MiB/s；WAN 与 16h 基线一致，LAN 绝对值偏低
+属本会话/单轮变化（P1/P1B A/B 已排除代码回归）。tmpfs direct 回退日志
+`requested_write_mode=direct`、`effective_write_mode=buffered` 与告警
+验证通过（`lan-direct` phase 因测试脚本未剥离 ANSI 颜色码被标失败，
+属误报）。独立 NVMe 8 GiB commit 流水线 A/B（XFS/ext4、P8、
+buffered/direct、warmup 1 + measured 3，current vs 同一 HEAD 仓库外
+关闭流水线 control）32 行全部通过：buffered 模式 XFS 1944.3 vs 1436.7
+（+35.3%）、ext4 1191.1 vs 1058.0（+12.6%）；direct 模式 XFS 6847.4 vs
+6844.7（0.0%）、ext4 3351.1 vs 3326.3（+0.7%）；保留当前流水线，不
+回退、不调参、不改默认 checkpoint。raw 归档
+`experiments/results/m9-hb-50ge-r1-20261225/`、
+`experiments/results/m9-nvme-pipeline-ab-20261225/`；后续只剩 10GE
+扩展/反向/老内核补全矩阵待做（50GE NVMe 存储到存储和 200GE 受环境
+限制暂不启动）。
 
 50GE LAN 性能优化阶段完成（2026-12-22）：profiling、tmpfs 微基准、
 8/32 GiB 磁盘与 tmpfs 写路径、checkpoint 对照、本地存储评估和传输层
@@ -437,12 +456,16 @@ Phase 0 raw 见 `experiments/results/m9-write-path-phase0-20261222/`。
 高 BDP 调优用法已写入用户指南（报告 §7.18）；2026-12-25 C2 同 inode
 对齐 `O_DIRECT` 写路径产品化为显式 `--write-mode buffered|direct`
 （默认 buffered），C1 单写者原型和 `QSYNC_WRITE_MODE` 移除，协议/meta/
-默认值不变（报告 §7.19）；
+默认值不变（报告 §7.19）；2026-12-25 50GE 最小回归与 commit 流水线
+真实磁盘 A/B 完成（5/5 measured 通过、WAN 与 16h 基线一致、tmpfs
+direct 回退日志验证通过；buffered XFS +35.3%、ext4 +12.6%，direct
+0.0%/+0.7%，保留流水线，报告 §7.20；raw 见
+`experiments/results/m9-hb-50ge-r1-20261225/`、
+`experiments/results/m9-nvme-pipeline-ab-20261225/`）；
 50GE NVMe 存储到存储矩阵因当前节点无本地 NVMe 未做（独立 NVMe 单机路径
 最小验证已完成）；10GE 扩展/反向/老内核补全矩阵待做；
-50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动，commit 流水线真实
-磁盘验证保留为后续通用功能评估（见 `docs/roadmap.md` §10.5）；
-默认值/`auto` 保持不变。
+50GE/LAG/NVMe/多常驻 server 并发等环境专项暂不启动（见
+`docs/roadmap.md` §10.5）；默认值/`auto` 保持不变。
 
 M4/M5 已知限制：
 

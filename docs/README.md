@@ -110,7 +110,12 @@ UDP rcvbuf 错误增加，冻结 QUIC 调参、不新增 `--quic-window`。显�
 （默认仍 buffered），C1 原型与 `QSYNC_WRITE_MODE` 环境变量移除，协议/
 meta/默认值不变；8 GiB 产品路径验证通过（XFS direct 相对 buffered
 +229.7%–248.1%、ext4 +179.1%–206.4%，tmpfs 回退且 -0.0%），见 50GE
-报告 §7.19。
+报告 §7.19。2026-12-25 50GE 最小回归 5/5 measured 通过（LAN 默认 TCP
+3191.0、调优 QUIC 1244.6、调优 TCP P16+BUF32 direct 回退 2846.6、
+WAN 调优 TCP 2669.7、WAN 调优 QUIC 1363.4 MiB/s），WAN 与 16h 基线
+一致，tmpfs direct 回退日志与告警验证通过；独立 NVMe commit 流水线
+真实磁盘 A/B 32 行全部通过（buffered 模式 XFS +35.3%、ext4 +12.6%，
+direct 0.0%/+0.7%），保留当前流水线，详见 50GE 报告 §7.20。
 50GE LAN 性能优化（2026-12-22）完成
 profiling、mmap 写路径实验、磁盘/tmpfs 与 checkpoint 对照、本地存储
 评估及传输层 bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，
@@ -119,9 +124,10 @@ NVMe，随后已移除并恢复 `pwrite`；均衡后各并行度 slave 占比约
 FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
 当前节点存储写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
 截至 2026-12-25，50GE WAN 默认/调优正式矩阵、LAN 全量回归、最小验证
-（P1/P1B 回归 A/B、P2 QUIC 流控窗口原型）及 C2 写路径产品化验证已完成
-（见 50GE 报告 §7.17–§7.19），50GE NVMe 存储到存储矩阵
-未执行；独立 NVMe 单机
+（P1/P1B 回归 A/B、P2 QUIC 流控窗口原型）、C2 写路径产品化、50GE
+最小回归及 commit 流水线真实磁盘 A/B 已完成
+（见 50GE 报告 §7.17–§7.20），50GE NVMe 存储到存储矩阵
+未执行，10GE 扩展/反向/老内核补全矩阵待做；独立 NVMe 单机
 loopback 最小验证完成（2026-12-22，2×NVMe RAID0/XFS），复现同 inode
 `pwrite` 争用且 8 GiB kill -9 续传/提交不变量通过；接收端写路径 Phase 0
 微基准完成（2026-12-22，报告 §7.7）：同 inode `O_DIRECT` 约
@@ -235,7 +241,7 @@ buffered 无可见退化。2026-12-25 C2 已产品化为显式
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；方案评审确定独立隧道（2026-12-22，不复用控制 SSH stdio，不新增 SSH 服务端端口，禁用隧道压缩，Linux `PR_SET_PDEATHSIG` 防遗留）；fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证通过（2026-12-22：显式隧道、auto 回退、SSH config 别名、ProxyJump、AllowTcpForwarding 禁用错误路径、1 GiB kill -9 续传、10 GiB 传输）；物理防火墙验证待执行 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过，真实代理和性能基准待执行 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
-| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径实验（随后因普通磁盘回退移除，恢复 pwrite）、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；**50GE WAN 默认/调优正式矩阵与 LAN 全量回归完成（2026-12-24 16 小时矩阵，183+61 全部通过；调优 TCP 884.7–2643.9 MiB/s、QUIC 578.4–1358.7 MiB/s）**；50GE NVMe 存储到存储矩阵未做（独立 NVMe 单机路径最小验证已完成，复现同 inode `pwrite` 争用，环境专项暂不启动）；2026-12-23 C2 同 inode 对齐 `O_DIRECT` 原型 NVMe A/B 通过（XFS +276.7%–291.5%、ext4 +174.1%–198.1%，50GE tmpfs 回退无退化）；2026-12-25 C2 产品化为显式 `--write-mode buffered|direct`（默认仍 buffered），C1 原型移除，产品路径验证见 50GE 报告 §7.19；2026-12-24 50GE WAN 6 条件仿真基线完成（`pfifo` leaf、ring 1024、预热；PHY 底噪约 0.003%–0.018%，GSO 46 分段粒度），qsync 1 GiB/32 GiB 烟测通过（32 GiB `auto` 选 TCP+BBR，205.7 MiB/s），6 条件正式矩阵已启动并按计划中止（保留 20 行 measured partial raw，转入单轮优化探索）；单轮 round 1/2 确认 TCP socket buffer 上限为主要限制（临时调高 sysctl 后 P8/P16 达 1058/1835 MiB/s），已实现可选 `--tcp-socket-buffer`（默认未启用）并完成 6 条件 8 GiB 产品路径小覆盖（P16+BUF32 100/200ms 0.01% 为 2086.8/1200.4 MiB/s；32 GiB 正式长跑见 16 小时矩阵）；QUIC 32 GiB 稳态探索（100ms/0.01%/50gbit、`parallel=32`）N4/N8 为 988.2/1110.0 MiB/s，N8 相对 N4 仅 +12.3%、次线性（UDP 错误 0、CPU 未饱和）；`--inflight-chunks 2` 后 N8 1346.9 MiB/s（+21.3%）、N4 977.6 持平，但 N8 接收端 CPU 约 7 核、RSS 约 410 MiB、UDP rcvbuf 错误 2345；WAN 反向/老内核 CUBIC、10GE 扩展扫描、200GE 等环境专项暂不启动 |
+| 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；50GE LAN 32 GiB 常驻单 server 多连接完成（2026-12-18）；接收端诊断与 netem v3（2026-12-21）在均衡流 + UDP GRO 下取得 47.0Gbps/0–0.002% 丢包基线；txdiag（2026-12-21）定位发送侧突发丢包为 A 叶子 `fq_codel` CoDel AQM（aqmoff/pfifo 可消除），剩余 netem 0.01% GSO 46 分段丢包和 B `rx_discards_phy`（0.014–0.019%），50GE WAN 暂不启动；2026-12-22 完成 50GE LAN profiling、mmap 写路径实验（随后因普通磁盘回退移除，恢复 pwrite）、磁盘/tmpfs/checkpoint 对照与 bond 自适应流均衡（FWD-P16 中位 5234.2 MiB/s、slave 约 50/50，REV-P8 +26.4%），当前节点无 NVMe、存储写仅 0.4–0.6 GB/s；**50GE WAN 默认/调优正式矩阵与 LAN 全量回归完成（2026-12-24 16 小时矩阵，183+61 全部通过；调优 TCP 884.7–2643.9 MiB/s、QUIC 578.4–1358.7 MiB/s）**；50GE NVMe 存储到存储矩阵未做（独立 NVMe 单机路径最小验证已完成，复现同 inode `pwrite` 争用，环境专项暂不启动）；2026-12-23 C2 同 inode 对齐 `O_DIRECT` 原型 NVMe A/B 通过（XFS +276.7%–291.5%、ext4 +174.1%–198.1%，50GE tmpfs 回退无退化）；2026-12-25 C2 产品化为显式 `--write-mode buffered|direct`（默认仍 buffered），C1 原型移除，产品路径验证见 50GE 报告 §7.19；2026-12-25 50GE 最小回归 5/5 通过，commit 流水线 NVMe A/B buffered XFS +35.3%/ext4 +12.6% 保留流水线（报告 §7.20）；2026-12-24 50GE WAN 6 条件仿真基线完成（`pfifo` leaf、ring 1024、预热；PHY 底噪约 0.003%–0.018%，GSO 46 分段粒度），qsync 1 GiB/32 GiB 烟测通过（32 GiB `auto` 选 TCP+BBR，205.7 MiB/s），6 条件正式矩阵已启动并按计划中止（保留 20 行 measured partial raw，转入单轮优化探索）；单轮 round 1/2 确认 TCP socket buffer 上限为主要限制（临时调高 sysctl 后 P8/P16 达 1058/1835 MiB/s），已实现可选 `--tcp-socket-buffer`（默认未启用）并完成 6 条件 8 GiB 产品路径小覆盖（P16+BUF32 100/200ms 0.01% 为 2086.8/1200.4 MiB/s；32 GiB 正式长跑见 16 小时矩阵）；QUIC 32 GiB 稳态探索（100ms/0.01%/50gbit、`parallel=32`）N4/N8 为 988.2/1110.0 MiB/s，N8 相对 N4 仅 +12.3%、次线性（UDP 错误 0、CPU 未饱和）；`--inflight-chunks 2` 后 N8 1346.9 MiB/s（+21.3%）、N4 977.6 持平，但 N8 接收端 CPU 约 7 核、RSS 约 410 MiB、UDP rcvbuf 错误 2345；WAN 反向/老内核 CUBIC、10GE 扩展扫描、200GE 等环境专项暂不启动 |
 
 ## 实验报告
 

@@ -8,7 +8,10 @@
   P1 基本不变，tmpfs 自动回退 C0 且无可见退化，SHA/续传/direct fd
   验证通过。2026-12-25 C2 产品化为显式 `--write-mode buffered|direct`
   （默认仍 buffered），移除 `QSYNC_WRITE_MODE` 原型环境变量和 C1 代码；
-  协议、meta 布局与默认值未变，C3 不启动。
+  协议、meta 布局与默认值未变，C3 不启动。commit 等待流水线在 2026-12-25
+  独立 NVMe 真实磁盘 A/B 验证通过：buffered 模式 XFS +35.3%、ext4
+  +12.6%，direct 模式基本无差异（0.0%/+0.7%）；保留当前流水线（报告
+  §7.20）。
 - **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.9：
   - 已确认通用瓶颈是接收端多个 worker 对同一 inode 的并发 buffered
     `pwrite` 争用，tmpfs 与 NVMe/XFS 都能复现。
@@ -400,6 +403,12 @@
   `O_DIRECT` 约 134 MB/s）或网络/虚拟文件系统接受 `O_DIRECT` 却更慢的
   风险尚未覆盖，因此不默认启用、不做运行时自动探测，用户显式选择前需
   自行验证目标存储。C1 已移除，C3 不启动。产品路径验证见报告 §7.19。
+- **commit 流水线决策（2026-12-25）**：2026-12-22 原型保留在默认
+  `receiver.rs` 路径；独立 NVMe 8 GiB A/B（XFS/ext4、P8、
+  buffered/direct，current vs 同一 HEAD 关闭流水线 control）显示
+  buffered 收益 XFS +35.3%、ext4 +12.6%，direct 无显著差异
+  （0.0%/+0.7%），全部 32 行通过、SHA 与 direct fd 检查通过。保留
+  流水线，不回退、不调 checkpoint 默认值；见报告 §7.20。
 
 ## 5. 待确认问题
 
