@@ -60,7 +60,7 @@ sender 容器                                receiver
 从发布 tarball 安装（推荐）：
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.9.0
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"
@@ -69,8 +69,9 @@ tar -xzf "qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 install -m 0755 qsync /usr/local/bin/qsync
 ```
 
-发送端和接收端应使用相同版本。v0.3.0 的控制协议 v3 与 v0.2.0 不兼容，
-两端必须同时升级；升级前停止旧传输。接收端无法写入 `/usr/local/bin` 时，
+发送端和接收端应使用相同版本。v0.9.0 的控制协议仍为 v3（与 v0.3.0 相同），
+帧格式和 `.meta` 布局未变；新增能力通过可选参数或默认行为提供，建议两端
+同时升级到同一版本，升级前停止旧传输。接收端无法写入 `/usr/local/bin` 时，
 把二进制放到用户目录，并通过 `--remote-bin` 指定绝对路径。
 
 如果使用容器：

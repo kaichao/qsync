@@ -360,6 +360,12 @@ buffered/direct、warmup 1 + measured 3，current vs 同一 HEAD 仓库外
 扩展/反向/老内核补全矩阵待做（50GE NVMe 存储到存储和 200GE 受环境
 限制暂不启动）。
 
+v0.9.0 发布说明见 `docs/release-notes-v0.9.0.md`（2026-12-25）：汇总
+v0.3.0 之后进入产品的常驻 server（TCP/QUIC）、SSH/SOCKS5 数据通道、
+`--tcp-socket-buffer`、`--write-mode direct`、接收端提交流水线和 bond
+自适应流均衡；控制协议仍为 v3，帧格式、`.meta` 布局和续传语义未变，
+默认 `--protocol auto`、`--write-mode buffered` 和一次性 server 路径不变。
+
 50GE LAN 性能优化阶段完成（2026-12-22）：profiling、tmpfs 微基准、
 8/32 GiB 磁盘与 tmpfs 写路径、checkpoint 对照、本地存储评估和传输层
 自适应 bond 流均衡（raw 见 `m9-hb-50ge-perfdiag-20261221/`、

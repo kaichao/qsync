@@ -12,7 +12,10 @@
 > （2026-12-14）：D-G1 通过，D-G2 主矩阵通过（10 GiB N=4 为 94.9%
 > 边界）；10GE LAN 新内核接收端 10 GiB N=8 为 1076.0 MiB/s，老内核
 > 3.10 接收端 519–537（inflight 4 588）。v0.3.0 已于 2026-12-14
-> 发布（多连接 QUIC，控制协议 v3，默认 1 连接）。v0.3.0 后的后续工作
+> 发布（多连接 QUIC，控制协议 v3，默认 1 连接）。v0.9.0 已于 2026-12-25
+> 发布（常驻 server TCP/QUIC、SSH/SOCKS5 数据通道、显式高 BDP 调优、
+> `--write-mode direct`、接收端提交流水线和 bond 自适应流均衡；控制协议
+> 仍为 v3，见 `docs/release-notes-v0.9.0.md`）。v0.3.0 后的后续工作
 > 按 §10 执行：先做 W1（10G WAN profiling），P6 条件启动，P5 挂起至
 > 100G 目标明确。W1-0 已完成（2026-12-14）：v0.3.0 10G WAN 10 GiB
 > N=16 产品基线 325.3 MiB/s，接收端锁/Futex 约 38.2%、UDP 接收缓冲
@@ -1079,7 +1082,11 @@ M9 将其实现为 TCP 之外的条件化数据面，不替代新内核和 LAN �
 ## 10. v0.3.0 之后的后续工作与优先级
 
 v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
-10G WAN 不在 v0.3.0 产品承诺内。后续工作按证据和门槛启动，不凭感觉改默认值。
+10G WAN 不在 v0.3.0 产品承诺内。v0.9.0 已于 2026-12-25 发布，汇总常驻
+server（TCP/QUIC）、SSH/SOCKS5 数据通道、显式高 BDP 调优、
+`--write-mode direct`、接收端提交流水线和 bond 流均衡；默认值仍保持
+`--protocol auto`、`--write-mode buffered` 和未设置 `--tcp-socket-buffer`
+时 OS 自动调优。后续工作按证据和门槛启动，不凭感觉改默认值。
 
 ### 10.1 当前判断
 

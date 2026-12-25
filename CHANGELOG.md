@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
 ### 新增
 
 - 常驻 server：`qsync server --control-socket PATH` 前台监听本机 Unix
@@ -20,6 +22,54 @@
   释放端口；`auto` 在 `both` 下遵循本机 BBR/TCP 或 QUIC 探测策略。
   `--start` 转发 QUIC 参数；`--quic-connections` 为常驻启动侧参数。
   见 `docs/persistent-server.md`。
+- SSH 数据通道回退：`--data-path auto|direct|ssh`（默认 `auto`）。直接 TCP
+  连接全部失败时，`auto` 自动回退到独立的 `ssh -N -L` TCP 隧道，复用现有
+  sshd 端口、SSH config 别名和 `ProxyJump`；直连成功时不启动隧道，部分直连
+  成功后失败也不混用两条路径。`ssh` 强制隧道并只支持 TCP；隧道禁用压缩，
+  Linux 上设置 `PR_SET_PDEATHSIG` 清理异常退出时遗留的 `ssh -N`。
+  见 `docs/ssh-data-channel.md`。
+- SOCKS5 TCP 数据通道：`--data-path socks5`、`--socks5 HOST:PORT`，可选
+  `--socks5-user`/`--socks5-password`（RFC 1928 `CONNECT`、RFC 1929 认证）。
+  每条 `--parallel` 数据连接经外部代理建立 TCP 连接；支持 IPv4/IPv6/域名
+  目标，强制 TCP、不探测 QUIC、不回退 SSH 隧道。密码在调试输出中脱敏，
+  loopback 代理连接不设置 BBR。见 `docs/socks5-data-path.md`。
+- 高 BDP TCP 调优：`--tcp-socket-buffer SIZE` 为每条 TCP 数据 socket 请求
+  `SO_SNDBUF`/`SO_RCVBUF`；默认不设置、保持 OS 自动调优，内核截断或设置失败
+  时告警，不影响 QUIC，不计入 `--memory-limit`。一次性 server 由 `send`
+  透传；常驻 server 接收侧在启动时固定、发送侧由 `send` 指定。
+- 接收端直接 I/O 写路径：`--write-mode buffered|direct`（默认 buffered）。
+  `direct` 对符合条件的多 worker/多 chunk 传输使用对齐 `O_DIRECT` 写；
+  单 worker、单 chunk、非 4096 对齐尾块、不支持 `O_DIRECT` 的文件系统
+  （如 tmpfs）自动回退 buffered，运行中遇到不支持错误也会降级重试当前帧。
+  每 worker 增加 1 MiB 对齐缓冲并计入 `--memory-limit`；`--verbose` 记录
+  请求与实际模式。协议、`.meta` 布局、checkpoint 和续传语义不变。
+
+### 变更
+
+- 接收端提交流水线：worker 完成 chunk 后只登记 pending 并继续读取下一
+  chunk，由提交协调线程完成 `fdatasync`、bitmap/hash、meta 持久化和
+  `ACK_COMMIT`；持久化顺序和默认 checkpoint 参数不变，真实 NVMe 上
+  buffered 模式吞吐提升。
+- 直连 TCP bond 自适应流均衡：Linux 多 slave bond 且 `--parallel > 1` 时，
+  对 `layer3+4`/未知哈希策略按源端口探测并尽量均分连接；`layer2+3`/
+  `layer2` 等策略检测后透明回退，不修改 bond 或交换机配置。
+- `--data-path auto` 成为默认数据通道路径：直连 TCP 正常时行为与旧版一致，
+  仅当零条直连 TCP 连接成功时才回退 SSH TCP 隧道。
+
+### 安全
+
+- SOCKS5 数据通道不加密，发送端到代理的 TCP 数据（含 token 和文件内容）
+  为明文；`--socks5-password` 会出现在命令行参数中，调试日志中已脱敏。
+- SSH 隧道加密隧道内 TCP 数据；直连 TCP 仍为明文，QUIC 使用 TLS 1.3。
+  常驻 server 的 Unix socket 权限为 0600，不新增控制面鉴权。
+
+### 文档
+
+- 新增 v0.9.0 发布说明；用户指南补充常驻 server、SSH/SOCKS5 数据通道、
+  显式高 BDP 调优、`--tcp-socket-buffer` 和 `--write-mode direct` 的用法与
+  边界。
+- 记录 10GE/50GE 高带宽测试、50GE WAN 默认/调优矩阵、NVMe `--write-mode
+  direct` 与 commit 流水线 A/B、写路径优化和其他优化实验的结论。
 
 ## [0.3.0] - 2026-12-14
 

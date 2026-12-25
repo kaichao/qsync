@@ -6,50 +6,39 @@
 `--protocol tcp` 或 `--protocol quic` 显式指定（QUIC 面向无法启用内核 BBR
 的 WAN 发送端）。
 
-当前状态：v0.3.0 已于 2026-12-14 发布（多连接 QUIC，见
-[docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md)）；上一发布为
-v0.2.0。静态 musl 产物和 SHA-256 见
-[GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.3.0)。
-控制协议 v3 与 v0.2.0 不兼容，发送端和接收端必须同时升级。
-D3 发布验证完成（2026-12-14）：10GE LAN 新内核接收端 10 GiB N=8 为
-1076.0 MiB/s，老内核 3.10 接收端 519–537（inflight 4 588）；D-G1
-通过，D-G2 10 GiB N=4 为 94.9% 边界。默认 `--quic-connections 1`
-和 `auto` 策略不变。
+当前版本：v0.9.0（2026-12-25，见
+[docs/release-notes-v0.9.0.md](docs/release-notes-v0.9.0.md)）；上一发布为
+v0.3.0。静态 musl 产物和 SHA-256 见
+[GitHub Release](https://github.com/kaichao/qsync/releases/tag/v0.9.0)。
+v0.9.0 在 v0.3.0 基础上加入常驻 server（TCP/QUIC）、SSH/SOCKS5
+数据通道回退、可选 `--tcp-socket-buffer`、`--write-mode direct`、接收端
+提交流水线和直连 TCP bond 自适应流均衡；控制协议仍为 v3，默认
+`--protocol auto`、`--write-mode buffered` 和一次性 server 路径不变。
 高延时 WAN 默认要求发送端内核 >= 4.9 并启用 BBR（见用户指南“性能与调参”）；
 无法启用 BBR 的老内核由 `auto` 选 QUIC，也可用 `--protocol quic` 显式指定。
 物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。
-高带宽测试 10GE 阶段完成（2026-12-16，v0.3.0 发布二进制、10 GiB tmpfs）：
-LAN TCP+BBR/`auto` 约 1115–1121 MiB/s，QUIC N=1 为 216.5/229.0 MiB/s；
-WAN 正向 6 条件结果见
-[M9 高带宽 10GE 报告](experiments/reports/m9-hb-10ge.md)。
-常驻 server 与一次性 server 的 10GE 完整对照完成（2026-12-16）：
-72/72 正式测量通过，逐项吞吐中位数变化的中位数为 -0.06%，无系统性差异，
-详见 [常驻 server 对照报告](experiments/reports/m9-hb-10ge-persistent.md)。
-高带宽测试 50GE 阶段完成（2026-12-18，常驻单 server 多连接，32 GiB tmpfs）：
-LAN 正向 TCP/`auto` 中位数 3678.5/3213.7 MiB/s（全部选 TCP+BBR），
-反向 TCP 2182.6；QUIC N=1 正向 494.1、N=8 多连接 2098.8 MiB/s；
-39/39 正式测量通过。接收端诊断、netem v3 与发送侧突发丢包定位
-（2026-12-21）：源端口均衡流 + UDP GRO 的无 netem 接收基线达到 47.0Gbps
-（约 48.4Gbps wire）、0–0.002% 丢包；netem 下发送侧突发丢包已定位为
-A bond slave 叶子 `fq_codel` 的 CoDel AQM 丢弃（增大 limit/memory 无效，
-放宽/关闭 CoDel 或改用 `pfifo` 叶子可消除），剩余为 netem 0.01% 的
-GSO 46 分段粒度丢包和 B 端 NIC `rx_discards_phy`（0.014–0.019%，无
-netem baseline 0.037–0.076%）；50GE WAN 正式矩阵暂未启动。
-50GE LAN 性能优化阶段（2026-12-22）完成 profiling、tmpfs 微基准、
-mmap 写路径实验、磁盘/tmpfs 与 checkpoint 对照、本地存储评估和传输层
-bond 自适应流均衡（`layer3+4`/未知策略按源端口探测，`layer2+3`/
-`layer2` 检测后回退）：mmap 写路径因普通磁盘回退、未验证 NVMe，随后
-已移除并恢复 `pwrite`；32 GiB tmpfs 下均衡后各并行度 slave 约 50/50，
-FWD-P16 中位 5234.2 MiB/s（约 iperf3 基线 93%）、REV-P8 提升 26.4%；
-当前节点磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储后续需本地 NVMe。
-截至 2026-12-22，50GE 完整实验矩阵尚未完成：仅完成 32 GiB LAN 基线
-39/39 和优化后 TCP 流均衡子集（21+21 measured）；优化后未重跑完整 LAN
-矩阵，50GE WAN 正式矩阵未启动（仅 netem/rxdiag/txdiag 可行性诊断，无
-qsync WAN 结论），NVMe 存储到存储测试未执行；50GE/LAG/NVMe/多常驻
-server 并发等环境专项暂不启动。
-详见 [M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
+高带宽验证（tmpfs 数据）：10GE LAN 双向 TCP+BBR/`auto` 约 1115–1121
+MiB/s，QUIC N=1 为 216.5/229.0 MiB/s；10GE 常驻 server 与一次性 server
+对照 72/72 正式测量通过，未发现系统性差异（2026-12-16）。整套 50GE
+矩阵（LAN 全量回归与 WAN 6 条件默认/调优矩阵，100/200 ms ×
+0.01%/0.1%/1%）共 183 measured + 61 warmup 全部通过（2026-12-24）：
+默认 WAN TCP P8 56.8–205.1、QUIC N1 75.4–256.1 MiB/s；显式调优 TCP
+（`--parallel 16 --tcp-socket-buffer 32MiB`）884.7–2643.9、调优 QUIC
+（`--quic-connections 8 --parallel 32 --inflight-chunks 2`）
+578.4–1358.7 MiB/s；`auto` 全条件选 TCP+BBR。50GE LAN 当前二进制
+32 GiB 回归 TCP 正向/反向 3743.8/2486.8 MiB/s，P1/P1B A/B 未发现代码
+回归（绝对吞吐随会话/节点状态变化）。2026-12-25 最小回归 5/5 measured
+通过（WAN 与 16h 基线一致，tmpfs direct 自动回退日志验证通过）。
+独立 NVMe 单机验证（8 GiB）：`--write-mode direct` 相对 buffered 在
+XFS 提升 +229.7%–248.1%、ext4 +179.1%–206.4%，tmpfs 自动回退且持平；
+commit 流水线在 buffered 模式 XFS +35.3%、ext4 +12.6%，direct 无显著
+差异，保留流水线。10GE 补全矩阵（WAN 反向/老内核 CUBIC、LAN 扩展扫描）、
+50GE WAN 反向、50GE NVMe 存储到存储和 200GE 尚未完成或受环境限制。
+详见 [M9 高带宽 10GE 报告](experiments/reports/m9-hb-10ge.md)、
+[常驻 server 对照报告](experiments/reports/m9-hb-10ge-persistent.md)、
+[M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。
 
 qsync 的主要运行形式是**容器内的 qsync 进程**；计算框架的 node-agent 不属于
 qsync。qsync 只要求 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段。
@@ -63,7 +52,7 @@ TCP/QUIC，通过本机 Unix socket 串行复用多次传输，见
 从 GitHub Release 下载静态 musl 二进制：
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.9.0
 BASE=https://github.com/kaichao/qsync/releases/download/$VERSION
 curl -LO "$BASE/qsync-$VERSION-x86_64-unknown-linux-musl.tar.gz"
 curl -LO "$BASE/SHA256SUMS"
@@ -73,7 +62,7 @@ install -m 0755 qsync /usr/local/bin/qsync
 ```
 
 发送端和接收端应使用相同版本。产物说明和校验方式见
-[v0.3.0 发布说明](docs/release-notes-v0.3.0.md)。
+[v0.9.0 发布说明](docs/release-notes-v0.9.0.md)。
 
 ## 快速开始（容器优先）
 
@@ -106,6 +95,18 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 
 并行数、chunk、内存预算、checkpoint、in-flight 和超时的完整参数见
 [用户指南](docs/user-guide.md) 的“命令行参数”。
+
+可选能力：
+
+- 多次传输复用：常驻 server（TCP/QUIC），见 [常驻 server](docs/persistent-server.md)。
+- 仅 SSH 可达：`--data-path ssh`，或默认 `--data-path auto` 在直连零连接成功时
+  回退 SSH TCP 隧道；只有 TCP 经隧道。
+- 统一代理出口：`--data-path socks5 --socks5 HOST:PORT`（仅 TCP；不加密，
+  代理由外部管理）。
+- 高速本地存储：`--write-mode direct`（默认 buffered；不支持的 FS/非对齐
+  尾块自动回退，详见用户指南）。
+- 高 BDP TCP 路径：显式 `--tcp-socket-buffer 32MiB --parallel 16`，默认保持
+  OS 自动调优；完整说明和边界见用户指南“性能与调参”。
 
 重跑同一命令即可续传：目标同目录会保留 `<dest>.qsync.part` 和
 `<dest>.qsync.meta`。meta 与源身份或参数不匹配时默认报错；确认放弃旧状态后
