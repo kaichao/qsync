@@ -33,10 +33,10 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
 - 常驻模式支持 `--transport tcp|quic|both`，默认 `tcp`。`quic` 只提供 QUIC
   数据面；`both` 每个会话同时提供 TCP 和 QUIC，供客户端探测选择。
 - `--quic-connections`、`--quic-udp-buffer`（服务端）、`--port-range`、
-  `--idle-timeout`、`--tcp-socket-buffer`（接收侧）、checkpoint 参数都在
-  常驻进程启动时固定。`quic`/`both` 且指定 `--port-range` 时，启动阶段校验
-  端口数量不少于 `--quic-connections`。`--start` 会把这些参数完整转发给
-  detached 子进程。
+  `--idle-timeout`、`--tcp-socket-buffer`（接收侧）、`--write-mode`
+  （接收侧）、checkpoint 参数都在常驻进程启动时固定。`quic`/`both` 且
+  指定 `--port-range` 时，启动阶段校验端口数量不少于
+  `--quic-connections`。`--start` 会把这些参数完整转发给 detached 子进程。
 - `--start` 派生 detached 子进程（`setsid`，stdin/stdout/stderr 重定向到
   `/dev/null`），父进程轮询控制 socket 的 `ping` 就绪后打印
   `qsync server started: pid=... socket=...` 并退出；失败返回非零。日志由
@@ -52,8 +52,9 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
   `<remote_bin> server --attach --control-socket PATH`；SSH 目标、控制鉴权、
   数据面 `--data-path` 行为与现有模式一致。
 - `--server-socket` 下 `--port-range`、`--quic-connections`、
-  `--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 等 server
-  侧参数以常驻进程启动时为准，send 传入非默认值会报配置错误（退出码 2）。
+  `--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout`、
+  `--write-mode` 等 server 侧参数以常驻进程启动时为准，send 传入非默认值
+  会报配置错误（退出码 2）。
   `--parallel`、`--chunk-size`、`--overwrite`、`--blake3`、`--protocol`
   和 `--quic-udp-buffer`（发送端 UDP 缓冲预算）仍按会话生效。
   `--tcp-socket-buffer` 在常驻模式下接收侧以 server 启动参数为准，`send

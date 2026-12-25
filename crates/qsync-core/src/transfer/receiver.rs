@@ -1,7 +1,6 @@
 //! Receiver-side data plane: authentication, frame validation, checkpointing,
 //! idempotent duplicate handling and final commit.
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::net::TcpListener;
@@ -13,7 +12,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::stream::{CloseHook, DataStream, StreamReader, StreamWriter};
-use super::writer::{MAX_INFLIGHT_PER_WORKER, QueuedWriter, WriteHandle};
 use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
@@ -34,14 +32,14 @@ const CHUNK_UNSEEN: u8 = 0;
 const CHUNK_IN_PROGRESS: u8 = 1;
 const CHUNK_DONE: u8 = 2;
 
-/// Prototype receiver write path selection. `Buffered` is the production
-/// behavior; `SingleWriter` enables C1 and `Direct` enables C2 only when
-/// explicitly selected.
+/// Receiver write path selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReceiverWriteMode {
+    /// Buffered `pwrite` through the filesystem page cache (default).
     #[default]
     Buffered,
-    SingleWriter,
+    /// Aligned `O_DIRECT` writes for eligible multi-worker transfers, with
+    /// buffered fallback when direct I/O is unavailable or unaligned.
     Direct,
 }
 
@@ -89,6 +87,10 @@ pub struct ReceiverStats {
     pub already_committed: bool,
     pub elapsed: Duration,
     pub sync_elapsed: Duration,
+    /// Effective receiver write path for the session. Tail frames and other
+    /// unaligned writes can still fall back to buffered I/O while `Direct`
+    /// remains effective.
+    pub write_mode: ReceiverWriteMode,
 }
 
 struct ChunkTable {
@@ -119,7 +121,6 @@ pub struct Receiver {
     meta: TransferMeta,
     state: Arc<ReceiverState>,
     parallel: usize,
-    write_mode: ReceiverWriteMode,
     direct: Option<Arc<DirectWriter>>,
     checkpoint_bytes: u64,
     checkpoint_interval: Duration,
@@ -372,7 +373,12 @@ impl ReceiverState {
         Ok(pending)
     }
 
-    fn stats(&self, sync_elapsed: Duration, already_committed: bool) -> Result<ReceiverStats> {
+    fn stats(
+        &self,
+        sync_elapsed: Duration,
+        already_committed: bool,
+        write_mode: ReceiverWriteMode,
+    ) -> Result<ReceiverStats> {
         let meta = self.meta_snapshot()?;
         let elapsed = self
             .started
@@ -389,6 +395,7 @@ impl ReceiverState {
             already_committed,
             elapsed,
             sync_elapsed,
+            write_mode,
         })
     }
 }
@@ -658,7 +665,6 @@ impl Receiver {
             meta,
             state,
             parallel: options.parallel,
-            write_mode: options.write_mode,
             direct,
             checkpoint_bytes: options.checkpoint_bytes,
             checkpoint_interval: options.checkpoint_interval,
@@ -708,7 +714,11 @@ impl Receiver {
         cancel: Arc<AtomicBool>,
     ) -> Result<ReceiverStats> {
         if self.meta.bitmap.is_complete() {
-            return self.state.stats(Duration::ZERO, self.already_committed);
+            return self.state.stats(
+                Duration::ZERO,
+                self.already_committed,
+                self.effective_write_mode(),
+            );
         }
 
         listener.set_nonblocking(true).map_err(|err| {
@@ -760,7 +770,11 @@ impl Receiver {
             for stream in &streams {
                 stream.shutdown();
             }
-            return self.state.stats(Duration::ZERO, self.already_committed);
+            return self.state.stats(
+                Duration::ZERO,
+                self.already_committed,
+                self.effective_write_mode(),
+            );
         }
         if streams.len() != self.parallel {
             return Err(QsyncError::DataConnection(format!(
@@ -770,16 +784,6 @@ impl Receiver {
             )));
         }
 
-        let queued_writer = if self.write_mode == ReceiverWriteMode::SingleWriter
-            && self.parallel > 1
-            && self.plan.chunk_count() > 1
-        {
-            let (writer, join) = QueuedWriter::spawn(Arc::clone(&self.file), self.parallel)?;
-            Some((writer, join))
-        } else {
-            None
-        };
-
         let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
         let mut handles = Vec::with_capacity(self.parallel);
         let mut ack_handles = Vec::with_capacity(self.parallel);
@@ -788,7 +792,6 @@ impl Receiver {
             let ack = Arc::new(ConnectionAck::new(writer));
             ack_handles.push(Arc::clone(&ack));
             let file = Arc::clone(&self.file);
-            let queued = queued_writer.as_ref().map(|(writer, _)| Arc::clone(writer));
             let direct = self.direct.as_ref().map(Arc::clone);
             let state = Arc::clone(&self.state);
             let token = self.token;
@@ -803,7 +806,6 @@ impl Receiver {
                         finish,
                         ack,
                         file,
-                        queued,
                         direct,
                         Arc::clone(&state),
                         transfer_id,
@@ -896,13 +898,6 @@ impl Receiver {
             }
         }
 
-        if let Some((writer, join)) = queued_writer {
-            drop(writer);
-            if join.join().is_err() && main_error.is_none() {
-                main_error = Some(internal("receiver writer panicked"));
-            }
-        }
-
         if main_error.is_none() {
             if let Some(reason) = self.state.abort_reason() {
                 main_error = Some(QsyncError::DataConnection(reason));
@@ -918,7 +913,11 @@ impl Receiver {
             return Err(err);
         }
 
-        self.state.stats(Duration::ZERO, self.already_committed)
+        self.state.stats(
+            Duration::ZERO,
+            self.already_committed,
+            self.effective_write_mode(),
+        )
     }
 
     /// Verify the bitmap and atomically publish the destination.
@@ -960,12 +959,26 @@ impl Receiver {
             fsync_parent(&self.meta_path)?;
         }
 
-        self.state
-            .stats(sync_started.elapsed(), self.already_committed)
+        self.state.stats(
+            sync_started.elapsed(),
+            self.already_committed,
+            self.effective_write_mode(),
+        )
     }
 
     pub fn stats(&self) -> Result<ReceiverStats> {
-        self.state.stats(Duration::ZERO, self.already_committed)
+        self.state.stats(
+            Duration::ZERO,
+            self.already_committed,
+            self.effective_write_mode(),
+        )
+    }
+
+    fn effective_write_mode(&self) -> ReceiverWriteMode {
+        match &self.direct {
+            Some(direct) if direct.is_active() => ReceiverWriteMode::Direct,
+            _ => ReceiverWriteMode::Buffered,
+        }
     }
 
     pub fn dest_path(&self) -> &Path {
@@ -983,7 +996,6 @@ fn handle_connection(
     finish: CloseHook,
     ack: Arc<ConnectionAck>,
     file: Arc<File>,
-    queued: Option<Arc<QueuedWriter>>,
     direct: Option<Arc<DirectWriter>>,
     state: Arc<ReceiverState>,
     transfer_id: [u8; TRANSFER_ID_BYTES],
@@ -1081,7 +1093,6 @@ fn handle_connection(
                         chunk,
                         next_offset: chunk.offset,
                         hasher: ChunkHasher::new(),
-                        pending_writes: VecDeque::new(),
                     }));
                 }
             }
@@ -1114,17 +1125,7 @@ fn handle_connection(
             .ok_or_else(|| internal("current chunk missing"))?
         {
             ActiveChunk::Write(open) => {
-                if let Some(writer) = queued.as_deref() {
-                    if open.pending_writes.len() >= MAX_INFLIGHT_PER_WORKER {
-                        let wait = open
-                            .pending_writes
-                            .pop_front()
-                            .ok_or_else(|| internal("pending write queue empty"))?;
-                        wait.wait()?;
-                    }
-                    let wait = writer.submit(open.next_offset, frame.payload)?;
-                    open.pending_writes.push_back(wait);
-                } else if let Some(direct) = direct.as_deref() {
+                if let Some(direct) = direct.as_deref() {
                     let buffer = direct_buffer
                         .as_mut()
                         .ok_or_else(|| internal("direct write buffer missing"))?;
@@ -1160,10 +1161,7 @@ fn handle_connection(
                 .take()
                 .ok_or_else(|| internal("completed chunk missing"))?;
             match active {
-                ActiveChunk::Write(mut open) => {
-                    while let Some(wait) = open.pending_writes.pop_front() {
-                        wait.wait()?;
-                    }
+                ActiveChunk::Write(open) => {
                     let hash = open.hasher.finalize();
                     state.mark_chunk_inactive();
                     state.finish_chunk(open.chunk, hash, owner)?;
@@ -1220,7 +1218,6 @@ struct OpenChunk {
     chunk: Chunk,
     next_offset: u64,
     hasher: ChunkHasher,
-    pending_writes: VecDeque<WriteHandle>,
 }
 
 struct DiscardChunk {

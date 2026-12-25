@@ -109,6 +109,11 @@ pub struct SendArgs {
     /// unset keeps OS auto-tuning.
     #[arg(long, value_parser = parse_positive_size)]
     pub tcp_socket_buffer: Option<u64>,
+    /// Receiver write mode: buffered or direct (O_DIRECT when supported,
+    /// with buffered fallback). With --server-socket, configure the
+    /// persistent server at startup instead.
+    #[arg(long, value_enum, default_value = "buffered")]
+    pub write_mode: WriteMode,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -170,6 +175,26 @@ pub enum DataPath {
     Socks5,
 }
 
+/// Receiver write path selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum WriteMode {
+    /// Write through the filesystem page cache.
+    #[default]
+    Buffered,
+    /// Try aligned O_DIRECT writes on supported filesystems and fall back to
+    /// buffered I/O when direct I/O is unavailable or unaligned.
+    Direct,
+}
+
+impl WriteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Buffered => "buffered",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerMode {
     /// One-shot transfer over stdin/stdout, started by `qsync send`.
@@ -226,6 +251,10 @@ pub struct ServerArgs {
     /// unset keeps OS auto-tuning.
     #[arg(long, value_parser = parse_positive_size)]
     pub tcp_socket_buffer: Option<u64>,
+    /// Receiver write mode: buffered or direct (O_DIRECT when supported,
+    /// with buffered fallback).
+    #[arg(long, value_enum, default_value = "buffered")]
+    pub write_mode: WriteMode,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -518,6 +547,7 @@ mod tests {
         assert_eq!(args.quic_connections, 1);
         assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
         assert_eq!(args.tcp_socket_buffer, None);
+        assert_eq!(args.write_mode, WriteMode::Buffered);
 
         let cli = Cli::try_parse_from(["qsync", "server", "--stdio"]).unwrap();
         let Command::Server(args) = cli.command else {
@@ -526,6 +556,43 @@ mod tests {
         assert_eq!(args.quic_connections, 1);
         assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
         assert_eq!(args.tcp_socket_buffer, None);
+        assert_eq!(args.write_mode, WriteMode::Buffered);
+    }
+
+    #[test]
+    fn parses_write_mode() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--write-mode",
+            "direct",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.write_mode, WriteMode::Direct);
+
+        let cli =
+            Cli::try_parse_from(["qsync", "server", "--stdio", "--write-mode", "direct"]).unwrap();
+        let Command::Server(args) = cli.command else {
+            panic!("expected server command");
+        };
+        assert_eq!(args.write_mode, WriteMode::Direct);
+
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--write-mode",
+                "c2",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -601,6 +668,8 @@ mod tests {
         assert_eq!(send.inflight_chunks, None);
         assert_eq!(send.tcp_socket_buffer, None);
         assert_eq!(server.tcp_socket_buffer, None);
+        assert_eq!(send.write_mode, WriteMode::Buffered);
+        assert_eq!(server.write_mode, WriteMode::Buffered);
         assert_eq!(send.connect_timeout, Duration::from_secs(10));
     }
 

@@ -73,6 +73,7 @@ FIELDS = [
     "tcp_socket_buffer_mib",
     "chunk_mib",
     "inflight",
+    "quic_udp_buffer_mib",
     "size_mib",
     "delay_ms",
     "loss_pct",
@@ -510,13 +511,22 @@ def persistent_transport(case, protocol):
     raise RuntimeError(f"unsupported protocol {protocol!r} in persistent mode")
 
 
-def control_socket_path(receiver, transport, connections=1):
+def control_socket_path(
+    receiver, transport, connections=1, quic_udp_buffer_mib=64
+):
     suffix = "" if connections == 1 else f"-n{connections}"
+    if int(quic_udp_buffer_mib) != 64:
+        suffix += f"-u{int(quic_udp_buffer_mib)}"
     return f"{workdir()}/control-{receiver}-{transport}{suffix}.sock"
 
 
 def case_quic_connections(case):
     return max(int(case.get("quic_connections", 1)), 1)
+
+
+def case_quic_udp_buffer_mib(case):
+    value = case.get("quic_udp_buffer_mib", CFG.get("quic_udp_buffer_mib", 64))
+    return max(int(value), 1)
 
 
 def build_persistent_groups(cases):
@@ -527,7 +537,8 @@ def build_persistent_groups(cases):
             receiver = other_host(case["sender"])
             transport = persistent_transport(case, protocol)
             connections = case_quic_connections(case) if transport in ("quic", "both") else 1
-            key = (receiver, transport, connections)
+            udp_buffer = case_quic_udp_buffer_mib(case)
+            key = (receiver, transport, connections, udp_buffer)
             if key not in members:
                 members[key] = []
                 order.append(key)
@@ -536,13 +547,14 @@ def build_persistent_groups(cases):
             members[key].append(item)
     groups = []
     for key in order:
-        receiver, transport, connections = key
+        receiver, transport, connections, udp_buffer = key
         warmups, measured = build_schedule(members[key])
         groups.append(
             {
                 "receiver": receiver,
                 "transport": transport,
                 "quic_connections": connections,
+                "quic_udp_buffer_mib": udp_buffer,
                 "warmups": warmups,
                 "measured": measured,
             }
@@ -550,10 +562,17 @@ def build_persistent_groups(cases):
     return groups
 
 
-def start_persistent_server(receiver, transport, socket_path, quic_connections=1):
+def start_persistent_server(
+    receiver,
+    transport,
+    socket_path,
+    quic_connections=1,
+    quic_udp_buffer_mib=64,
+):
     qbin = CFG["qsync_bin"]
     port = int(CFG["data_port"])
     connections = int(quic_connections) if transport in ("quic", "both") else 1
+    udp_buffer = int(quic_udp_buffer_mib)
     parent = str(Path(socket_path).parent)
     call_on(
         receiver,
@@ -571,7 +590,7 @@ def start_persistent_server(receiver, transport, socket_path, quic_connections=1
         f"{shlex.quote(qbin)} server --start "
         f"--control-socket {shlex.quote(socket_path)} "
         f"--transport {transport} --port-range {port}-{port + connections - 1} "
-        f"--quic-connections {connections} --quic-udp-buffer 67108864B "
+        f"--quic-connections {connections} --quic-udp-buffer {udp_buffer}MiB "
         "--checkpoint-bytes 16777216B --checkpoint-interval 100ms "
         f"--idle-timeout 60000ms{tcp_buffer_arg}"
     )
@@ -588,7 +607,8 @@ def start_persistent_server(receiver, transport, socket_path, quic_connections=1
     ).stdout.strip()
     print(
         f"PERSISTENT server started receiver={receiver} transport={transport} "
-        f"quic_connections={connections} socket={socket_path} mode={mode}",
+        f"quic_connections={connections} quic_udp_buffer={udp_buffer}MiB "
+        f"socket={socket_path} mode={mode}",
         flush=True,
     )
 
@@ -1014,9 +1034,12 @@ def qsync_command(case, protocol, src, dst, persistent_socket=None):
         values.extend(["--inflight-chunks", str(int(case["inflight"]))])
     if "quic_connections" in case and not persistent_socket:
         values.extend(["--quic-connections", str(connections)])
-    if "quic_udp_buffer_mib" in case:
+    if "quic_udp_buffer_mib" in case or "quic_udp_buffer_mib" in CFG:
         values.extend(
-            ["--quic-udp-buffer", f"{int(case['quic_udp_buffer_mib'])}MiB"]
+            [
+                "--quic-udp-buffer",
+                f"{case_quic_udp_buffer_mib(case)}MiB",
+            ]
         )
     if CFG.get("tcp_socket_buffer_mib") is not None:
         values.extend(
@@ -1214,6 +1237,7 @@ def base_row(case, run_index, protocol, phase):
         "tcp_socket_buffer_mib": CFG.get("tcp_socket_buffer_mib", ""),
         "chunk_mib": "",
         "inflight": "",
+        "quic_udp_buffer_mib": case_quic_udp_buffer_mib(case),
         "size_mib": case["size_mib"],
         "delay_ms": case["delay_ms"],
         "loss_pct": case["loss_pct"],
@@ -1708,7 +1732,10 @@ def remote_main(args):
                 receiver = group["receiver"]
                 transport = group["transport"]
                 connections = int(group.get("quic_connections", 1))
-                socket_path = control_socket_path(receiver, transport, connections)
+                udp_buffer = int(group.get("quic_udp_buffer_mib", 64))
+                socket_path = control_socket_path(
+                    receiver, transport, connections, udp_buffer
+                )
                 update_status(
                     out_dir,
                     "running",
@@ -1717,6 +1744,7 @@ def remote_main(args):
                     group_receiver=receiver,
                     group_transport=transport,
                     group_quic_connections=connections,
+                    group_quic_udp_buffer_mib=udp_buffer,
                     completed_rows=len(rows),
                     total_runs=total_runs,
                     total_warmup=total_warmup,
@@ -1725,7 +1753,7 @@ def remote_main(args):
                 )
                 try:
                     start_persistent_server(
-                        receiver, transport, socket_path, connections
+                        receiver, transport, socket_path, connections, udp_buffer
                     )
                     for case, protocol, run_index, phase in group["warmups"]:
                         update_status(
@@ -1922,7 +1950,8 @@ def local_dry_run(args):
             print(
                 f"GROUP receiver={group['receiver']} "
                 f"transport={group['transport']} "
-                f"quic_connections={group.get('quic_connections', 1)}"
+                f"quic_connections={group.get('quic_connections', 1)} "
+                f"quic_udp_buffer={group.get('quic_udp_buffer_mib', 64)}MiB"
             )
             items = group["warmups"] + group["measured"]
             for case, protocol, run_index, phase in items:

@@ -623,6 +623,41 @@ fn real_binary_transfers_with_tcp_socket_buffer() {
 }
 
 #[test]
+fn real_binary_transfers_with_direct_write_mode() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--write-mode", "direct", "--verbose"],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    assert!(
+        stderr.contains("effective_write_mode="),
+        "expected write mode log, stderr={stderr}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn real_binary_auto_transfers_over_loopback_with_fake_ssh() {
     let dir = temp_dir();
     let source = dir.join("source.bin");
@@ -2182,6 +2217,68 @@ fn persistent_server_rejects_busy_attach_and_stop_cancels_active_session() {
 
     let mut buffer = [0u8; 64];
     assert_eq!(first_reader.read(&mut buffer).unwrap_or(0), 0);
+}
+
+#[test]
+fn persistent_server_write_mode_is_fixed_at_startup() {
+    let dir = temp_dir();
+    let socket = dir.join("qsync.sock");
+    let fake_ssh = fake_ssh(&dir);
+    let mut server = ForegroundServer::start(&dir, &socket, &["--write-mode", "direct"]);
+    let socket_arg = socket.to_str().unwrap();
+
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+
+    let rejected = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--server-socket", socket_arg, "--write-mode", "direct"],
+    )
+    .output()
+    .unwrap();
+    let rejected_stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!rejected.status.success(), "status={:?}", rejected.status);
+    assert!(
+        rejected_stderr.contains("--write-mode") && rejected_stderr.contains("--server-socket"),
+        "stderr={rejected_stderr}"
+    );
+    assert!(!dest.exists());
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--server-socket", socket_arg],
+    )
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    let log = strip_ansi(&fs::read_to_string(&server.log).unwrap_or_default());
+    assert!(
+        log.contains("requested_write_mode=direct"),
+        "expected forwarded write mode in server log: {log}"
+    );
+
+    let output = server.stop();
+    let stop_stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr={stop_stderr}");
+    server.assert_exited();
+    assert!(!socket.exists());
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

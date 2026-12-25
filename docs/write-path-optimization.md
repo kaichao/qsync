@@ -1,14 +1,14 @@
 # 接收端写路径优化方案（设计草案）
 
 - **状态**：Phase 0 微基准已完成（2026-12-22）；Phase 1 的 C1
-  单写者/写合并原型已实现，并在 50GE tmpfs 完成 A/B（2026-12-23）：
-  C1 相对默认 buffered 回退 38.7%–46.7%，不进入默认路径。C2 同 inode
-  对齐 `O_DIRECT` 原型已实现并完成 NVMe XFS/ext4 A/B 及 50GE tmpfs
-  回退回归（2026-12-23）：XFS 提升 276.7%–291.5%、ext4 提升
-  174.1%–198.1%，P1 基本不变，tmpfs 自动回退 C0 且无可见退化，
-  SHA/续传/direct fd 验证通过。C2 暂保留 `QSYNC_WRITE_MODE=c2`
-  opt-in，默认仍 `Buffered`；尚未修改协议、meta 布局或默认值，默认化
-  及 C1/C3 去留待决策。
+  单写者/写合并原型在 50GE tmpfs A/B 回退 38.7%–46.7%（2026-12-23），
+  已按“不进入默认路径”的结论于 2026-12-25 移除。C2 同 inode 对齐
+  `O_DIRECT` 原型完成 NVMe XFS/ext4 A/B 及 50GE tmpfs 回退回归
+  （2026-12-23）：XFS 提升 276.7%–291.5%、ext4 提升 174.1%–198.1%，
+  P1 基本不变，tmpfs 自动回退 C0 且无可见退化，SHA/续传/direct fd
+  验证通过。2026-12-25 C2 产品化为显式 `--write-mode buffered|direct`
+  （默认仍 buffered），移除 `QSYNC_WRITE_MODE` 原型环境变量和 C1 代码；
+  协议、meta 布局与默认值未变，C3 不启动。
 - **依据**：`experiments/reports/m9-hb-50ge.md` §7.5–§7.9：
   - 已确认通用瓶颈是接收端多个 worker 对同一 inode 的并发 buffered
     `pwrite` 争用，tmpfs 与 NVMe/XFS 都能复现。
@@ -201,8 +201,9 @@
   `experiments/results/m9-nvme-c2-ext4-20261223/` 和
   `experiments/results/m9-hb-50ge-c2-regress-20261223/`。结论：C2
   原型在已测 NVMe/XFS、ext4 显著正收益，P1 不变，tmpfs 回退无可见
-  退化；保留 opt-in、默认仍 `Buffered`，慢盘/网络文件系统兼容和默认化
-  待决策。
+  退化；当时保留 opt-in、默认仍 `Buffered`。2026-12-25 已产品化为显式
+  `--write-mode direct`（默认仍 buffered），慢盘/网络文件系统兼容仍
+  属显式选择注意事项，不做自动默认化。
 
 ### C3：多分片暂存 + 最终原子合并（回退候选）
 
@@ -315,22 +316,39 @@
   不支持/尾块回退）；C3 保留为回退候选。尚未修改产品代码、协议、
   meta 或默认值。raw 见
   `experiments/results/m9-write-path-phase0-20261222/`。
+- **C2 产品化（2026-12-25）**：`QSYNC_WRITE_MODE` 原型开关替换为正式
+  CLI `--write-mode buffered|direct`（默认 buffered）；`send
+  --write-mode direct` 透传一次性 server，常驻 server 在启动时固定且
+  `send --server-socket` 拒绝非默认值。接收端按请求模式记录实际生效值，
+  回退 buffered 时告警。C1 单写者原型和 `QSYNC_WRITE_MODE` 已移除，
+  C3 不启动。产品路径端到端小验证与归档见
+  `experiments/reports/m9-hb-50ge.md` §7.19。
 
-### Phase 1：原型实现（C1 A/B 回退，C2 原型验证通过；默认行为不变）
+### Phase 1：原型实现与 C2 产品化（C1 已移除；默认 buffered 不变）
 
-- **C1 原型（2026-12-22，2026-12-23 A/B 负结果）**：已新增
-  `ReceiverWriteMode` 和独立单写者组件，默认仍为 C0；server 通过
-  `QSYNC_WRITE_MODE=c1` 启用，见 §3 C1。`cargo fmt --all -- --check`、
-  workspace clippy 和测试通过。50GE tmpfs 32 GiB A/B 回退
-  38.7%–46.7%，不进入默认路径、不优先继续调优；C1 保留为 opt-in
-  原型。
-- **C2 原型（2026-12-23）**：已新增 `ReceiverWriteMode::Direct` 和
-  同 inode 对齐直接 I/O 写路径，默认仍为 C0；server 通过
-  `QSYNC_WRITE_MODE=c2` 启用，见 §3 C2。fmt/clippy/workspace 测试通过
-  （215 测试）；NVMe/XFS A/B 提升 276.7%–291.5%，NVMe/ext4 提升
-  174.1%–198.1%，P1 不变；50GE tmpfs 自动回退 C0 且无可见退化；
-  XFS/ext4 `kill -9` 续传、SHA、无 sidecar 和 direct fd 通过。C2 保留
-  opt-in，默认化待决策。
+- **C1 原型（2026-12-22，2026-12-23 A/B 负结果，2026-12-25 移除）**：
+  50GE tmpfs 32 GiB A/B 回退 38.7%–46.7%，不进入默认路径；原型代码、
+  `RECEIVER_SINGLE_WRITER_*` 常量、`single_writer_overhead` 和测试随后
+  移除，`ReceiverWriteMode` 仅保留 `Buffered`/`Direct`。
+- **C2 原型（2026-12-23）**：新增 `ReceiverWriteMode::Direct` 和同 inode
+  对齐直接 I/O 写路径；NVMe/XFS A/B 提升 276.7%–291.5%，NVMe/ext4
+  提升 174.1%–198.1%，P1 不变；50GE tmpfs 自动回退 C0 且无可见退化；
+  XFS/ext4 `kill -9` 续传、SHA、无 sidecar 和 direct fd 通过。
+- **C2 产品化（2026-12-25）**：
+  - CLI：`qsync send` 和 `qsync server` 新增 `--write-mode
+    buffered|direct`，默认 `buffered`；`send --write-mode direct` 仅向
+    一次性 server 的远端命令追加 `--write-mode direct`（默认值不写，
+    保持旧远端兼容）；`send --server-socket` 拒绝非默认写模式，常驻
+    server 通过 `server --start ... --write-mode direct` 启动时固定并
+    转发给 detached 子进程。
+  - 接收端：`Receiver` 保留对齐直接写、尾块回退和运行时降级；移除
+    `QSYNC_WRITE_MODE` 环境变量、C1 单写者组件（`QueuedWriter` 等）及
+    资源常量；`ReceiverStats.write_mode` 报告实际生效模式；server 日志
+    记录 `requested_write_mode`/`effective_write_mode`，请求 `direct`
+    但最终为 `buffered` 时告警。
+  - 不变量：`.part`/`.meta` 布局、帧格式、`fdatasync → bitmap/meta →
+    ACK_COMMIT` 顺序、`finish`/续传语义和 `--memory-limit` 预算检查
+    （`direct_io_overhead` 仅在 `Direct` 时计入）保持不变。
 - 后续 C3 及写后端的内部接口边界（实现时再定）：
   - 接收端写后端枚举/组件，封装 `write_frame`、`sync_pending`、
     `finish_merge`/`cleanup`；`Receiver::prepare` 根据已有 `.part` 或
@@ -339,8 +357,8 @@
   - 保持 `Receiver::config`、协议、meta 格式和 `finish` 外部语义不变。
   - 合并 reflink/拷贝失败时回退普通拷贝；所有失败路径保留原始
     meta/分片供续传或明确报错，不自动删除可恢复数据。
-- 先不增加用户侧默认行为变化；原型通过测试/实验开关对比，确认收益后
-  再决定默认启用、保留显式选项或回退。
+- 默认行为不变；C2 通过显式 `--write-mode direct` 选用，确认跨环境收益
+  后再考虑默认启用。
 
 ### Phase 2：A/B 与崩溃/兼容性验证
 
@@ -376,12 +394,12 @@
 环境，应保留 C0 作为回退或作为显式选择，不基于单次测量修改默认值；
 实现落地时同步更新 `docs/v0.1-implementation-spec.md`（sidecar/恢复语义
 如有变化）、`docs/roadmap.md`、实验报告和 `AGENTS.md`。
-- **C2 原型验证状态（2026-12-23）**：已测 NVMe/XFS、NVMe/ext4 正收益，
-  P1 不变，50GE tmpfs 自动回退 C0 无可见退化，SHA/续传/清理通过；
-  但慢盘（历史单流 `O_DIRECT` 约 134 MB/s）或网络/虚拟文件系统接受
-  `O_DIRECT` 却更慢的风险尚未覆盖，当前仅以 `QSYNC_WRITE_MODE=c2`
-  显式启用，默认仍 `Buffered`。是否默认启用、改为显式 CLI 选项或
-  保留 opt-in，以及 C1/C3 去留待决策。
+- **C2 决策（2026-12-25）**：C2 以显式 CLI `--write-mode direct` 产品化，
+  默认仍 `buffered`。已测 NVMe/XFS、NVMe/ext4 正收益，P1 不变，tmpfs
+  自动回退 buffered 无可见退化，SHA/续传/清理通过；慢盘（历史单流
+  `O_DIRECT` 约 134 MB/s）或网络/虚拟文件系统接受 `O_DIRECT` 却更慢的
+  风险尚未覆盖，因此不默认启用、不做运行时自动探测，用户显式选择前需
+  自行验证目标存储。C1 已移除，C3 不启动。产品路径验证见报告 §7.19。
 
 ## 5. 待确认问题
 
@@ -393,12 +411,12 @@
 - **已由 50GE tmpfs A/B 回答（2026-12-23）**：C1 单写者/写合并相对
   buffered 回退 38.7%–46.7%，不进入默认路径、不优先调优；C2 原型
   验证结果见 §3 C2 与上条。
-- **已由 C2 原型回答（2026-12-23）**：`open` 返回
-  `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 时自动回退 C0，运行中 direct 写返回这些
-  错误时降级并用 buffered 重试；尾块等非 4096 对齐帧走 buffered fd；
-  每 worker 一个 1 MiB 对齐缓冲并计入 `direct_io_overhead`。原型通过
-  `QSYNC_WRITE_MODE=c2` 显式启用，未做慢盘运行时探测；旧慢盘/NFS 等
-  接受 `O_DIRECT` 却更慢的风险仍是默认化的待决事项。
+- **已由 C2 原型/产品化回答（2026-12-23，2026-12-25）**：`open` 返回
+  `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 时自动回退 buffered，运行中 direct 写返回
+  这些错误时降级并用 buffered 重试；尾块等非 4096 对齐帧走 buffered fd；
+  每 worker 一个 1 MiB 对齐缓冲并计入 `direct_io_overhead`。产品通过
+  `--write-mode direct` 显式启用（默认 buffered），未做慢盘运行时探测；
+  旧慢盘/NFS 等接受 `O_DIRECT` 却更慢的风险保留为显式选择的注意事项。
 - 目标文件系统分布：生产环境是否以 XFS/Btrfs（可能有 reflink）为主，
   还是 ext4/网络文件系统占多数；这决定 C3 拷贝合并代价是否可接受。
 - 可接受的最大临时空间（是否允许无 reflink 时约 2× `file_size`）。

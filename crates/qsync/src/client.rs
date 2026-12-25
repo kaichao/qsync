@@ -21,7 +21,7 @@ use qsync_core::resource::{MemoryBudget, quic_udp_buffer_per_connection};
 use qsync_core::transfer::sender::{Progress, SenderOptions, SenderStats, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{DataPath, SendArgs, ServerTransport, parse_size};
+use crate::cli::{DataPath, SendArgs, ServerTransport, WriteMode, parse_size};
 use crate::quic;
 use crate::session::ControlChannel;
 use crate::socks::{Socks5Auth, Socks5Proxy};
@@ -88,6 +88,7 @@ pub fn run(args: SendArgs) -> Result<()> {
                 quic_connections: args.quic_connections,
                 quic_udp_buffer: args.quic_udp_buffer,
                 tcp_socket_buffer: args.tcp_socket_buffer,
+                write_mode: args.write_mode,
                 verbose: args.verbose,
                 checkpoint_bytes: args.checkpoint_bytes,
                 checkpoint_interval: args.checkpoint_interval,
@@ -502,10 +503,11 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
             && args.checkpoint_bytes == qsync_core::config::DEFAULT_CHECKPOINT_BYTES
             && args.checkpoint_interval
                 == Duration::from_millis(qsync_core::config::DEFAULT_CHECKPOINT_INTERVAL_MS)
-            && args.idle_timeout == Duration::from_secs(60);
+            && args.idle_timeout == Duration::from_secs(60)
+            && args.write_mode == WriteMode::Buffered;
         if !default_server_knobs {
             return Err(QsyncError::Config(
-                "--port-range, --quic-connections, --checkpoint-bytes, --checkpoint-interval and --idle-timeout apply at persistent server startup; do not pass non-default values with --server-socket"
+                "--port-range, --quic-connections, --checkpoint-bytes, --checkpoint-interval, --idle-timeout and --write-mode apply at persistent server startup; do not pass non-default values with --server-socket"
                     .into(),
             ));
         }
@@ -1615,6 +1617,7 @@ mod tests {
             &["--checkpoint-bytes", "32MiB"][..],
             &["--checkpoint-interval", "500ms"][..],
             &["--idle-timeout", "30s"][..],
+            &["--write-mode", "direct"][..],
         ] {
             let err = validate_args(&parse_send(extra)).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{extra:?}");

@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 
 use crate::error::Result;
 
-/// Alignment used by the prototype C2 direct I/O write path.
+/// Alignment used by the direct I/O write path.
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 
 /// Fixed-size heap buffer whose base address is aligned for direct I/O.

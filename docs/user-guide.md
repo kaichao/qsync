@@ -255,7 +255,8 @@ ssh node01 "qsync server --stop --control-socket /tmp/qsync.sock"
   socket 放到其他用户可写的目录。数据面使用每会话随机 token 的 `AUTH`。
 - server 侧参数以常驻进程启动时为准；`qsync send --server-socket` 传入非默认的
   `--port-range`、`--quic-connections`、`--checkpoint-bytes`、
-  `--checkpoint-interval` 或 `--idle-timeout` 会报配置错误（退出码 2）。
+  `--checkpoint-interval`、`--idle-timeout` 或 `--write-mode` 会报配置错误
+  （退出码 2）。
   `--parallel`、`--chunk-size`、`--overwrite`、`--blake3`、`--protocol` 以及
   `--quic-udp-buffer`（发送端 UDP 缓冲预算）仍按会话生效；QUIC 连接数由
   server 启动参数决定，`--parallel` 必须不少于该连接数。
@@ -263,6 +264,8 @@ ssh node01 "qsync server --stop --control-socket /tmp/qsync.sock"
   `server --tcp-socket-buffer SIZE` 固定接收侧 TCP listener/accepted
   socket 的 buffer，`send --server-socket --tcp-socket-buffer SIZE` 配置
   发送端 socket；需要两端同时生效时分别在 server 启动和 send 时指定。
+  接收端写模式同理，需要在 `server --start ... --write-mode direct` 启动时
+  固定；`send --server-socket` 不能携带非默认 `--write-mode`。
 - `--protocol` 行为：服务端仅提供 TCP 时用 TCP（显式 `quic` 报错）；仅提供
   QUIC 时用 QUIC（显式 `tcp` 报错）；`both` 下显式 `tcp`/`quic` 按指定传输，
   `auto` 在发送端本机可用 BBR 时直接选 TCP，不可用 BBR 时沿用 QUIC 握手
@@ -517,6 +520,24 @@ socket 请求 `SO_SNDBUF`/`SO_RCVBUF`。该值是每 socket 请求，内核通�
 的进程内存预算，内核 socket 缓冲上限约为每连接 4×SIZE（双向、内核翻倍），
 应按 `--parallel` 和可用内存评估。
 
+接收端写路径默认 `--write-mode buffered`（通过文件系统页缓存的 `pwrite`）。
+目标为本地 NVMe/XFS/ext4 等高速存储且多 worker 并发写同一目标文件时，可显式
+指定 `--write-mode direct`：接收端对 `.part` 另开 `O_DIRECT` fd，对 4096 字节
+对齐的帧执行对齐直接写，每 worker 增加 1 MiB 对齐缓冲（计入
+`--memory-limit` 检查）。该模式只在 `parallel > 1`、多 chunk 的传输中尝试；
+单 worker、单 chunk、非 4096 对齐尾块以及不支持 `O_DIRECT` 的文件系统
+（例如 tmpfs）自动回退 buffered，运行中遇到 `EINVAL`/`EOPNOTSUPP`/`ENOSYS`
+也会降级并用 buffered 重试当前帧，不改变 `.part`/`.meta` 格式、checkpoint
+或续传语义。`--verbose` 会记录请求与实际生效的写模式；请求 `direct` 但最终
+回退 buffered 时会告警。默认保持 buffered，慢盘/网络文件系统请先自行验证。
+一次性 server 由 `send --write-mode direct` 透传（例如
+`qsync send /data/src.bin host:/data/dst.bin --write-mode direct`）；常驻
+server 在启动时用 `server --start ... --write-mode direct` 固定，之后正常
+`send --server-socket` 复用（见 3.7 节）。在独立 NVMe 节点 8 GiB loopback
+验证中，XFS 的 P4–P16 接收吞吐相对 buffered 提升约 2.3–2.5 倍、ext4 约
+1.8–2.1 倍且接收端 sys CPU 大幅下降；tmpfs 自动回退后与 buffered 持平。
+完整结果见 [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.19。
+
 checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
 QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
 提交，吞吐明显下降。TCP 和磁盘目标已实测无回退，见
@@ -601,6 +622,31 @@ bond、单连接、上述文件不可读或探测失败时透明回退。实际�
 - 低 RTT 但高丢包的路径可能被 `auto` 判成 TCP；这种场景用
   `--protocol quic` 强制 QUIC。证书指纹错误/TLS alert 不会回退，传输直接
   失败。
+- 高 BDP 路径（例如数十 Gbps 链路配合 100–200 ms RTT）下，默认窗口/连接数
+  往往先于链路成为瓶颈；可以显式调优（默认值不变，`auto` 不会自动启用）：
+  - TCP+BBR：两端设置 `--tcp-socket-buffer 32MiB`，并按路径尝试
+    `--parallel 16`（常驻 server 需在 `server --start` 时同时指定
+    `--tcp-socket-buffer 32MiB`，发送端在 `send --server-socket` 指定；
+    一次性 server 由 `send` 透传）。在 50GE 仿真的 100/200 ms ×
+    0.01%/0.1%/1% 六个条件、32 GiB 下，`parallel=16` +
+    `tcp-socket-buffer=32MiB` 为 884.7–2643.9 MiB/s，较默认 TCP P8
+    提升约 12.5–16.4×；相同条件下 P16 高于 P32。`--parallel` 和
+    socket buffer 会按连接放大内存/内核缓冲，需结合可用内存和
+    `rmem_max`/`wmem_max` 设置。
+  - QUIC：一次性路径可用 `--quic-connections 8 --parallel 32
+    --inflight-chunks 2`；常驻 server 需在启动时指定
+    `--quic-connections 8`，发送端指定 `--parallel 32
+    --inflight-chunks 2`（UDP buffer 保持默认 64 MiB；提高到 128 MiB
+    只消除接收缓冲错误，在这组条件下无吞吐收益）。同六个条件、32 GiB
+    下为 578.4–1358.7 MiB/s，较默认 QUIC N1 提升约 5.3–7.7×，但仍比
+    调优后的 TCP+BBR 慢约 1.5–1.9×；发送端可用 BBR 时优先 TCP，QUIC
+    用于无 BBR 发送端或明确需要 UDP/QUIC 的场景。进一步放大 QUIC
+    流控窗口到每连接 64/128 MiB 也无吞吐收益（16 GiB 小验证约 -9%，
+    且内存与 UDP 接收缓冲错误增加），因此未提供窗口参数，保持默认
+    32 MiB 连接窗口/8 MiB stream 窗口。
+  - 这些显式参数只用于高 BDP 路径；低 RTT/LAN 继续保持默认，避免把特定
+    链路参数写死到默认路径。测量环境和完整矩阵见
+    [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.17–§7.18。
 
 ## 10. 命令行参数
 
@@ -624,6 +670,7 @@ qsync send <source> <user@host:path> [options]
 | `--quic-connections N` | 独立 QUIC 连接数；要求 N ≤ `--parallel` | 1，1～16 |
 | `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算，按连接均分 | 64 MiB |
 | `--tcp-socket-buffer SIZE` | 每 TCP 数据 socket 的 `SO_SNDBUF`/`SO_RCVBUF` 请求；仅显式指定时生效，未设置由 OS 自动调优；受 `net.core.rmem_max`/`wmem_max` 限制 | 未设置 |
+| `--write-mode buffered\|direct` | 接收端写路径；`direct` 尝试对齐 `O_DIRECT`，不支持的 FS/非对齐尾块/单 worker 自动回退 buffered；常驻 server 需启动时指定 | buffered |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` |
 | `--server-socket PATH` | 远端常驻 qsync server 的控制 socket；经 SSH `server --attach` 控制，支持 TCP/QUIC；服务端传输由启动参数决定 | 无 |
@@ -646,8 +693,8 @@ qsync send <source> <user@host:path> [options]
 `--protocol quic --data-path socks5` 是参数错误；`--socks5` 相关参数只能
 与 `--data-path socks5` 一起使用。`--server-socket` 复用远端常驻 server，
 支持 `--protocol tcp|quic|auto`；非默认 server 侧参数（含
-`--quic-connections`）不能与它一起使用，实际传输以 `ready` 中服务端提供的
-能力为准（见 3.7 节）。
+`--quic-connections`、`--write-mode direct`）不能与它一起使用，实际传输以
+`ready` 中服务端提供的能力为准（见 3.7 节）。
 `--connect-timeout` 同时控制直连、SSH 隧道本地连接以及 SOCKS5 连接+握手的
 单次尝试超时。
 `--tcp-socket-buffer` 是每 socket 的 TCP 发送/接收缓冲请求，只在显式传入时
@@ -667,7 +714,7 @@ QUIC，也不计入 `--memory-limit` 的进程内存预算（每连接缓冲内�
 qsync server --stdio [--transport tcp|quic|both] [--checkpoint-bytes SIZE] \
   [--checkpoint-interval DURATION] [--idle-timeout DURATION] \
   [--port-range A-B] [--quic-connections N] [--quic-udp-buffer SIZE] \
-  [--tcp-socket-buffer SIZE] [--verbose]
+  [--tcp-socket-buffer SIZE] [--write-mode buffered|direct] [--verbose]
 
 # 常驻模式（TCP/QUIC/both）
 qsync server --control-socket PATH [--transport tcp|quic|both] [server options]
@@ -680,7 +727,9 @@ qsync server --stop --control-socket PATH
 `--checkpoint-bytes`、`--checkpoint-interval`、`--idle-timeout` 也由
 `qsync send` 自动传入，手工执行时才需要显式指定。`--tcp-socket-buffer` 可
 由 `qsync send` 透传，也可在手工启动 server 时显式指定；在发送 `ready` 前
-设置到 TCP listener，accepted socket 继承该设置。
+设置到 TCP listener，accepted socket 继承该设置。`--write-mode` 同样由
+`qsync send --write-mode direct` 透传给一次性 server，或在常驻 server 启动时
+指定；`direct` 的不支持回退语义见第 9 节。
 
 `--control-socket` 启动前台常驻 server；`--start` 派生后台常驻进程并在
 就绪后输出 pid/socket；`--stop` 通过控制 socket 停止并清理。常驻模式支持

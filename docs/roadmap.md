@@ -94,11 +94,14 @@
 > 存储测试均未执行；面向
 > 具体环境的 50GE/LAG/NVMe/多 server 并发专项暂不启动（见 §10.5）。
 > 2026-12-23 完成 C1 单写者/写合并原型 50GE tmpfs A/B（回退
-> 38.7%–46.7%，保留 opt-in）和 C2 同 inode 对齐 `O_DIRECT` 原型验证：
-> NVMe/XFS A/B 提升 276.7%–291.5%，NVMe/ext4 提升 174.1%–198.1%，
-> P1 不变，XFS/ext4 `kill -9` 续传/SHA 通过，50GE tmpfs 自动回退 C0
-> 且与 buffered 无可见退化；C2 仍为 `QSYNC_WRITE_MODE=c2` opt-in，
-> 默认未改，默认化及 C1/C3 去留待决策（报告 §7.9）。
+> 38.7%–46.7%）和 C2 同 inode 对齐 `O_DIRECT` 原型验证：NVMe/XFS A/B
+> 提升 276.7%–291.5%，NVMe/ext4 提升 174.1%–198.1%，P1 不变，
+> XFS/ext4 `kill -9` 续传/SHA 通过，50GE tmpfs 自动回退 C0 且与
+> buffered 无可见退化（报告 §7.9）；2026-12-25 C2 已产品化为显式
+> `--write-mode buffered|direct`（默认仍 buffered），C1 原型与
+> `QSYNC_WRITE_MODE` 环境变量已移除，C3 不启动；8 GiB 产品路径验证通过
+> （XFS direct 相对 buffered +229.7%–248.1%、ext4 +179.1%–206.4%，
+> tmpfs 回退且 -0.0%），见报告 §7.19。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
@@ -316,6 +319,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--idle-timeout DURATION` | 接收端无有效帧多久后退出 | 60 s，> 0 | server |
 | `--port-range A-B` | 数据端口范围（TCP/UDP） | 临时端口 | server |
 | `--tcp-socket-buffer SIZE` | 每 TCP 数据 socket 的 `SO_SNDBUF`/`SO_RCVBUF` 请求；未设置由 OS 自动调优，受 `net.core.rmem_max`/`wmem_max` 限制 | 未设置，> 0 | client + server |
+| `--write-mode buffered\|direct` | 接收端写路径；`direct` 尝试对齐 `O_DIRECT`，不支持的 FS/非对齐尾块/单 worker 回退 buffered；一次性 server 由 send 透传，常驻 server 启动时固定 | buffered | server |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` | client |
 | `--remote-bin PATH` | 远端 qsync 路径 | `qsync` | client |
 | `--overwrite` | 覆盖目标/重建残留状态 | false | server |
@@ -324,7 +328,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--data-path auto\|direct\|ssh\|socks5` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制 SSH 隧道；`socks5` 强制外部 SOCKS5 TCP 代理；`ssh`/`socks5` 只支持 TCP | auto | client |
 | `--socks5 HOST:PORT` | 外部 SOCKS5 代理地址；仅配合 `--data-path socks5` | 无 | client |
 | `--socks5-user USER` / `--socks5-password PASSWORD` | 可选 RFC 1929 认证；必须成对，长度 1～255 字节 | 无 | client |
-| `--server-socket PATH` | 远端常驻 server 的 Unix socket；支持 `--protocol tcp|quic|auto`，非默认 server 侧参数（含 `--quic-connections`）不能传入 | 无 | client |
+| `--server-socket PATH` | 远端常驻 server 的 Unix socket；支持 `--protocol tcp|quic|auto`，非默认 server 侧参数（含 `--quic-connections`、`--write-mode direct`）不能传入 | 无 | client |
 | `--verbose` | 详细日志 | false | 双端 |
 
 约定：
@@ -355,6 +359,13 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
   socket 继承）；常驻 server 接收侧由启动参数固定，`send --server-socket
   --tcp-socket-buffer` 仅设置发送侧。内核可能翻倍/截断；qsync 记录实际
   生效值并在截断或失败时告警，不修改 sysctl；未设置时保持 OS 自动调优。
+- `--write-mode` 默认 `buffered`；`direct` 仅在 `parallel > 1`、多 chunk
+  的传输中尝试对 `.part` 对齐 `O_DIRECT` 写，每 worker 增加 1 MiB 对齐
+  缓冲并计入 `--memory-limit` 检查；不支持的 FS/非对齐尾块/单 worker 或
+  运行时 `EINVAL`/`EOPNOTSUPP`/`ENOSYS` 自动回退/降级 buffered，接收端
+  日志和 `--verbose` 记录实际模式，回退告警。一次性 server 由 `send
+  --write-mode direct` 透传（默认不写该参数以兼容旧远端）；常驻 server
+  在启动时固定，`send --server-socket` 传非默认值报配置错误（退出码 2）。
 
 ### 5.2 内存预算
 
@@ -650,6 +661,21 @@ required > budget => 退出码 2
   重复等环境专项暂不启动；通用 commit 等待流水线原型已完成，见下条。
   协议、默认并行度和 `auto` 策略未改；fmt/clippy/workspace 测试通过。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-25（C2 写路径产品化，C1 移除）**：将 C2 同 inode 对齐
+  `O_DIRECT` 从 `QSYNC_WRITE_MODE=c2` 原型升级为正式 CLI
+  `--write-mode buffered|direct`（默认 buffered）；`send --write-mode
+  direct` 透传一次性 server，常驻 server 在启动时固定且
+  `send --server-socket` 拒绝非默认值；接收端保留不支持 FS/非对齐
+  尾块/单 worker 回退和运行时降级，`ReceiverStats.write_mode` 与实际
+  日志记录生效模式，回退时告警。C1 单写者原型、相关常量/测试与
+  `QSYNC_WRITE_MODE` 环境变量一并移除；协议、meta、checkpoint/续传
+  语义和默认值不变；fmt/clippy/workspace 测试（217 项）通过。8 GiB
+  产品路径小验证（NVMe XFS/ext4 P4/P8/P16、tmpfs P8，warmup 1 +
+  measured 3）全部通过：XFS direct 相对 buffered +229.7%–248.1%、ext4
+  +179.1%–206.4%，接收端 sys CPU 大幅下降；tmpfs 自动回退且 -0.0% 无
+  退化；一次性 direct smoke、常驻启动参数固定和拒绝检查、XFS/ext4
+  P8 `kill -9` 续传均通过；raw 见 50GE 报告 §7.19 和
+  `experiments/results/m9-nvme-c2-product-20261225/`。C3 不启动。
 - **2026-12-22（后续取舍）**：按“通用工具功能和正确性优先”原则，
   50GE 完整 LAN 复测与矩阵脚本、50GE WAN qdisc/GSO/PHY 决策及正式矩阵、
   NVMe 存储到存储矩阵、bond/LAG 策略扩展验证与多常驻 server 并发实验、
@@ -836,6 +862,49 @@ required > budget => 退出码 2
   正式矩阵或窗口实现评估；默认值暂不修改。raw 见
   `experiments/results/m9-hb-50ge-wan-opt6-20261224/`，详见
   [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.16。
+- **2026-12-24（16 小时后台矩阵完成：WAN 默认/调优矩阵与 LAN 全量回归）**：
+  2026-12-24T06:35Z 启动、16:40Z 完成（约 10 小时 05 分），Phase
+  A1/A2/B1/B2/C/D 合计 183 measured + 61 warmup 全部 `rc=0`/size 通过，
+  measured 全部 SHA 通过；raw 归档到
+  `experiments/results/m9-hb-50ge-wan-16h-20261224/`（含 `raw_notes.md`
+  和 `SHA256SUMS`），测试后环境已恢复、自建 `/dev/shm` 目录已清理。
+  主要结果：调优 TCP P16+BUF32 6 条件 884.7–2643.9 MiB/s（默认 TCP
+  12.48–16.42×，P16 稳态 2637.4 优于 P32 2191.9）；调优 QUIC
+  N8+I2 6 条件 578.4–1358.7 MiB/s（默认 QUIC 5.31–7.67×，inflight=4
+  与 UDP 128 MiB 均无吞吐收益，UDP 128 仅消除 rcvbuf 错误），调优 TCP
+  在全部条件高 1.53–1.93×；默认 WAN 正式矩阵中 QUIC N1 全条件高于
+  TCP P8，`auto`（42/42 跨 B1/C/D）全部选 TCP+BBR；LAN 全量回归当前
+  二进制 TCP REV +13.9%、FWD +1.8%、P8 +15.4%，但 QUIC N8/N16
+  相对 12-18 基线 -8.7%/-12.6%、TCP P32 -6.0%，需旧/新二进制 A/B
+  归因。下一阶段建议：① 先做 LAN 小覆盖 A/B 归因（区分 commit 等待
+  流水线/其他代码改动与环境差异）；② 若继续提升 QUIC，做有界
+  flow-control window（当前 32/8 MiB）opt-in 实验后再决定是否产品化，
+  否则冻结 QUIC 在 N8+`parallel=32`+`inflight=2`；③ 将显式高 BDP
+  调优用法写入用户指南，保持默认值/`auto` 不变；后续评估 C2 `O_DIRECT`
+  产品化等通用功能。50GE NVMe 存储到存储和 200GE 仍暂不可做。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.17 和 §8、
+  [高带宽计划](../experiments/reports/m9-high-bandwidth-plan.md) §5.4。
+- **2026-12-25（50GE 最小验证 P1/P1B/P2 与显式调优文档化）**：
+  P1/P1B 用旧二进制 `a018e949...` 与当前二进制 `24a7ba4a...` 在
+  50GE LAN 做同轮 A/B（16 GiB 三 case 与 32 GiB QUIC N8/N16，全部
+  `rc=0`/size/SHA 通过）：new/old 差异为 -1.5%/-3.9%/+0.4%（16 GiB）
+  与 -1.5%/+0.8%（32 GiB），未复现 D 的 -8.7%/-12.6%，默认路径无
+  代码回归；本会话 QUIC 绝对吞吐约 1.24–1.37 GiB/s 低于 12-18/D，
+  属会话/节点状态差异。P2 QUIC 流控窗口原型（仓库外
+  `QSYNC_QUIC_WINDOW_MIB`，100ms/0.01%/50gbit、16 GiB、N8 P32
+  inflight=2）对比窗口 32/8/32、64/16/64、128/32/128 MiB，measured
+  中位数 1294.4/1176.1/1171.3 MiB/s，放大窗口无收益（-9.1%/-9.5%）
+  且内存与 UDP rcvbuf 错误增加；冻结 QUIC 调参，不新增
+  `--quic-window`，推荐 `--quic-connections 8 --parallel 32
+  --inflight-chunks 2`。显式高 BDP 调优（TCP `parallel=16` +
+  `--tcp-socket-buffer 32MiB`；QUIC 上述参数）已写入用户指南，默认值/
+  `auto` 不变；C2 `O_DIRECT` 产品化与 commit 流水线真实磁盘验证当时保留
+  为后续通用功能（C2 产品化同日完成，见下条）。raw 归档：
+  `experiments/results/m9-hb-50ge-p1-lan-ab-20261225/`、
+  `...-p1b-lan-32g-ab-20261225/`、
+  `...-p2-quic-window-20261225/`；详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.18 和 §8、
+  [高带宽计划](../experiments/reports/m9-high-bandwidth-plan.md) §5.4。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
   不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
@@ -1051,8 +1120,15 @@ v0.3.0 已发布，默认 `--quic-connections 1` 和 `--protocol auto` 不变；
   约为注入 + B PHY 底噪，GSO 46 分段粒度已量化）；qsync 产品路径
   1 GiB/32 GiB 烟测通过（32 GiB `auto` 选 TCP+BBR，205.7 MiB/s），
   正式矩阵已启动并按计划中止（保留 20 行 measured partial raw，转入单轮
-  优化探索）。详见
-  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.11。
+  优化探索）；2026-12-24 完成 16 小时后台矩阵（默认 WAN 6 条件正式矩阵、
+  调优 TCP/QUIC 6 条件矩阵、LAN 全量回归，共 183 measured + 61 warmup
+  全部通过；调优 TCP 884.7–2643.9 MiB/s、QUIC 578.4–1358.7 MiB/s，
+  默认值/auto 未改）。2026-12-25 完成最小验证：P1/P1B LAN 回归 A/B
+  未复现 QUIC N8/N16 降幅（无代码回归），P2 QUIC 流控窗口放大到
+  64/128 MiB 无吞吐收益，冻结 QUIC 调参；显式高 BDP 调优用法已写入
+  用户指南，默认不变。C2 `O_DIRECT` 写路径已产品化为 `--write-mode
+  buffered|direct`（默认 buffered，C1 原型移除）。详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.19。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
   后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
   必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
@@ -1140,10 +1216,10 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
 - **原则**：优先通用工具功能、正确性和跨环境收益；面向具体 50GE/LAG/
   NVMe 实验环境的优化与实验暂不启动，避免把环境特定参数或实现默认化。
 - **暂不启动**：
-  1. 优化后的 50GE 完整 LAN 复测矩阵及实验脚本预先维护；50GE WAN
-     正式矩阵已完成 6 条件仿真基线并完成 qsync 烟测，已于 2026-12-24
-     启动并按计划中止（保留 20 行 measured partial raw，转入单轮优化
-     探索；见 50GE 报告 §7.10–§7.11），不再列为暂不启动项；
+  1. 优化后的 50GE 完整 LAN 复测矩阵及 50GE WAN 正式矩阵已由
+     2026-12-24 16 小时矩阵完成（默认/调优 WAN 正式矩阵和 LAN 全量回归，
+     见 50GE 报告 §7.17），2026-12-25 最小验证完成 LAN 回归 A/B 归因和
+     QUIC 流控窗口原型（见报告 §7.18），不再列为暂不启动项；
   2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
      `pwrite` 路径的正确性、续传、提交不变量和独立 NVMe 单机最小验证
      已于 2026-12-22 完成（50GE 报告 §7.6），不再重复启动该最小验证；
@@ -1160,16 +1236,16 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
   上约 2.2 GiB/s 平台（T1 已约 2.25 GiB/s），仅靠增减同 inode 并发度
   未必突破；后续若优化写路径，需评估写合并、分片暂存后合并等方案和额外
   拷贝成本，并保持 ACK 前持久化顺序与内存有界。减少同 inode 并发写/
-  合并写作为后续通用候选：C1 单写者/写合并原型已于 2026-12-22 实现，
-  2026-12-23 在 50GE tmpfs 完成 32 GiB A/B（默认 buffered 对照），
-  回退 38.7%–46.7%，判定不进入默认路径、保留 opt-in 原型（默认仍为
-  buffered，仅 `QSYNC_WRITE_MODE=c1` 启用）。C2 同 inode 对齐
-  `O_DIRECT` 原型已实现（默认仍 buffered，仅 `QSYNC_WRITE_MODE=c2`
-  启用）并在 2026-12-23 完成验证：NVMe/XFS P4/P8/P16 提升
-  276.7%–291.5%，NVMe/ext4 提升 174.1%–198.1%，P1 基本不变，
-  XFS/ext4 `kill -9` 续传/SHA 通过；50GE tmpfs 自动回退 C0 且与
-  buffered 无可见退化（50GE 报告 §7.9）。C2 暂保留 opt-in，默认化及
-  C1/C3 去留待决策；C3 尚未实现或启动。候选设计与验证结果见
+  合并写作为后续通用候选：C1 单写者/写合并原型 2026-12-23 在 50GE
+  tmpfs 完成 32 GiB A/B，回退 38.7%–46.7%，判定不进入默认路径，原型
+  已于 2026-12-25 移除。C2 同 inode 对齐 `O_DIRECT` 在 2026-12-23
+  完成验证：NVMe/XFS P4/P8/P16 提升 276.7%–291.5%，NVMe/ext4 提升
+  174.1%–198.1%，P1 基本不变，XFS/ext4 `kill -9` 续传/SHA 通过；
+  50GE tmpfs 自动回退 C0 且与 buffered 无可见退化（50GE 报告 §7.9）。
+  2026-12-25 C2 已产品化为显式 `--write-mode buffered|direct`（默认
+  仍 buffered），`QSYNC_WRITE_MODE` 原型开关已移除，协议/meta/默认值
+  不变；慢盘/网络文件系统未自动探测，属显式可选调优。C3 不启动。
+  候选设计与验证结果见
   [write-path-optimization.md](write-path-optimization.md)。上述环境
   专项仍暂不启动。
 - **启动条件**：50GE 实验环境或 NVMe 硬件重新可用且有明确实验需求，

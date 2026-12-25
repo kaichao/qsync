@@ -5,10 +5,7 @@
 
 use std::fs;
 
-use crate::config::{
-    DEFAULT_BUFFER_SIZE, DEFAULT_MEMORY_CAP, DEFAULT_READ_BUFFER_SIZE,
-    RECEIVER_SINGLE_WRITER_BATCH_BYTES, RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES,
-};
+use crate::config::{DEFAULT_BUFFER_SIZE, DEFAULT_MEMORY_CAP, DEFAULT_READ_BUFFER_SIZE};
 use crate::error::{QsyncError, Result};
 use crate::protocol::frame::MAX_FRAME_PAYLOAD;
 
@@ -47,17 +44,7 @@ pub fn quic_overhead(parallel: usize, connections: usize, udp_buffer: u64) -> u6
         .saturating_add(parallel as u64 * QUIC_STREAM_OVERHEAD_BYTES)
 }
 
-/// Bounded queue and coalescing buffer used by the C1 prototype.
-pub fn single_writer_overhead(parallel: usize) -> u64 {
-    let queued_frames = parallel
-        .max(1)
-        .saturating_mul(RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES) as u64;
-    queued_frames
-        .saturating_mul(MAX_FRAME_PAYLOAD as u64)
-        .saturating_add(RECEIVER_SINGLE_WRITER_BATCH_BYTES as u64)
-}
-
-/// Per-worker aligned frame buffer used by the C2 prototype.
+/// Per-worker aligned frame buffer used by the direct I/O write path.
 pub fn direct_io_overhead(parallel: usize) -> u64 {
     parallel.max(1) as u64 * MAX_FRAME_PAYLOAD as u64
 }
@@ -188,20 +175,6 @@ mod tests {
         assert_eq!(
             quic_udp_buffer_per_connection(8 * 1024 * 1024, 16),
             MIN_QUIC_UDP_BUFFER_BYTES
-        );
-    }
-
-    #[test]
-    fn single_writer_overhead_covers_queue_and_batch() {
-        assert_eq!(
-            single_writer_overhead(8),
-            8 * RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES as u64 * MAX_FRAME_PAYLOAD as u64
-                + RECEIVER_SINGLE_WRITER_BATCH_BYTES as u64
-        );
-        assert_eq!(
-            single_writer_overhead(0),
-            RECEIVER_SINGLE_WRITER_INFLIGHT_FRAMES as u64 * MAX_FRAME_PAYLOAD as u64
-                + RECEIVER_SINGLE_WRITER_BATCH_BYTES as u64
         );
     }
 

@@ -1,0 +1,235 @@
+{
+  "description": "M9 high-bandwidth plan, 50GE WAN tuned QUIC formal matrix: 100/200 ms x 0.01/0.1/1% loss, 50gbit, 32 GiB, N=8 parallel=32, inflight=2/4, UDP buffer 64 MiB. Host endpoints and runtime overrides are supplied locally so this file records no deployment details.",
+  "base_config": "m9-hb-50ge.json",
+  "netem_limit": 1000000,
+  "cases": [
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P001-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 0.01% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P001-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 0.01% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P01-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 0.1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P01-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 0.1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P1-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D100-P1-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 100ms 1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P001-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 0.01% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P001-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 0.01% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P01-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 0.1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P01-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 0.1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P1-I2",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 2,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=2 udp_buffer=64MiB"
+    },
+    {
+      "name": "HB50-WTUNED-QUIC-D200-P1-I4",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "quic"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 32,
+      "quic_connections": 8,
+      "inflight": 4,
+      "quic_udp_buffer_mib": 64,
+      "verify": true,
+      "note": "50GE WAN forward tuned QUIC matrix, 200ms 1% loss 50gbit, 32 GiB, N=8 parallel=32 inflight=4 udp_buffer=64MiB"
+    }
+  ]
+}

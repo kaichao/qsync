@@ -234,3 +234,123 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
   （`m9-hb-50ge-wan.json`，保留 20 行 measured partial raw，转入单轮
   优化探索）；200GE 尚未评估。
 - 各阶段预注册的判定/停止条件，以及原始结果目录和报告命名。
+
+## 5. 后续工作候选与 16 小时矩阵（2026-12-24）
+
+50GE WAN QUIC `--inflight-chunks 2` 探索（50GE 报告 §7.16）之后，候选
+工作按“通用工具功能优先、避免单一环境过度优化”的原则分为三类；默认值
+暂不修改。
+
+### 5.1 独立实验（不改产品默认）
+
+- **opt7：QUIC N8 `--inflight-chunks 4`**：32 GiB、100 ms/0.01%/50gbit，
+  对照 opt6 N8 的 1346.9 MiB/s，观察超过 inflight=2 后的收益以及接收端
+  CPU/RSS、UDP rcvbuf 错误是否恶化。
+- **两端 QUIC UDP buffer 128 MiB**：针对 opt6 的 recv UDP rcvbuf 错误
+  2345、接收端 CPU 696.5% 和 RSS 409.7 MiB；需扩展实验脚本的常驻
+  server 启动参数透传（实验脚本改动，不是产品代码）。
+- **TCP P32+BUF32 32 GiB 稳态**：opt3/4 只有 8 GiB、P16；验证 TCP 在
+  50GE WAN 稳态下是否还能高于 2086.8 MiB/s。
+- **QUIC N8 `chunk=16MiB` + `inflight=2`**：探索 chunk 与窗口匹配，优先级
+  低于 opt7。
+
+### 5.2 产品功能候选（默认不变、通用能力）
+
+- **可配置 QUIC 流控窗口**：例如 `--quic-window SIZE`，显式调整每连接/
+  每 stream flow-control window，默认保持 32 MiB/8 MiB，并纳入
+  `--memory-limit` 约束。依据：opt6 N8 仅为 32 MiB/conn 窗口理论上限
+  2560 MiB/s 的 53%。
+- **C2 `O_DIRECT` 写路径产品化（2026-12-25 已完成）**：已把
+  `QSYNC_WRITE_MODE=c2` 原型做成显式 CLI `--write-mode buffered|direct`
+  （默认 buffered），对 tmpfs/不支持直接 I/O 的文件系统和不支持的对齐
+  场景自动回退；数值形式窗口参数和自动探测不提供。已有 NVMe/XFS 提升约
+  276–292%、ext4 约 174–198%、tmpfs 无可见回退证据（50GE 报告 §7.9），
+  产品路径 8 GiB 验证通过（XFS direct 相对 buffered +229.7%–248.1%、
+  ext4 +179.1%–206.4%，tmpfs 回退且 -0.0%），详见报告 §7.19 和
+  `experiments/results/m9-nvme-c2-product-20261225/`；C1 原型已移除。
+- **接收端 commit 流水线**：已有 loopback 原型，将 `fdatasync`/commit
+  等待与下一 chunk 接收重叠；需真实 NVMe/磁盘验证后再决定是否进入默认
+  路径。
+- **暂不推荐**：修改 TCP socket buffer 默认值或自动探测；QUIC 自动连接数/
+  自动调参。保持当前“显式选项、默认保持通用行为”的边界。
+
+### 5.3 平台级实验矩阵
+
+- **50GE WAN 6 条件正式矩阵**：100/200 ms × 0.01%/0.1%/1%，32 GiB，
+  `tcp/quic/auto`，3 repeats + warmup；需先冻结最终推荐参数（TCP
+  P16+BUF32、QUIC N8+推荐 inflight/窗口），补齐原中止的正式矩阵。
+- **50GE LAN 全量回归**：优化后只重跑过 TCP 流均衡子集（21+21 measured），
+  原 39/39 是优化前基线；重跑确认 `flow_balance` 对 TCP/QUIC/`auto` 的
+  LAN 结果无系统性回退。
+- **10GE 扩展/反向/老内核矩阵**：QUIC N=4/8、TCP P8/P32、反向、老内核
+  CUBIC；属于补全性矩阵，优先级次之。
+- **50GE NVMe 存储到存储 / 200GE**：当前节点无本地 NVMe（磁盘写入仅约
+  0.4–0.6 GB/s），200GE 缺少环境，暂不可做。
+
+### 5.4 2026-12-24 16 小时后台矩阵（已完成）
+
+利用约 16 小时空窗口，在远端后台队列执行以下阶段；各阶段独立记录
+status/log，单阶段失败后继续下一阶段。总规模约 183 measured + 61 warmup，
+预计 11–13 小时：
+
+| 阶段 | 内容 | 规模 | 预计 |
+|---|---|---:|---:|
+| A | opt7 调优小矩阵：100 ms/0.01%，32 GiB；QUIC N8 `parallel=32` `inflight=2/4` × UDP buffer 64/128 MiB（两端）+ TCP `parallel=16/32` + `--tcp-socket-buffer 32MiB`；warmup 1 + repeat 3 | 18 measured + 6 warmup | 45–60 分钟 |
+| B1 | WAN 调优 TCP/auto 6 条件：`parallel=16` + `--tcp-socket-buffer 32MiB`；warmup 1 + repeat 3 | 36 + 12 | 1.5–2 小时 |
+| B2 | WAN 调优 QUIC 6 条件：N8 `parallel=32`、UDP buffer 64 MiB，`inflight=2/4` 两臂；warmup 1 + repeat 3 | 36 + 12 | 1.5–2 小时 |
+| C | 50GE WAN 默认正式矩阵：`m9-hb-50ge-wan.json`，6 条件 × `tcp/quic/auto`；warmup 1 + repeat 3 | 54 + 18 | 6–7 小时 |
+| D | 50GE LAN 全量回归：`m9-hb-50ge.json` LAN/扫描子集；warmup 1 + repeat 3 | 39 + 13 | 约 1 小时 |
+
+- 新增调优矩阵配置 `experiments/configs/m9-hb-50ge-wan-tuned-tcp.json`
+  （Phase B1）和 `experiments/configs/m9-hb-50ge-wan-tuned-quic.json`
+  （Phase B2）；Phase A 使用运行时配置；Phase C/D 使用现有配置。
+- `run_m9_hb.py` 增加常驻 server 侧 `--quic-udp-buffer` 配置透传（默认
+  仍为 64 MiB），用于 Phase A 的两端 128 MiB 对比。
+- **完成情况**：2026-12-24T06:35:07Z 启动、16:40:02Z 完成（约 10 小时
+  05 分），六阶段（A1 12+4、A2 6+2、B1 36+12、B2 36+12、C 54+18、
+  D 39+13）全部 `rc=0`；合计 183 measured + 61 warmup，全部
+  `size_ok=true`，measured 全部 `sha_ok=true`。raw 已归档到
+  `experiments/results/m9-hb-50ge-wan-16h-20261224/`（含各阶段 `out/`、
+  config、orchestrate/runner/leaf 脚本、`raw_notes.md`、`SHA256SUMS`）；
+  环境恢复与清理已复核。结果与分析见
+  [m9-hb-50ge.md](m9-hb-50ge.md) §7.17 和 §8。
+- **主要结果**：
+  - A1 opt7：QUIC N8 `inflight=2/4` × UDP 64/128 MiB 四臂均约
+    1348–1360 MiB/s；`inflight=4` 无收益，UDP 128 MiB 消除 rcvbuf 错误
+    但无吞吐提升，N8 平台约 1.35 GiB/s。
+  - A2：TCP P16+BUF32 稳态 2637.4 MiB/s，优于 P32 2191.9。
+  - B1：WAN 调优 TCP/auto 6 条件 884.7–2643.9 MiB/s（`auto` 全部选
+    TCP+BBR），相对默认 TCP 提升 12.48–16.42×。
+  - B2：WAN 调优 QUIC N8+I2 6 条件 578.4–1358.7 MiB/s（`inflight=4`
+    基本持平），相对默认 QUIC 提升 5.31–7.67×；调优 TCP 高 1.53–1.93×。
+  - C：默认 WAN 6 条件正式矩阵完成；默认 QUIC N1 全条件高于 TCP P8，
+    `auto` 等于默认 TCP。
+  - D：LAN 全量回归完成；TCP REV +13.9%、FWD +1.8%、P8 +15.4%，但
+    QUIC N8/N16 -8.7%/-12.6%、TCP P32 -6.0% 相对旧二进制需 A/B 复核。
+- **对 §5.1–§5.3 的更新**：§5.1 的 opt7（inflight=4）和 UDP 128 MiB
+  已证伪、TCP P32+BUF32 稳态低于 P16，QUIC chunk16 未运行并降优先级；
+  §5.2 的 QUIC 流控窗口仅在继续提升 QUIC 时做有界窗口实验后再决定是否
+  产品化，C2 产品化与 commit 流水线真实磁盘验证保留为后续通用功能，
+  TCP socket buffer 默认/自动探测与 QUIC 自动调参继续不改；§5.3 的
+  50GE WAN 正式矩阵和 LAN 全量回归已完成，10GE 扩展/反向/老内核仍为
+  补全性次优项，NVMe 存储到存储和 200GE 受环境限制暂不可做。
+- **2026-12-25 最小验证补充（已完成）**：按“最小数据 → 原型验证 →
+  通过后再改产品代码”执行，不重跑完整矩阵，默认值/`auto` 不变。
+  - P1/P1B LAN 回归 A/B（16 GiB 三 case + 32 GiB QUIC N8/N16，old/new
+    各 warmup 1 + measured 1–2）：new/old 差异 -1.5%/-3.9%/+0.4% 与
+    -1.5%/+0.8%，未复现 D 的 -8.7%/-12.6%，当前默认路径无代码回归，
+    无需修改产品代码；本会话 QUIC 绝对吞吐（约 1.24–1.37 GiB/s）低于
+    12-18/D，属会话/节点状态差异。raw：
+    `experiments/results/m9-hb-50ge-p1-lan-ab-20261225/`、
+    `...-p1b-lan-32g-ab-20261225/`。
+  - P2 QUIC 流控窗口原型（仓库外 `QSYNC_QUIC_WINDOW_MIB`，100ms/0.01%/
+    50gbit、16 GiB、N8 P32 inflight=2）：窗口 32/8/32、64/16/64、
+    128/32/128 MiB 的 measured 中位数为 1294.4/1176.1/1171.3 MiB/s，
+    放大窗口无收益且内存/UDP rcvbuf 错误增加；冻结 QUIC 调参，不新增
+    `--quic-window`，推荐 N8+`parallel=32`+`inflight=2`。raw：
+    `experiments/results/m9-hb-50ge-p2-quic-window-20261225/`。
+  - P3 文档：显式高 BDP 调优用法已写入 `docs/user-guide.md`（TCP
+    `parallel=16`+`--tcp-socket-buffer 32MiB`；QUIC
+    `--quic-connections 8`+`parallel=32`+`--inflight-chunks 2`），默认
+    保持不变；C2 `O_DIRECT` 产品化与 commit 流水线真实磁盘验证保留为
+    后续通用功能。详见 [m9-hb-50ge.md](m9-hb-50ge.md) §7.18 和 §8。

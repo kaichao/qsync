@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::ServerTransport;
+use crate::cli::{ServerTransport, WriteMode};
 
 /// Build an SSH command with the options shared by the control channel and
 /// the data tunnel.
@@ -243,6 +243,7 @@ pub struct RemoteServerOptions<'a> {
     pub quic_connections: usize,
     pub quic_udp_buffer: u64,
     pub tcp_socket_buffer: Option<u64>,
+    pub write_mode: WriteMode,
     pub verbose: bool,
     pub checkpoint_bytes: u64,
     pub checkpoint_interval: Duration,
@@ -271,6 +272,9 @@ pub fn remote_command(options: RemoteServerOptions<'_>) -> String {
     if let Some(size) = options.tcp_socket_buffer {
         command.push_str(" --tcp-socket-buffer ");
         command.push_str(&shell_escape(&format!("{size}B")));
+    }
+    if options.write_mode == WriteMode::Direct {
+        command.push_str(" --write-mode direct");
     }
     command.push_str(" --checkpoint-bytes ");
     command.push_str(&shell_escape(&format!("{}B", options.checkpoint_bytes)));
@@ -343,6 +347,7 @@ mod tests {
             quic_connections: 1,
             quic_udp_buffer: 64 * 1024 * 1024,
             tcp_socket_buffer: Some(32 * 1024 * 1024),
+            write_mode: WriteMode::Buffered,
             verbose: true,
             checkpoint_bytes: 256 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(2),
@@ -371,6 +376,7 @@ mod tests {
             quic_connections: 4,
             quic_udp_buffer: 128 * 1024 * 1024,
             tcp_socket_buffer: None,
+            write_mode: WriteMode::Buffered,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),
@@ -383,6 +389,28 @@ mod tests {
     }
 
     #[test]
+    fn builds_remote_command_with_direct_write_mode() {
+        let command = remote_command(RemoteServerOptions {
+            remote_bin: "qsync",
+            transport: ServerTransport::Tcp,
+            port_range: None,
+            quic_connections: 1,
+            quic_udp_buffer: 64 * 1024 * 1024,
+            tcp_socket_buffer: None,
+            write_mode: WriteMode::Direct,
+            verbose: false,
+            checkpoint_bytes: 1024,
+            checkpoint_interval: Duration::from_millis(250),
+            idle_timeout: Duration::from_secs(60),
+        });
+        assert!(command.contains("--write-mode direct"), "command={command}");
+        assert!(
+            command.ends_with("--idle-timeout '60000ms'"),
+            "command={command}"
+        );
+    }
+
+    #[test]
     fn builds_both_transport_command() {
         let command = remote_command(RemoteServerOptions {
             remote_bin: "qsync",
@@ -391,6 +419,7 @@ mod tests {
             quic_connections: 2,
             quic_udp_buffer: 64 * 1024 * 1024,
             tcp_socket_buffer: None,
+            write_mode: WriteMode::Buffered,
             verbose: false,
             checkpoint_bytes: 1024,
             checkpoint_interval: Duration::from_millis(250),

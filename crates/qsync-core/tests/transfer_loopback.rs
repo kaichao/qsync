@@ -13,7 +13,7 @@ use qsync_core::checksum::{ChunkHasher, frame_checksum};
 use qsync_core::chunk::ChunkPlan;
 use qsync_core::protocol::frame::{self, FrameReader, FrameType, MAX_FRAME_PAYLOAD};
 use qsync_core::transfer::DataStream;
-use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMode};
+use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverStats, ReceiverWriteMode};
 use qsync_core::transfer::sender::{SenderOptions, send, send_streams};
 
 fn temp_dir() -> PathBuf {
@@ -566,7 +566,6 @@ fn hard_link_fallback_crash_between_link_and_unlink_resumes() {
 #[test]
 fn stale_sender_bitmap_resends_committed_chunk_idempotently() {
     stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::Buffered);
-    stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::SingleWriter);
     stale_sender_bitmap_resends_committed_chunk_idempotently_with(ReceiverWriteMode::Direct);
 }
 
@@ -716,7 +715,7 @@ fn run_loopback_case_with_mode_in(
     checkpoint_interval: Duration,
     max_elapsed: Option<Duration>,
     write_mode: ReceiverWriteMode,
-) {
+) -> (ReceiverStats, ReceiverStats) {
     let dir = temp_dir_in(base);
     let source_path = dir.join("source.bin");
     let dest_path = dir.join("dest.bin");
@@ -791,24 +790,16 @@ fn run_loopback_case_with_mode_in(
     receiver_handle.join().unwrap();
     assert_eq!(run_stats.completed_chunks, plan.chunk_count());
     assert_eq!(finish_stats.completed_chunks, plan.chunk_count());
+    if write_mode == ReceiverWriteMode::Buffered {
+        assert_eq!(run_stats.write_mode, ReceiverWriteMode::Buffered);
+        assert_eq!(finish_stats.write_mode, ReceiverWriteMode::Buffered);
+    }
     assert_eq!(std::fs::read(&dest_path).unwrap(), data);
     assert!(!dir.join("dest.bin.qsync.part").exists());
     assert!(!dir.join("dest.bin.qsync.meta").exists());
 
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn single_writer_loopback_handles_parallel_chunks_and_tail() {
-    run_loopback_case_with_mode(
-        17 * 1024 * 1024 + 1234,
-        4,
-        2,
-        4 * 1024 * 1024,
-        Duration::from_millis(50),
-        None,
-        ReceiverWriteMode::SingleWriter,
-    );
+    (run_stats, finish_stats)
 }
 
 #[test]
@@ -822,6 +813,22 @@ fn direct_loopback_handles_parallel_chunks_and_tail() {
         None,
         ReceiverWriteMode::Direct,
     );
+}
+
+#[test]
+fn direct_loopback_single_worker_reports_buffered() {
+    let (run_stats, finish_stats) = run_loopback_case_with_mode_in(
+        &std::env::temp_dir(),
+        5 * 1024 * 1024 + 1234,
+        1,
+        2,
+        4 * 1024 * 1024,
+        Duration::from_millis(50),
+        None,
+        ReceiverWriteMode::Direct,
+    );
+    assert_eq!(run_stats.write_mode, ReceiverWriteMode::Buffered);
+    assert_eq!(finish_stats.write_mode, ReceiverWriteMode::Buffered);
 }
 
 #[cfg(target_os = "linux")]
@@ -840,12 +847,28 @@ fn is_tmpfs(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn direct_loopback_falls_back_on_tmpfs() {
+fn direct_loopback_matches_tmpfs_support_or_falls_back() {
     let shm = Path::new("/dev/shm");
     if !is_tmpfs(shm) {
         return;
     }
-    run_loopback_case_with_mode_in(
+    let probe = shm.join(format!(
+        "qsync-direct-probe-{}-{}.bin",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::write(&probe, b"").unwrap();
+    let supported = qsync_core::fileio::open_direct_write(&probe).is_ok();
+    std::fs::remove_file(&probe).ok();
+    let expected = if supported {
+        ReceiverWriteMode::Direct
+    } else {
+        ReceiverWriteMode::Buffered
+    };
+    let (run_stats, finish_stats) = run_loopback_case_with_mode_in(
         shm,
         17 * 1024 * 1024 + 1234,
         4,
@@ -855,6 +878,8 @@ fn direct_loopback_falls_back_on_tmpfs() {
         None,
         ReceiverWriteMode::Direct,
     );
+    assert_eq!(run_stats.write_mode, expected);
+    assert_eq!(finish_stats.write_mode, expected);
 }
 
 #[test]

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::ServerArgs;
+use crate::cli::{ServerArgs, WriteMode};
 use crate::server::{run_transport_session, send_error};
 
 const OP_ATTACH: &str = "attach\n";
@@ -135,34 +135,7 @@ pub fn start(args: ServerArgs) -> Result<()> {
 
     let exe = std::env::current_exe()
         .map_err(|err| QsyncError::Internal(format!("resolve qsync executable: {err}")))?;
-    let mut command = Command::new(exe);
-    command.arg("server").arg("--control-socket").arg(&path);
-    command.arg("--transport").arg(args.transport.as_str());
-    command
-        .arg("--checkpoint-bytes")
-        .arg(format!("{}B", args.checkpoint_bytes));
-    command
-        .arg("--checkpoint-interval")
-        .arg(format!("{}ms", args.checkpoint_interval.as_millis()));
-    command
-        .arg("--idle-timeout")
-        .arg(format!("{}ms", args.idle_timeout.as_millis()));
-    command
-        .arg("--quic-connections")
-        .arg(args.quic_connections.to_string());
-    command
-        .arg("--quic-udp-buffer")
-        .arg(format!("{}B", args.quic_udp_buffer));
-    if let Some(size) = args.tcp_socket_buffer {
-        command.arg("--tcp-socket-buffer").arg(format!("{size}B"));
-    }
-    if let Some(range) = &args.port_range {
-        command.arg("--port-range").arg(range);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut command = start_command(&exe, &args, &path);
 
     // SAFETY: `setsid` is async-signal-safe and detaches the child from the
     // SSH session so the server survives the launching command exiting.
@@ -203,6 +176,41 @@ pub fn start(args: ServerArgs) -> Result<()> {
         }
         thread::sleep(SOCKET_POLL_INTERVAL);
     }
+}
+
+fn start_command(exe: &Path, args: &ServerArgs, path: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.arg("server").arg("--control-socket").arg(path);
+    command.arg("--transport").arg(args.transport.as_str());
+    command
+        .arg("--checkpoint-bytes")
+        .arg(format!("{}B", args.checkpoint_bytes));
+    command
+        .arg("--checkpoint-interval")
+        .arg(format!("{}ms", args.checkpoint_interval.as_millis()));
+    command
+        .arg("--idle-timeout")
+        .arg(format!("{}ms", args.idle_timeout.as_millis()));
+    command
+        .arg("--quic-connections")
+        .arg(args.quic_connections.to_string());
+    command
+        .arg("--quic-udp-buffer")
+        .arg(format!("{}B", args.quic_udp_buffer));
+    if let Some(size) = args.tcp_socket_buffer {
+        command.arg("--tcp-socket-buffer").arg(format!("{size}B"));
+    }
+    if args.write_mode == WriteMode::Direct {
+        command.arg("--write-mode").arg(args.write_mode.as_str());
+    }
+    if let Some(range) = &args.port_range {
+        command.arg("--port-range").arg(range);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 pub fn stop(args: &ServerArgs) -> Result<()> {
@@ -608,5 +616,64 @@ impl SocketGuard {
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         self.remove();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::{Cli, Command as CliCommand};
+
+    fn parse_server(args: &[&str]) -> ServerArgs {
+        let mut argv = vec!["qsync", "server"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            CliCommand::Server(args) => args,
+            _ => panic!("expected server command"),
+        }
+    }
+
+    fn command_args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn start_command_forwards_direct_write_mode_only() {
+        let args = parse_server(&[
+            "--control-socket",
+            "/tmp/qsync.sock",
+            "--start",
+            "--write-mode",
+            "direct",
+        ]);
+        let command = start_command(
+            Path::new("/usr/bin/qsync"),
+            &args,
+            Path::new("/tmp/qsync.sock"),
+        );
+        let argv = command_args(&command);
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--write-mode" && pair[1] == "direct"),
+            "args={argv:?}"
+        );
+
+        let args = parse_server(&["--control-socket", "/tmp/qsync.sock", "--start"]);
+        let command = start_command(
+            Path::new("/usr/bin/qsync"),
+            &args,
+            Path::new("/tmp/qsync.sock"),
+        );
+        let argv = command_args(&command);
+        assert!(
+            !argv.iter().any(|arg| arg == "--write-mode"),
+            "args={argv:?}"
+        );
     }
 }

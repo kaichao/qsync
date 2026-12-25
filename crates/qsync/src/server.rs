@@ -17,7 +17,7 @@ use qsync_core::transfer::DataStream;
 use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMode};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{ServerArgs, ServerMode, ServerTransport};
+use crate::cli::{ServerArgs, ServerMode, ServerTransport, WriteMode};
 use crate::quic::{QuicServer, QuicSession, QuicShard};
 
 pub fn run(args: ServerArgs) -> Result<()> {
@@ -30,11 +30,17 @@ pub fn run(args: ServerArgs) -> Result<()> {
     }
 }
 
-fn receiver_write_mode_from_env() -> ReceiverWriteMode {
-    match std::env::var("QSYNC_WRITE_MODE").as_deref() {
-        Ok("c1") => ReceiverWriteMode::SingleWriter,
-        Ok("c2") => ReceiverWriteMode::Direct,
-        _ => ReceiverWriteMode::Buffered,
+fn receiver_write_mode(mode: WriteMode) -> ReceiverWriteMode {
+    match mode {
+        WriteMode::Buffered => ReceiverWriteMode::Buffered,
+        WriteMode::Direct => ReceiverWriteMode::Direct,
+    }
+}
+
+fn receiver_write_mode_name(mode: ReceiverWriteMode) -> &'static str {
+    match mode {
+        ReceiverWriteMode::Buffered => "buffered",
+        ReceiverWriteMode::Direct => "direct",
     }
 }
 
@@ -218,9 +224,8 @@ pub(crate) fn serve_after_ready<W: Write>(
         other => other,
     };
     let parallel = parallel as usize;
-    let write_mode = receiver_write_mode_from_env();
+    let write_mode = receiver_write_mode(args.write_mode);
     let extra = match write_mode {
-        ReceiverWriteMode::SingleWriter => qsync_core::resource::single_writer_overhead(parallel),
         ReceiverWriteMode::Direct => qsync_core::resource::direct_io_overhead(parallel),
         ReceiverWriteMode::Buffered => 0,
     };
@@ -238,6 +243,7 @@ pub(crate) fn serve_after_ready<W: Write>(
         chunk_size,
         parallel,
         ?transport,
+        write_mode = %args.write_mode.as_str(),
         "received file_info"
     );
 
@@ -359,13 +365,24 @@ pub(crate) fn serve_after_ready<W: Write>(
         .flush()
         .map_err(|err| QsyncError::Ssh(format!("flush control channel: {err}")))?;
 
+    let requested_write_mode = args.write_mode.as_str();
+    let effective_write_mode = receiver_write_mode_name(finish_stats.write_mode);
     tracing::info!(
         dest = %receiver.dest_path().display(),
         chunks = finish_stats.completed_chunks,
         bytes = finish_stats.bytes_received,
         chunks_received = run_stats.completed_chunks,
+        requested_write_mode = %requested_write_mode,
+        effective_write_mode = %effective_write_mode,
         "transfer complete"
     );
+    if matches!(args.write_mode, WriteMode::Direct)
+        && finish_stats.write_mode == ReceiverWriteMode::Buffered
+    {
+        tracing::warn!(
+            "receiver requested --write-mode direct but used buffered I/O; the filesystem may not support O_DIRECT or the transfer did not need multi-worker direct writes"
+        );
+    }
     drop(session);
     Ok(())
 }

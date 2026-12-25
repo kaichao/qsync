@@ -1,0 +1,110 @@
+{
+  "description": "M9 high-bandwidth plan, 50GE WAN tuned TCP/auto formal matrix: 100/200 ms x 0.01/0.1/1% loss, 50gbit, 32 GiB, parallel=16 with --tcp-socket-buffer 32MiB. Host endpoints and runtime overrides are supplied locally so this file records no deployment details.",
+  "base_config": "m9-hb-50ge.json",
+  "netem_limit": 1000000,
+  "tcp_socket_buffer_mib": 32,
+  "cases": [
+    {
+      "name": "HB50-WTUNED-TCP-D100-P001",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 100ms 0.01% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    },
+    {
+      "name": "HB50-WTUNED-TCP-D100-P01",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 100ms 0.1% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    },
+    {
+      "name": "HB50-WTUNED-TCP-D100-P1",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 100,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 100ms 1% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    },
+    {
+      "name": "HB50-WTUNED-TCP-D200-P001",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.01,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 200ms 0.01% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    },
+    {
+      "name": "HB50-WTUNED-TCP-D200-P01",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 0.1,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 200ms 0.1% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    },
+    {
+      "name": "HB50-WTUNED-TCP-D200-P1",
+      "sender": "node_a",
+      "size_mib": 32768,
+      "delay_ms": 200,
+      "loss_pct": 1.0,
+      "rate": "50gbit",
+      "protocols": [
+        "tcp",
+        "auto"
+      ],
+      "repeat": 3,
+      "warmup": 1,
+      "parallel": 16,
+      "verify": true,
+      "note": "50GE WAN forward tuned TCP/auto matrix, 200ms 1% loss 50gbit, 32 GiB, parallel=16 tcp_socket_buffer=32MiB"
+    }
+  ]
+}
