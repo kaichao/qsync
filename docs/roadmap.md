@@ -33,14 +33,18 @@
 > 回退，控制协议不变；自动化 e2e 通过，真实 OpenSSH 容器和跨机 10GE 验证
 > 完成（2026-12-22：显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、
 > `AllowTcpForwarding` 禁用错误路径、1 GiB kill -9 续传和跨机 10 GiB 传输
-> 通过），物理防火墙验证待执行。方案评审（2026-12-22）确定继续采用独立 `ssh -N -L`
+> 通过）；2026-12-26 在 10GE 双机用接收端 iptables 完成端口段阻断/`auto`
+> 回退/放行验证（物理硬件防火墙/云安全组未验证）。方案评审（2026-12-22）
+> 确定继续采用独立 `ssh -N -L`
 > 隧道，不复用控制 SSH stdio、不需要新增 SSH 服务端端口，隧道禁用压缩、
 > Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出子进程，按可达性保底定位不做
 > 多隧道优化。
 > SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 > `--data-path socks5` + `--socks5`，外部 SOCKS5 `CONNECT`（可选 RFC 1929
-> 认证），强制 TCP、控制协议不变；fake SOCKS5 e2e 通过，真实代理和性能
-> 基准待执行。常驻 server 实现完成（2026-12-15）：`qsync server
+> 认证），强制 TCP、控制协议不变；fake SOCKS5 e2e 通过；2026-12-26 用
+> 本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输（162.7 MiB/s）
+> 和 kill -9 续传（复用 8 chunks）验证，认证/远端代理/异常/独立性能基准
+> 待执行。常驻 server 实现完成（2026-12-15）：`qsync server
 > --control-socket/--start/--stop` 与 `qsync send --server-socket`，Unix
 > socket 控制入口、无新增鉴权、串行会话，控制协议 v3 不变；TCP 已通过 fake
 > SSH e2e 和真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证；
@@ -57,9 +61,11 @@
 > 203.4/188.2/128.4/97.4/86.0/56.6、QUIC N=1
 > 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s，`auto` 在新内核发送端全选
 > TCP；全部正式测量 SHA-256 通过、UDP 错误 0。WAN 反向/老内核 CUBIC、
-> 10GE 扩展扫描与 200GE 待执行；50GE LAN 已于 2026-12-18 完成，见
+> 10GE 扩展扫描后由 v0.9.0 混合内核补全矩阵覆盖（2026-12-25/26，158
+> measured + 50 warmup 全部通过；LAN 扫描、WAN 反向 quic/auto 与老内核
+> CUBIC 慢速点）；200GE 待执行；50GE LAN 已于 2026-12-18 完成，见
 > [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
-> [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
+> [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10。
 > 常驻 server 与一次性 server 的 10GE 对照完成（2026-12-16）：HEAD
 > `9de8845` 常驻端完成 LAN 双向 + WAN 正向 6 条件，72/72 正式测量通过；
 > 24 组中位数变化中位数 -0.06%（范围 -5.56% 到 +1.48%），无系统性吞吐
@@ -421,7 +427,7 @@ required > budget => 退出码 2
 | 进度行（百分比/速率/ETA） | v0.1.1 已完成 | 10 GiB 场景可用性提升，成本低 |
 | IPv6 数据面 | v0.1.1 已完成双栈监听 | 同一端口接受 IPv4/IPv6；跨机路径待实测 |
 | `--verify` 全文件校验 | 暂缓 | 需要重读 10 GiB；现有帧/chunk 校验不覆盖落盘后位腐 |
-| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；SSH 方案评审完成（2026-12-22，独立 `ssh -N -L` 主方案，不复用控制 SSH stdio）；SSH 真实 OpenSSH 容器和跨机 10GE 验证完成（显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用、1 GiB kill -9 续传、10 GiB 传输），物理防火墙待执行；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；独立隧道复用现有 sshd 端口、不新增 SSH 服务端端口、禁用压缩、Linux `PR_SET_PDEATHSIG` 防遗留，作为可达性保底不做多隧道优化；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
+| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；SSH 方案评审完成（2026-12-22，独立 `ssh -N -L` 主方案，不复用控制 SSH stdio）；SSH 真实 OpenSSH 容器和跨机 10GE 验证完成（显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 10GE 收尾在接收端用 iptables 完成端口段阻断/`auto` 回退/放行验证，并用本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输和 kill -9 续传（主机 iptables，硬件防火墙/云安全组未验证；SOCKS5 认证/远端/异常/独立性能基准待执行）；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；独立隧道复用现有 sshd 端口、不新增 SSH 服务端端口、禁用压缩、Linux `PR_SET_PDEATHSIG` 防遗留，作为可达性保底不做多隧道优化；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
 | QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2/Q3 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
@@ -598,8 +604,9 @@ required > budget => 退出码 2
   203.4/188.2/128.4/97.4/86.0/56.6、QUIC N=1
   169.0/141.6/110.1/97.7/80.0/62.9 MiB/s；`auto` 在新内核发送端
   全选 TCP+BBR；18/18 LAN 与 54/54 WAN 正式测量 `rc=0`、size/SHA
-  通过、UDP 错误 0。未改产品代码/默认值；WAN 反向/老内核 CUBIC、
-  10GE 扩展扫描和 200GE 待执行；50GE LAN 于 2026-12-18 完成，见
+  通过、UDP 错误 0。未改产品代码/默认值；WAN 反向/老内核 CUBIC 和
+  10GE 扩展扫描后由 2026-12-25/26 v0.9.0 混合内核补全矩阵完成，200GE
+  待执行；50GE LAN 于 2026-12-18 完成，见
   [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
   [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **2026-12-16**：常驻 server 与一次性 server 的 10GE 完整对照完成：
@@ -703,9 +710,51 @@ required > budget => 退出码 2
     （+0.7%）；SHA 与 direct fd 检查通过。结论：保留当前 `receiver.rs`
     commit 流水线，不回退、不继续调参、不修改默认 checkpoint。raw：
     `experiments/results/m9-nvme-pipeline-ab-20261225/`。
-  - 后续：不再启动新优化方向；仅 10GE 扩展/反向/老内核补全矩阵待做，
-    50GE NVMe 存储到存储与 200GE 受环境限制暂不启动；详见 50GE 报告
-    §7.20 和 §8。
+  - 后续：不再启动新优化方向；10GE 扩展/反向/老内核补全矩阵已于
+    2026-12-25/26 完成（见下条），50GE NVMe 存储到存储与 200GE 受环境
+    限制暂不启动；详见 50GE 报告 §7.20 和 §8。
+- **2026-12-25/26（10GE v0.9.0 混合内核补全矩阵完成）**：在两台 10GE
+  直连测试机（新内核 5.4.17 UEK/BBR、老内核 3.10.0/CUBIC）上使用
+  v0.9.0 发布二进制（SHA-256 `ef2dd8e9...`）、10 GiB 非周期随机
+  tmpfs 数据、一次性 `server --stdio` 默认参数（`--write-mode buffered`），
+  远端后台连续队列约 15 小时 58 分完成 10 个阶段，**158 measured 全部
+  `rc=0`/size/SHA 通过，50 warmup 全部 `rc=0`/size 通过**（runner 仅对
+  measured 校验 SHA-256）。LAN 默认 TCP/`auto` 正向
+  1121.0/1121.2、反向 1115.1/1114.6，QUIC N=1 正向 222.7、反向
+  226.5；LAN 扫描 TCP P1/P32 正向 891.5/1121.1、反向 1086.7/1119.0，
+  QUIC N4/N8 正向 500.0/609.5、反向 701.1/1080.4（正向多连接老内核
+  接收端 `UdpRcvbufErrors` 2.58–3.52M，反向基本为 0）。WAN 正向 6
+  条件 TCP+BBR 202.9/188.4/128.8/97.2/85.7/56.2、QUIC N=1
+  169.9/142.6/108.4/97.3/83.1/58.8，`auto` 全选 TCP+BBR（与 v0.3.0
+  基线一致，除 D200/P1 QUIC -6.5% 外差异在 ±4% 内）。WAN 反向 `auto`
+  全选 QUIC（RTT 102/202 ms、握手丢包 0），`quic`/`auto` 为
+  147.8/144.6、146.4/144.8、124.6/124.0、111.6/111.3、81.8/82.3、
+  65.6/65.6；老内核 CUBIC 反向快速点 D100/P001 135.5、D200/P001 64.6，
+  慢速点 D100/P01 8.4、D100/P1 1.8、D200/P01 5.6、D200/P1 1.0
+  （1% 丢包下约为 QUIC 的 1/65–1/69）。未改产品代码/默认值；raw：
+  `experiments/results/m9-hb-10ge-v090-20261225/`，配置
+  `experiments/configs/m9-hb-10ge-v090.json`；详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10。
+- **2026-12-26（10GE v0.9.0 收尾验证）**：在 10GE 环境下线前用 v0.9.0
+  发布二进制完成三阶段后台队列（约 27 分 18 秒，全部 `rc=0`）：
+  (1) 常驻 server 最小回归 11 measured + 11 warmup（LAN 正反向
+  `tcp/quic/auto`、WAN 正向 D100/P01 `tcp/quic/auto`、WAN 反向
+  `quic/auto`，10 GiB），measured 全部 `rc=0`/size/SHA 通过，吞吐相对
+  一次性 server 为 -2.1%～+1.8%，`auto` 选择一致（LAN 正向/WAN 正向
+  选 Tcp+BBR、LAN 反向选 Tcp RTT 2.394 ms、WAN 反向选 Quic RTT 102.476 ms）；
+  (2) SSH/SOCKS5：`--data-path ssh` 1 GiB 165.1 MiB/s；本机 OpenSSH
+  `ssh -N -D` 真实 SOCKS5 代理 1 GiB 162.7 MiB/s；SOCKS5 24.4% 时
+  kill -9，重跑续传复用 8 chunks（128 MiB）、166.8 MiB/s，均 SHA 通过；
+  (3) iptables：接收端临时 DROP `41011:41020`（限发送端源地址）时
+  `--data-path direct` 返回 rc=4 连接超时且目标未生成，`--data-path auto`
+  回退 SSH 隧道成功（165.6 MiB/s，日志含 `falling back to SSH data
+  tunnel`），允许端口 41200 直连 1115.3 MiB/s；规则已删除且
+  `iptables -S INPUT` 与基线一致。未做/受限：双端新内核 10GE（老内核节点
+  仅 3.10）、跨机 IPv6（仅 link-local）、SOCKS5 认证/远端/异常/独立代理
+  基准、硬件防火墙/云安全组；10GE CUBIC 慢速点保持 n=1。raw：
+  `experiments/results/m9-hb-10ge-v090-closing-20261226/`（101 文件，
+  `SHA256SUMS` 通过）；详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §11。
 - **2026-12-22（后续取舍）**：按“通用工具功能和正确性优先”原则，
   50GE 完整 LAN 复测与矩阵脚本、50GE WAN qdisc/GSO/PHY 决策及正式矩阵、
   NVMe 存储到存储矩阵、bond/LAG 策略扩展验证与多常驻 server 并发实验、
@@ -1124,8 +1173,9 @@ server（TCP/QUIC）、SSH/SOCKS5 数据通道、显式高 BDP 调优、
   TCP 为 203.4/188.2/128.4/97.4/86.0/56.6 MiB/s，QUIC N=1 为
   169.0/141.6/110.1/97.7/80.0/62.9；`auto` 在新内核发送端全部选
   TCP+BBR。72 次正式测量全部 SHA-256 通过、UDP 错误 0；未改代码或
-  默认值。WAN 反向/老内核 CUBIC、10GE 扩展扫描与 200GE 待执行；
-  50GE LAN 于 2026-12-18 完成，见
+  默认值。WAN 反向/老内核 CUBIC 和 10GE 扩展扫描后由 2026-12-25/26
+  v0.9.0 混合内核补全矩阵完成（158 measured + 50 warmup 全部通过），
+  200GE 待执行；50GE LAN 于 2026-12-18 完成，见
   [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
   [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **常驻 server 10GE 对照（2026-12-16）**：常驻端 HEAD `9de8845`
@@ -1165,9 +1215,12 @@ server（TCP/QUIC）、SSH/SOCKS5 数据通道、显式高 BDP 调优、
   最小回归 5/5 measured 通过：WAN 调优 TCP/QUIC 与 16h 基线一致，
   tmpfs direct 回退日志与告警通过；独立 NVMe commit 流水线 A/B 显示
   buffered 模式 XFS +35.3%、ext4 +12.6%，direct 无显著差异
-  （0.0%/+0.7%），保留当前流水线。剩余待补为 10GE 扩展/反向/老内核
-  补全矩阵，详见
-  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.20。
+  （0.0%/+0.7%），保留当前流水线。10GE 扩展/反向/老内核补全矩阵已于
+  2026-12-25/26 完成（158 measured + 50 warmup 全部通过）；剩余待补为
+  50GE WAN 反向/老内核 CUBIC、50GE NVMe 存储到存储和 200GE（受环境
+  限制），详见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.10–§7.20 和
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10。
 - **测量口径**：W1-0 已补 v0.3.0 产品基线、TCP+BBR 对照和 perf 分解；
   后续仍需区分 AEAD/加密、系统调用/包率、拷贝/调度和内核 UDP 栈，
   必要时补 TCP+TLS/kTLS 或隧道对照。现有“明文 TCP 1121”只代表可信
@@ -1260,7 +1313,7 @@ quinn baseline（noq 回退约 21–29%，s2n 回退约 20–31% 且 N=8 失败�
      见 50GE 报告 §7.17），2026-12-25 最小验证完成 LAN 回归 A/B 归因、
      QUIC 流控窗口原型、C2 产品化、50GE 最小回归和 commit 流水线真实
      磁盘 A/B（见报告 §7.18–§7.20），不再列为暂不启动项；10GE 补全
-     矩阵仍为补全性待办；
+     矩阵已于 2026-12-25/26 完成（158 measured + 50 warmup 全部通过）；
   2. NVMe 存储到存储矩阵、环境专项写路径/checkpoint 调参；常规磁盘
      `pwrite` 路径的正确性、续传、提交不变量和独立 NVMe 单机最小验证
      已于 2026-12-22 完成（50GE 报告 §7.6），不再重复启动该最小验证；

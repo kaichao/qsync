@@ -105,10 +105,16 @@ TCP over SOCKS5 不改变 56 B 帧、BLAKE3、chunk、checkpoint 等 qsync 协�
   `quic+socks5`/缺少 `--socks5`、代理连接拒绝错误和进程清理；直连/SSH
   隧道既有测试不回归。
 - 文档同步：用户指南、实现规格、路线图、AGENTS 和文档索引。
+- 真实 SOCKS5 代理基础验证（2026-12-26，10GE 收尾，v0.9.0 发布二进制）：
+  本机 OpenSSH `ssh -N -D 127.0.0.1:1080`（无认证，转发到接收端）
+  1 GiB 传输 162.7 MiB/s、SHA-256 一致（日志 `data_path=Socks5`）；传输到
+  24.4% 时 kill -9 发送端，重跑无 `--overwrite` 续传复用 8 chunks
+  （128 MiB），166.8 MiB/s、SHA-256 一致、无 sidecar；代理停止、无残留进程。
 
 待执行：
 
-- 真实 SOCKS5 代理（无认证/用户密码、本地/远端）传输和代理异常场景；
-- 10 GiB 传输、kill -9 续传和代理侧连接/超时配置验证；
-- 直连、SSH 隧道和 SOCKS5 的吞吐/CPU/延迟对比基准，以及 BBR/出口
-  CUBIC 条件测试。
+- 真实 SOCKS5 代理的用户名/密码认证、远端代理和代理异常（拒绝/超时/断连）
+  场景；
+- 10 GiB 传输、代理侧连接/超时配置和 10 GiB kill -9 续传验证；
+- 直连、SSH 隧道和 SOCKS5 的吞吐/CPU/延迟对比基准（含独立代理实现），
+  以及 BBR/出口 CUBIC 条件测试。

@@ -3,7 +3,10 @@
 - **状态**：10GE 阶段已执行（2026-12-16），LAN 双向和 WAN 正向 6 条件
   结果见 [10GE 基线报告](m9-hb-10ge.md)；常驻 server 与一次性 server
   的 10GE 对照也已完成（2026-12-16），见
-  [常驻 server 对照报告](m9-hb-10ge-persistent.md)；50GE LAN 阶段已完成
+  [常驻 server 对照报告](m9-hb-10ge-persistent.md)；10GE v0.9.0 混合
+  内核补全矩阵（LAN 扩展扫描、WAN 反向/老内核 CUBIC）已于 2026-12-25/26
+  完成（158 measured + 50 warmup 全部通过，见
+  [10GE 报告](m9-hb-10ge.md) §10）；50GE LAN 阶段已完成
   （2026-12-18，常驻单 server 多连接、32 GiB），见
   [50GE 报告](m9-hb-50ge.md)；netem 可行性 v2（2026-12-21）显示 GSO
   流量下 qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在
@@ -31,8 +34,9 @@
   （`layer3+4`/未知策略按源端口探测，`layer2+3`/`layer2` 检测后回退）；
   均衡后 FWD-P16 中位 5234.2 MiB/s、slave 约 50/50、REV-P8 +26.4%。
   当前节点无本地 NVMe、磁盘写仅约 0.4–0.6 GB/s，50GE 存储到存储测试
-  后续需 NVMe 节点。WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描和
-  200GE 阶段待执行。2026-12-24 16 小时矩阵已补齐 50GE WAN 默认/调优
+  后续需 NVMe 节点。WAN 反向/老内核 CUBIC 慢速点、10GE 扩展扫描已于
+  2026-12-25/26 由 10GE v0.9.0 混合内核补全矩阵完成（见下）；200GE 阶段
+  待执行。2026-12-24 16 小时矩阵已补齐 50GE WAN 默认/调优
   正式矩阵与 LAN 全量回归（183 measured + 61 warmup 全部通过，见 50GE
   报告 §7.17）；2026-12-25 完成 P1/P1B/P2 最小验证、C2 写路径产品化、
   50GE 最小回归和 commit 流水线真实磁盘 A/B（报告 §7.18–§7.20），
@@ -177,7 +181,9 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
    （2026-12-16 完成，9/9 通过）。
 2. **10GE 基线**：10 GiB，完成 LAN 与完整 WAN 6 条件矩阵，确认现有产品基线
    （2026-12-16 完成 LAN 双向与 WAN 正向 6 条件；WAN 反向/老内核 CUBIC 和
-   10GE 扩展扫描待续；结果见 [10GE 报告](m9-hb-10ge.md)）。
+   10GE 扩展扫描已于 2026-12-25/26 由 v0.9.0 混合内核补全矩阵完成，
+   158 measured + 50 warmup 全部通过；结果见 [10GE 报告](m9-hb-10ge.md)
+   和 §10）。
 3. **50GE 扩展**：先做链路/iperf3 基线和 netem 可行性，再跑 qsync LAN 矩阵，
    使用 32–64 GiB 文件；按结果决定是否补 WAN 条件。2026-12-18 完成
    32 GiB LAN 矩阵（常驻单 server 多连接），结果见
@@ -208,7 +214,8 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
 ## 4. 正式测试前待细化项
 
 - 10GE 阶段已细化为 `m9-hb-10ge.json`/`run_m9_hb.py` 并完成 LAN 双向与
-  WAN 正向；以下条目主要针对 WAN 反向/扩展扫描和 50GE/200GE 阶段。
+  WAN 正向；10GE 扩展扫描和 WAN 反向/老内核 CUBIC 已于 2026-12-25/26
+  完成（`m9-hb-10ge-v090.json`）；以下条目主要针对 50GE/200GE 阶段。
 - 硬件/交换机实际能力盘点和 LACP、MTU、哈希配置命令。
 - bond 接口发现、netem 端口过滤和每 slave/网卡统计的 harness 适配。
 - 测试文件大小和生成/校验方式（受 `tmpfs` 容量约束）。
@@ -286,9 +293,11 @@ QUIC 窗口；在高带宽 WAN 上直接使用软件 netem 也可能先受 qdisc
 - **50GE LAN 全量回归**：优化后只重跑过 TCP 流均衡子集（21+21 measured），
   原 39/39 是优化前基线；重跑确认 `flow_balance` 对 TCP/QUIC/`auto` 的
   LAN 结果无系统性回退。
-- **10GE 扩展/反向/老内核矩阵**：QUIC N=4/8、TCP P8/P32、反向、老内核
-  CUBIC；属于补全性矩阵，2026-12-25 后为当前唯一待补的测试矩阵，
-  优先级次之。
+- **10GE 扩展/反向/老内核矩阵**：已完成（2026-12-25/26，v0.9.0 混合
+  内核补全矩阵，158 measured + 50 warmup 全部通过；LAN 扫描 QUIC N4/N8、
+  TCP P1/P32，WAN 反向 quic/auto 与老内核 CUBIC 全部覆盖；raw 见
+  `experiments/results/m9-hb-10ge-v090-20261225/`，结果见
+  [10GE 报告](m9-hb-10ge.md) §10）。
 - **50GE NVMe 存储到存储 / 200GE**：当前节点无本地 NVMe（磁盘写入仅约
   0.4–0.6 GB/s），200GE 缺少环境，暂不可做。
 
@@ -337,8 +346,9 @@ status/log，单阶段失败后继续下一阶段。总规模约 183 measured + 
   §5.2 的 QUIC 流控窗口仅在继续提升 QUIC 时做有界窗口实验后再决定是否
   产品化，C2 产品化与 commit 流水线真实磁盘验证保留为后续通用功能，
   TCP socket buffer 默认/自动探测与 QUIC 自动调参继续不改；§5.3 的
-  50GE WAN 正式矩阵和 LAN 全量回归已完成，10GE 扩展/反向/老内核仍为
-  补全性次优项，NVMe 存储到存储和 200GE 受环境限制暂不可做。
+  50GE WAN 正式矩阵和 LAN 全量回归已完成，10GE 扩展/反向/老内核随后于
+  2026-12-25/26 完成（见下条），NVMe 存储到存储和 200GE 受环境限制暂
+  不可做。
 - **2026-12-25 最小验证补充（已完成）**：按“最小数据 → 原型验证 →
   通过后再改产品代码”执行，不重跑完整矩阵，默认值/`auto` 不变。
   - P1/P1B LAN 回归 A/B（16 GiB 三 case + 32 GiB QUIC N8/N16，old/new
@@ -373,6 +383,38 @@ status/log，单阶段失败后继续下一阶段。总规模约 183 measured + 
     XFS 6847.4 vs 6844.7（0.0%）、ext4 3351.1 vs 3326.3（+0.7%）；
     全部 32 行通过，保留流水线。raw：
     `experiments/results/m9-nvme-pipeline-ab-20261225/`。
-  - 后续：不再启动新优化方向；仅 10GE 扩展/反向/老内核补全矩阵待做，
-    50GE NVMe 存储到存储和 200GE 受环境限制暂不启动。详见
-    [m9-hb-50ge.md](m9-hb-50ge.md) §7.20 和 §8。
+  - 后续：不再启动新优化方向；10GE 扩展/反向/老内核补全矩阵已于
+    2026-12-25/26 完成，50GE NVMe 存储到存储和 200GE 受环境限制暂不启动。
+    详见 [m9-hb-50ge.md](m9-hb-50ge.md) §7.20 和 §8。
+- **2026-12-25/26 10GE v0.9.0 混合内核补全矩阵（已完成）**：v0.9.0 发布
+  二进制、10 GiB 非周期随机 tmpfs 数据、一次性 `server --stdio` 默认参数
+  （`--write-mode buffered`），5.4.17 UEK（BBR）与 3.10.0（CUBIC）混合
+  内核对；10 个后台阶段、约 15 小时 58 分，**158 measured + 50 warmup
+  全部 `rc=0`、size 通过，158 measured 全部 SHA-256 通过**。
+  LAN 默认 TCP/`auto` 正向 1121.0/1121.2、
+  反向 1115.1/1114.6，QUIC N1 222.7/226.5；LAN 扫描 TCP P1/P32
+  891.5/1121.1（正向）、1086.7/1119.0（反向），QUIC N4/N8
+  500.0/609.5（正向）、701.1/1080.4（反向）；WAN 正向 TCP+BBR
+  202.9/188.4/128.8/97.2/85.7/56.2、QUIC 169.9/142.6/108.4/97.3/83.1/
+  58.8，`auto` 全选 TCP+BBR；WAN 反向 `auto` 全选 QUIC、`quic`/`auto`
+  65.6–147.8；老内核 CUBIC 反向快速点 D100/P001 135.5、D200/P001 64.6，
+  慢速点 D100/P01 8.4、D100/P1 1.8、D200/P01 5.6、D200/P1 1.0 MiB/s。
+  raw：`experiments/results/m9-hb-10ge-v090-20261225/`；配置
+  `experiments/configs/m9-hb-10ge-v090.json`；详见
+  [m9-hb-10ge.md](m9-hb-10ge.md) §10。
+- **2026-12-26 10GE v0.9.0 收尾验证（已完成）**：在 10GE 环境下线前补充
+  三阶段后台队列（约 27 分 18 秒，全部 `rc=0`）：
+  (1) 常驻 server 最小回归 11 measured + 11 warmup（LAN 正反向
+  `tcp/quic/auto`、WAN 正向 D100/P01 `tcp/quic/auto`、WAN 反向
+  `quic/auto`，10 GiB），与一次性差异 -2.1%～+1.8%，`auto` 选择一致；
+  (2) `--data-path ssh` 1 GiB 165.1 MiB/s；本机 OpenSSH `ssh -N -D`
+  真实 SOCKS5 代理 1 GiB 162.7 MiB/s，24.4% kill -9 后续传复用 8 chunks、
+  166.8 MiB/s，均 SHA 通过；
+  (3) 接收端 iptables 临时 DROP `41011:41020`（限发送端源地址）时
+  `--data-path direct` rc=4 超时、`--data-path auto` 回退 SSH 成功
+  165.6 MiB/s、允许端口 41200 直连 1115.3 MiB/s，规则删除且 INPUT 恢复
+  基线。未做/受限：双端新内核 10GE（老内核节点仅 3.10）、跨机 IPv6（仅
+  link-local）、SOCKS5 认证/远端/异常/独立代理基准、硬件防火墙/云安全组；
+  10GE CUBIC 慢速点保持 n=1。raw：
+  `experiments/results/m9-hb-10ge-v090-closing-20261226/`（101 文件，
+  `SHA256SUMS` 通过）；详见 [m9-hb-10ge.md](m9-hb-10ge.md) §11。

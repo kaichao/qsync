@@ -783,8 +783,9 @@ endpoint 和证书都会重建并在会话结束后释放。
   TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，吞吐低于直连）。
 - 需要统一代理出口时使用 `--data-path socks5`（SOCKS5 TCP `CONNECT`，支持
   可选用户名/密码；不支持 `UDP ASSOCIATE`、QUIC/UDP；代理不加密，吞吐受
-  代理实现和路径限制）。该路径目前只经过 fake SOCKS5 e2e，真实代理和性能
-  基准待执行。
+  代理实现和路径限制）。该路径已通过 fake SOCKS5 e2e 和 1 GiB 真实代理
+  （本机 OpenSSH 动态转发）传输/续传验证；认证、远端代理和正式性能基准
+  仍需按环境验证。
 - 常驻 server 为串行会话（同一时间一个传输）；并发 attach 立即返回 busy
   错误，不排队。支持 TCP/QUIC/both，但每次会话独立创建并销毁 QUIC
   endpoint，不跨会话复用连接或长期持有 endpoint；不做控制面用户鉴权、配置

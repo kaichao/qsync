@@ -4,7 +4,9 @@
   不复用控制 SSH stdio；核心实现与 fake SSH 自动化测试完成（2026-12-15）；
   真实 OpenSSH 容器和跨机 10GE 验证完成（2026-12-22）：显式隧道、`auto`
   回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用错误路径、
-  1 GiB kill -9 续传和跨机 10 GiB 传输通过；物理防火墙验证待执行。
+  1 GiB kill -9 续传和跨机 10 GiB 传输通过；2026-12-26 真实跨机 10GE
+  收尾用接收端 iptables 完成端口段阻断、`auto` 回退和放行验证（主机
+  iptables，非物理硬件防火墙或云安全组）。
 - **目标**：当 SSH 控制通道可达、但接收端数据端口无法从发送端直连时，允许
   数据面经由同一 SSH 路径转发，保证 10 GiB 以上单文件传输仍能完成。
 - **范围**：在现有控制面/数据面分离架构上增加 SSH TCP 转发回退；不改变
@@ -277,4 +279,13 @@ ssh -o BatchMode=yes \
   一致），发送端无遗留 `ssh -N`。
 - 10 GiB `--data-path ssh` 传输通过（`parallel=8`，163.0 MiB/s，640 chunks，
   SHA-256 一致，无 sidecar 残留）。
-- 物理防火墙验证未执行。
+
+2026-12-26 真实跨机 10GE 收尾验证（v0.9.0 发布二进制、1 GiB、`parallel=8`）：
+
+- `--data-path ssh` 165.1 MiB/s，SHA-256 一致（日志 `data_path=Ssh`）。
+- 接收端 iptables 临时 DROP 发送端到 `41011:41020` 时：`--data-path direct`
+  返回 rc=4（连接超时，目标未生成）；`--data-path auto` 回退 SSH 隧道成功
+  （165.6 MiB/s，SHA-256 一致，日志含
+  `falling back to SSH data tunnel`）；允许端口 41200 直连 1115.3 MiB/s；
+  规则已删除且 `iptables -S INPUT` 恢复基线。
+- 边界：主机 iptables 验证，非物理硬件防火墙或云安全组。

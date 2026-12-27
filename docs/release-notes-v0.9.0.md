@@ -205,14 +205,17 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 - 常驻 server 只支持串行会话，并发 attach 立即返回 busy，不做排队；`--start`
   后台日志丢弃；未做 node-agent 托管和多实例验证。
 - SSH 数据通道只支持 TCP，要求目标 sshd 允许端口转发，吞吐受单个 SSH 连接
-  限制；物理防火墙验证待执行。
-- SOCKS5 只支持 TCP `CONNECT`，不支持 UDP/QUIC；真实 SOCKS5 代理和正式
-  性能基准待执行。
+  限制；物理硬件防火墙/云安全组验证待执行（2026-12-26 已在 10GE 双机用
+  接收端 iptables 验证端口段阻断/`auto` 回退/放行）。
+- SOCKS5 只支持 TCP `CONNECT`，不支持 UDP/QUIC；2026-12-26 已用本机
+  OpenSSH `ssh -N -D` 真实 SOCKS5 代理验证 1 GiB 传输和 kill -9 续传；
+  用户名/密码认证、远端代理、异常场景和正式性能基准待执行。
 - `--write-mode direct` 仅对满足条件且支持 `O_DIRECT` 的文件系统生效，慢盘/
   网络文件系统请先自行验证；默认仍为 buffered。
 - 高 BDP 调优参数和数值来自特定实验环境，仅作为显式调优示例，不写入默认值
-  或 `auto` 策略；50GE WAN 反向、老内核 CUBIC、50GE NVMe 存储到存储、
-  200GE 和 10GE 补全矩阵尚未完成或受环境限制。
+  或 `auto` 策略；50GE WAN 反向、老内核 CUBIC、50GE NVMe 存储到存储和
+  200GE 尚未完成或受环境限制（10GE 补全矩阵已于 2026-12-25/26 完成，见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10）。
 - 控制协议 v3 与 v0.3.0 相同，但本版未验证跨版本混跑矩阵；升级前停止旧
   传输并同时升级两端。
 - IPv6 双栈只在 loopback 自动化测试中验证；跨机 IPv6 路径、防火墙和 NAT

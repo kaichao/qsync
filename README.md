@@ -19,9 +19,19 @@ v0.9.0 在 v0.3.0 基础上加入常驻 server（TCP/QUIC）、SSH/SOCKS5
 物理 10GE 的 tmpfs 目标约
 1119 MiB/s（接近线速），`/data` 磁盘目标约 750 MiB/s；容器 tmpfs 约
 2.17 GiB/s，10 GiB 磁盘约 740 MiB/s。
-高带宽验证（tmpfs 数据）：10GE LAN 双向 TCP+BBR/`auto` 约 1115–1121
-MiB/s，QUIC N=1 为 216.5/229.0 MiB/s；10GE 常驻 server 与一次性 server
-对照 72/72 正式测量通过，未发现系统性差异（2026-12-16）。整套 50GE
+高带宽验证（tmpfs 数据）：10GE v0.9.0 混合内核补全矩阵（LAN 默认/扩展
+扫描、WAN 正向与反向 6 条件、老内核 CUBIC 慢速点）158 measured + 50
+warmup 全部通过（2026-12-25/26）：LAN 默认 TCP/`auto` 约 1115–1121
+MiB/s、QUIC N=1 222.7/226.5；LAN 扫描 QUIC N8 正向/反向 609.5/1080.4、
+TCP P32 1121.1/1119.0；WAN 正向 TCP+BBR 56.2–202.9、QUIC N=1
+58.8–169.9；WAN 反向 `auto` 全条件选 QUIC，`quic`/`auto`
+65.6–147.8 MiB/s；老内核 CUBIC 反向 0.01% 为 135.5/64.6，0.1%/1% 仅
+8.4/1.8/5.6/1.0 MiB/s。10GE 收尾验证（v0.9.0 常驻 server 最小回归
+11 measured + 11 warmup、SSH/SOCKS5 实路径、SOCKS5 kill -9 续传、
+iptables 端口段阻断/`auto` 回退/放行）全部通过（2026-12-26）：常驻与
+一次性差异 -2.1% 到 +1.8%，SSH/SOCKS5 约 165/163 MiB/s，续传复用
+8 chunks。10GE 常驻 server 与一次性 server 对照 72/72
+正式测量通过，未发现系统性差异（2026-12-16）。整套 50GE
 矩阵（LAN 全量回归与 WAN 6 条件默认/调优矩阵，100/200 ms ×
 0.01%/0.1%/1%）共 183 measured + 61 warmup 全部通过（2026-12-24）：
 默认 WAN TCP P8 56.8–205.1、QUIC N1 75.4–256.1 MiB/s；显式调优 TCP
@@ -34,8 +44,8 @@ MiB/s，QUIC N=1 为 216.5/229.0 MiB/s；10GE 常驻 server 与一次性 server
 独立 NVMe 单机验证（8 GiB）：`--write-mode direct` 相对 buffered 在
 XFS 提升 +229.7%–248.1%、ext4 +179.1%–206.4%，tmpfs 自动回退且持平；
 commit 流水线在 buffered 模式 XFS +35.3%、ext4 +12.6%，direct 无显著
-差异，保留流水线。10GE 补全矩阵（WAN 反向/老内核 CUBIC、LAN 扩展扫描）、
-50GE WAN 反向、50GE NVMe 存储到存储和 200GE 尚未完成或受环境限制。
+差异，保留流水线。50GE WAN 反向/老内核 CUBIC、50GE NVMe 存储到存储和
+200GE 尚未完成或受环境限制。
 详见 [M9 高带宽 10GE 报告](experiments/reports/m9-hb-10ge.md)、
 [常驻 server 对照报告](experiments/reports/m9-hb-10ge-persistent.md)、
 [M9 高带宽 50GE 报告](experiments/reports/m9-hb-50ge.md)。

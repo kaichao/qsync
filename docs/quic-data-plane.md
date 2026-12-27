@@ -1224,8 +1224,10 @@ D3（发布验证，已完成 2026-12-14）：
   0.01/0.1/1%，netem 10gbit）TCP 203.4/188.2/128.4/97.4/86.0/56.6、
   QUIC N=1 169.0/141.6/110.1/97.7/80.0/62.9 MiB/s；`auto` 在新内核
   发送端全选 TCP+BBR。全部 72 次正式测量 SHA-256 通过、UDP 错误 0；
-  未改代码或默认值。WAN 反向/老内核 CUBIC 与 200GE 待执行；50GE LAN
-  于 2026-12-18 完成，见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
+  未改代码或默认值。WAN 反向/老内核 CUBIC 与 10GE 扩展扫描后由
+  2026-12-25/26 v0.9.0 混合内核补全矩阵覆盖（见下），200GE 待执行；
+  50GE LAN 于 2026-12-18 完成，见
+  [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
   [10GE 报告](../experiments/reports/m9-hb-10ge.md)。
 - **2026-12-16**：常驻 server 与一次性 server 的 10GE 完整对照完成：
   常驻端使用 HEAD `9de8845` 静态 musl，按接收端/固定 transport 分组
@@ -1258,6 +1260,27 @@ D3（发布验证，已完成 2026-12-14）：
   （0.014–0.019%，baseline 0.037–0.076%）。50GE WAN 正式矩阵暂不
   启动，待确认 GSO 丢包语义、正式矩阵叶子配置和 B PHY 丢弃处理。
   详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+- **2026-12-25/26**：10GE v0.9.0 混合内核补全矩阵完成（5.4.17 UEK/BBR
+  与 3.10.0/CUBIC 两端，10 GiB tmpfs，一次性 `server --stdio` 默认参数；
+  158 measured 全部 `rc=0`/size/SHA 通过，50 warmup `rc=0`/size 通过）。
+  LAN 扫描
+  QUIC N4/N8 正向 500.0/609.5、反向 701.1/1080.4 MiB/s（正向老内核
+  接收端 `UdpRcvbufErrors` 2.58–3.52M，反向基本为 0）；WAN 反向
+  （老内核发送端）`auto` 全条件选 QUIC（RTT 102/202 ms），`quic`/`auto`
+  65.6–147.8 MiB/s；老内核 TCP+CUBIC 反向 0.01% 为 135.5/64.6，
+  0.1%/1% 仅 8.4/1.8/5.6/1.0 MiB/s，1% 丢包下落后 QUIC 约 65–69 倍。
+  未改产品代码/默认值；raw 见
+  `experiments/results/m9-hb-10ge-v090-20261225/`，详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10。
+- **2026-12-26**：10GE v0.9.0 收尾验证完成（报告 §11）。常驻 server
+  （`--transport both`、`--server-socket`，QUIC N=1）最小回归 11 measured
+  + 11 warmup 全部通过：LAN/QUIC 正向 220.8、反向 221.8，WAN 正向
+  D100/P01 140.8、WAN 反向 147.5 MiB/s，与一次性 server 差异
+  -2.1%～+0.8%；同队列完成 `--data-path ssh`（165.1 MiB/s）、本机
+  OpenSSH `ssh -N -D` 真实 SOCKS5 代理（162.7 MiB/s、kill -9 续传复用
+  8 chunks）和接收端 iptables 端口段阻断/`auto` 回退/放行验证；未改
+  产品代码/默认值，raw 见
+  `experiments/results/m9-hb-10ge-v090-closing-20261226/`。
 
 ## 15. 参考
 
