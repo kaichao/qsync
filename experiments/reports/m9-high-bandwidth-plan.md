@@ -6,7 +6,9 @@
   [常驻 server 对照报告](m9-hb-10ge-persistent.md)；10GE v0.9.0 混合
   内核补全矩阵（LAN 扩展扫描、WAN 反向/老内核 CUBIC）已于 2026-12-25/26
   完成（158 measured + 50 warmup 全部通过，见
-  [10GE 报告](m9-hb-10ge.md) §10）；50GE LAN 阶段已完成
+  [10GE 报告](m9-hb-10ge.md) §10）；10GE v0.9.0 收尾验证（常驻 server
+  最小回归、SSH/SOCKS5 实路径、iptables 端口段）已于 2026-12-26 完成
+  （见 [10GE 报告](m9-hb-10ge.md) §11）；50GE LAN 阶段已完成
   （2026-12-18，常驻单 server 多连接、32 GiB），见
   [50GE 报告](m9-hb-50ge.md)；netem 可行性 v2（2026-12-21）显示 GSO
   流量下 qdisc 可承载约 50Gbps；接收端可行性诊断（2026-12-21）在
@@ -46,7 +48,10 @@
 - **10GE 执行入口**：`experiments/configs/m9-hb-10ge.json`、
   `experiments/scripts/run_m9_hb.py`；使用 v0.3.0 发布二进制、10 GiB
   非周期随机 tmpfs 数据和一次性 `server --stdio` 路径；WAN 正向沿用
-  W1-0 的 `netem ... rate 10gbit` 约定。
+  W1-0 的 `netem ... rate 10gbit` 约定。v0.9.0 补全矩阵见
+  `experiments/configs/m9-hb-10ge-v090.json`；收尾验证见
+  `experiments/configs/m9-hb-10ge-v090-closing.json` 和
+  `experiments/scripts/run_m9_hb_closing.py`（报告 §10、§11）。
 - **50GE 执行入口**：`experiments/configs/m9-hb-50ge.json`、
   `experiments/scripts/run_m9_hb.py`；使用 HEAD `5cd8678` 静态 musl、
   32 GiB 非周期随机 tmpfs 数据、常驻单 server `--transport both` 串行

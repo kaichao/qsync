@@ -1,0 +1,66 @@
+{
+  "description": "M9 10GE v0.9.0 closing checks: persistent server minimal regression on r01/r02 (release binary, 10 GiB tmpfs, one warmup + one measured per cell). Inherits hosts, interface, data port and TCP defaults from m9-hb-10ge-v090.json; SSH/SOCKS5 and iptables checks reuse the same host workdir and binary.",
+  "base_config": "m9-hb-10ge-v090.json",
+  "remote_dir": "/root/m9/hb-10ge-v090-closing",
+  "remote_out": "/root/m9/hb-10ge-v090-closing/out",
+  "server_mode": "persistent",
+  "persistent_transport_mode": "both",
+  "cases": [
+    {
+      "name": "HB10V090C-PERSIST-LAN-FWD",
+      "sender": "r01",
+      "size_mib": 10240,
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": null,
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 1,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "10GE v0.9.0 closing persistent-server minimal regression"
+    },
+    {
+      "name": "HB10V090C-PERSIST-LAN-REV",
+      "sender": "r02",
+      "size_mib": 10240,
+      "delay_ms": 0,
+      "loss_pct": 0.0,
+      "rate": null,
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 1,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "10GE v0.9.0 closing persistent-server minimal regression"
+    },
+    {
+      "name": "HB10V090C-PERSIST-WANFWD-D100-P01",
+      "sender": "r01",
+      "size_mib": 10240,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "protocols": ["tcp", "quic", "auto"],
+      "repeat": 1,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "10GE v0.9.0 closing persistent-server minimal regression"
+    },
+    {
+      "name": "HB10V090C-PERSIST-WANREV-D100-P01",
+      "sender": "r02",
+      "size_mib": 10240,
+      "delay_ms": 100,
+      "loss_pct": 0.1,
+      "rate": "10gbit",
+      "protocols": ["quic", "auto"],
+      "repeat": 1,
+      "warmup": 1,
+      "parallel": 8,
+      "verify": true,
+      "note": "10GE v0.9.0 closing persistent-server minimal regression"
+    }
+  ]
+}

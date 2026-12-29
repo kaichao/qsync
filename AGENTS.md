@@ -410,8 +410,11 @@ MiB/s（1% 丢包下约为 QUIC 的 1/65–1/69）。raw 归档
 仅 3.10）、跨机 IPv6（仅 link-local）、SOCKS5 认证/远端/异常/独立代理
 基准、硬件防火墙/云安全组；10GE CUBIC 慢速点保持 n=1。raw 归档
 `experiments/results/m9-hb-10ge-v090-closing-20261226/`（101 文件，
-`SHA256SUMS` 通过）；两端 `/dev/shm` 已清理，旧 `/tmp/qsync-hb-HB10-*`
-临时文件未动。
+`SHA256SUMS` 通过）；仓库归档入口
+`experiments/configs/m9-hb-10ge-v090-closing.json` 与
+`experiments/scripts/run_m9_hb_closing.py`（原始合并配置和队列包装脚本
+仍在 raw；仓库脚本的 SSH 隧道检测同时识别 `data_path=Ssh`）；两端
+`/dev/shm` 已清理，旧 `/tmp/qsync-hb-HB10-*` 临时文件未动。
 
 50GE LAN 性能优化阶段完成（2026-12-22）：profiling、tmpfs 微基准、
 8/32 GiB 磁盘与 tmpfs 写路径、checkpoint 对照、本地存储评估和传输层

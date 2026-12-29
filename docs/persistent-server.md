@@ -4,7 +4,9 @@
   验证；QUIC / `both` 扩展已实现（2026-12-15），fake SSH e2e 与真实 OpenSSH
   跨机 QUIC 10 GiB 验证通过，每会话 QUIC endpoint 开销已实测；常驻模式与
   一次性 server 的完整 10GE LAN+WAN 正向对照完成（2026-12-16，吞吐无显著
-  差异）；node-agent 托管待执行。
+  差异）；2026-12-26 在 10GE 收尾完成 v0.9.0 常驻 server 最小回归
+  （11 measured + 11 warmup，与一次性差异 -2.1%～+1.8%）；node-agent
+  托管待执行。
 - **目标**：允许通过控制信道（免密 SSH）或外部进程启动一个常驻
   `qsync server`，串行服务多次 `qsync send`，再通过控制信道停止；不改变
   一次性 `qsync server --stdio` 的行为、控制协议和恢复语义。
@@ -227,6 +229,12 @@ qsync send src user@host:/dest --server-socket /path/qsync.sock [--protocol tcp|
   未发现系统性吞吐差异；常驻完整队列约 3 小时 01 分 55 秒，与一次性两阶段
   活动耗时几乎相同。注意两臂二进制版本不同（常驻 HEAD vs 一次性 v0.3.0）。
   详见 [10GE 常驻对照报告](../experiments/reports/m9-hb-10ge-persistent.md)。
+- 10GE v0.9.0 收尾最小回归（2026-12-26）：v0.9.0 发布二进制、
+  `server --start --transport both`，10 GiB tmpfs，LAN 正反向
+  `tcp/quic/auto`、WAN 正向 D100/P01 `tcp/quic/auto`、WAN 反向
+  `quic/auto` 共 11 warmup + 11 measured 全部通过；相对一次性路径差异
+  -2.1%～+1.8%，`auto` 选择一致；详见
+  [10GE 报告](../experiments/reports/m9-hb-10ge.md) §11。
 - 常驻 server 50GE 阶段验证（2026-12-18）：同一 HEAD `5cd8678` 二进制
   通过 `server --transport both` 串行复用完成 32 GiB LAN 矩阵（5 组
   server：接收端 A/B N=1、接收端 B N=4/8/16；控制 socket 权限 0600）；

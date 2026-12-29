@@ -63,9 +63,11 @@
 > TCP；全部正式测量 SHA-256 通过、UDP 错误 0。WAN 反向/老内核 CUBIC、
 > 10GE 扩展扫描后由 v0.9.0 混合内核补全矩阵覆盖（2026-12-25/26，158
 > measured + 50 warmup 全部通过；LAN 扫描、WAN 反向 quic/auto 与老内核
-> CUBIC 慢速点）；200GE 待执行；50GE LAN 已于 2026-12-18 完成，见
+> CUBIC 慢速点）；10GE v0.9.0 收尾验证（常驻 server 最小回归、SSH/SOCKS5、
+> iptables 端口段）于 2026-12-26 完成（报告 §11）；200GE 待执行；50GE LAN
+> 已于 2026-12-18 完成，见
 > [50GE 报告](../experiments/reports/m9-hb-50ge.md)。详见
-> [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10。
+> [10GE 报告](../experiments/reports/m9-hb-10ge.md) §10–§11。
 > 常驻 server 与一次性 server 的 10GE 对照完成（2026-12-16）：HEAD
 > `9de8845` 常驻端完成 LAN 双向 + WAN 正向 6 条件，72/72 正式测量通过；
 > 24 组中位数变化中位数 -0.06%（范围 -5.56% 到 +1.48%），无系统性吞吐

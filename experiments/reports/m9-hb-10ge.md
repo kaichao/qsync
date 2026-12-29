@@ -434,10 +434,18 @@ fast 为 1 warmup + 3 measured，slow 为 1 warmup + 1 measured；所有行
 实路径和接收端 iptables 端口段验证；不修改产品代码、默认参数或 `auto`
 策略。
 
-- **Config / 脚本**：`experiments/results/m9-hb-10ge-v090-closing-20261226/`
-  下的 `config-persistent.json`、`run_m9_hb.py`、`run_closing_checks.py`、
-  `run_stages_closing.sh`（基于 `m9-hb-10ge-v090.json` 的 hosts/接口/端口
-  生成；随 raw 归档，不入库）
+- **Config / 脚本**：`experiments/configs/m9-hb-10ge-v090-closing.json`
+  （继承 `m9-hb-10ge-v090.json` 的 hosts、接口、端口与默认参数，仅覆盖
+  常驻最小回归用例）和 `experiments/scripts/run_m9_hb_closing.py`
+  （SSH/SOCKS5 与 iptables 检查；SSH 隧道检测同时接受旧的 INFO 消息和
+  发布日志中的 `data_path=Ssh`）。原始远端队列包装脚本
+  `run_stages_closing.sh`、运行时的合并配置 `config-persistent.json` 与
+  脚本副本仍在 `experiments/results/m9-hb-10ge-v090-closing-20261226/`
+  随 raw 归档；仓库入口加载后的配置与原始合并配置一致。
+- **复现入口**：常驻阶段用 `run_m9_hb.py --remote-exec --cases
+  HB10V090C-PERSIST --timeout 2400`；SSH/SOCKS5 与防火墙阶段分别用
+  `run_m9_hb_closing.py --stage data-paths` 和 `--stage firewall`，均传
+  `--config` 与 `--out-dir`。
 - **Raw results**：`experiments/results/m9-hb-10ge-v090-closing-20261226/`
   （`out/{10-persistent,11-ssh-socks5,12-firewall}/`、`closing-status.log`、
   `orchestrator-logs/`、`raw_notes.md`、`SHA256SUMS`）
@@ -517,7 +525,8 @@ fast 为 1 warmup + 3 measured，slow 为 1 warmup + 1 measured；所有行
 - 结果 CSV 中 `ssh-explicit-1gib` 的
   `note=ssh_tunnel_detected=False` 是检测字符串未匹配（release 日志
   未输出该 INFO 行）；日志中的 `data_path=Ssh`、165.1 MiB/s 吞吐和
-  无直连端口配置均确认实际走 SSH 隧道。
+  无直连端口配置均确认实际走 SSH 隧道。raw 归档保留原值未改，仓库
+  归档脚本已改为同时识别 `data_path=Ssh`，重跑会记录为 `True`。
 - SOCKS5 代理为真实 OpenSSH 动态转发（无认证），接收端无残留 qsync
   进程，测试结束代理进程停止、端口关闭；该吞吐受单条 SSH 转发限制，
   不代表独立 SOCKS5 代理的极限性能。
