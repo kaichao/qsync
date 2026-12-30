@@ -111,6 +111,10 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 - 多次传输复用：常驻 server（TCP/QUIC），见 [常驻 server](docs/persistent-server.md)。
 - 仅 SSH 可达：`--data-path ssh`，或默认 `--data-path auto` 在直连零连接成功时
   回退 SSH TCP 隧道；只有 TCP 经隧道。
+- 反向网络受限（仅接收端能 SSH 到源端，开发中/Unreleased）：
+  `qsync receive <user@host:/path> <local-dest>` 经 SSH `-R` 反向 TCP 转发
+  拉取并支持续传；只支持 TCP，要求源端安装包含隐藏 `sender --stdio` 的同版本
+  qsync，详见用户指南 3.5.1。
 - 统一代理出口：`--data-path socks5 --socks5 HOST:PORT`（仅 TCP；不加密，
   代理由外部管理）。
 - 高速本地存储：`--write-mode direct`（默认 buffered；不支持的 FS/非对齐

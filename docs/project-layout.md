@@ -152,6 +152,9 @@ docker build --target m5-runtime -t qsync-m5:dev .
 - 只在出现第二种实现或明确复用需求时再拆模块/抽象。
 - qsync 不实现 node-agent；node-agent 属于计算框架。qsync 只依赖 SSH 端点
   执行 `qsync server --stdio`。
-- 不做并发多传输常驻服务、守护进程管理器或 `qsync receive`；常驻 server
-  仅作为可选串行控制 socket 模式（见 [persistent-server.md](persistent-server.md)），
-  除非出现“完全不允许 SSH”的明确需求，再单独立项无 SSH 接收。
+- 不做并发多传输常驻服务、守护进程管理器或无 SSH 独立 `qsync receive`；
+  常驻 server 仅作为可选串行控制 socket 模式（见
+  [persistent-server.md](persistent-server.md)），除非出现“完全不允许 SSH”
+  的明确需求，再单独立项无 SSH 接收。SSH pull 型 `qsync receive` 已实现
+  （2026-12-30，见 [ssh-data-channel.md](ssh-data-channel.md) §9），复用现有
+  控制协议和独立 TCP 数据面，不引入新 crate 或插件层。

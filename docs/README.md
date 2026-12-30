@@ -217,7 +217,8 @@ buffered 无可见退化。2026-12-25 C2 已产品化为显式
 - [QUIC 数据面设计与实施计划](quic-data-plane.md)：M9 的 CLI、控制协议
   v2/v3、传输映射、TLS、多连接阶段和验收标准。
 - [SSH 数据通道保底设计](ssh-data-channel.md)：SSH TCP 端口转发回退、
-  `--data-path` 行为、隧道生命周期和验收条件。
+  `--data-path` 行为、隧道生命周期和验收条件；§9 为接收端发起 SSH 的
+  pull 型 `qsync receive` 设计与实现（2026-12-30）。
 - [SOCKS5 TCP 数据通道设计与边界](socks5-data-path.md)：`--data-path socks5`
   行为、SOCKS5 握手、性能/安全边界和待验证项。
 - [常驻 server 设计与边界（TCP / QUIC）](persistent-server.md)：
@@ -259,6 +260,7 @@ buffered 无可见退化。2026-12-25 C2 已产品化为显式
 | v0.9.0 | 常驻 server、SSH/SOCKS5 数据通道、高 BDP TCP 调优、direct 写路径、提交流水线、bond 流均衡 | 发布（2026-12-25） |
 | SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；方案评审确定独立隧道（2026-12-22，不复用控制 SSH stdio，不新增 SSH 服务端端口，禁用隧道压缩，Linux `PR_SET_PDEATHSIG` 防遗留）；fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证通过（2026-12-22：显式隧道、auto 回退、SSH config 别名、ProxyJump、AllowTcpForwarding 禁用错误路径、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 在 10GE 双机用接收端 iptables 完成端口段阻断/`auto` 回退/放行验证（物理硬件防火墙/云安全组未验证） |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过；2026-12-26 用本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输（162.7 MiB/s）和 kill -9 续传验证；认证/远端代理/异常/独立性能基准待执行 |
+| qsync receive（SSH pull） | 接收端发起 SSH，隐藏 `qsync sender --stdio` 与 `ssh -R` 反向转发 | 实现完成（2026-12-30）；fake SSH e2e 与真实 OpenSSH 容器验证通过（128 MiB SHA、512 MiB kill -9 续传、`AllowTcpForwarding=no` 错误路径）；跨机真实网络和 1 GiB 以上吞吐基准待验证；见 [ssh-data-channel.md](ssh-data-channel.md) §9 |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |
 | 高带宽测试 | 高带宽 LAN 与仿真 WAN 测试计划（10GE/50GE/200GE） | 10GE LAN 双向、WAN 正向 6 条件和常驻 server 对照完成（2026-12-16）；10GE v0.9.0 混合内核补全矩阵完成（2026-12-25/26，158+50 全部通过，覆盖 LAN 扩展扫描、WAN 反向和老内核 CUBIC）；10GE v0.9.0 收尾验证完成（2026-12-26：常驻 server 最小回归 11+11、SSH/SOCKS5 实路径与 kill -9 续传、iptables 端口段阻断/`auto` 回退/放行）；50GE LAN 32 GiB 与 50GE WAN 6 条件默认/调优正式矩阵完成（2026-12-24 16 小时矩阵，183+61 全部通过；调优 TCP 884.7–2643.9 MiB/s、QUIC 578.4–1358.7 MiB/s）；2026-12-25 完成 P1/P1B 回归 A/B、P2 QUIC 窗口原型、C2 产品化（`--write-mode buffered\|direct`）、50GE 最小回归（5/5）和 commit 流水线 NVMe A/B（buffered XFS +35.3%、ext4 +12.6%，保留）；待补全：50GE WAN 反向/老内核 CUBIC、50GE NVMe 存储到存储和 200GE（受环境限制） |
 

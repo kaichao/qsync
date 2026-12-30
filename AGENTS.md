@@ -34,7 +34,9 @@ ACK 丢失和最终 rename 故障的自动化测试。
 qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync 只要求 receiver
 的 SSH 端点能执行 `qsync server --stdio`，并放行数据端口段；仅 SSH 可达时
 还需允许 TCP 端口转发（`AllowTcpForwarding`）；使用外部 SOCKS5 代理时，
-代理需能访问接收端数据端口并允许 TCP `CONNECT`。
+代理需能访问接收端数据端口并允许 TCP `CONNECT`。SSH pull 型 `qsync receive`
+则要求源端 sshd 允许 remote TCP forwarding，且源端安装包含隐藏
+`sender --stdio` 的同版本 qsync。
 
 必须保持的边界：
 
@@ -64,6 +66,10 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   强制经外部 SOCKS5 TCP 代理（可选用户名/密码认证）；`ssh`/`socks5` 只支持
   TCP，`--protocol quic` 与二者组合为参数错误，QUIC 不经隧道或代理。
   控制协议、帧格式和恢复语义不变。
+- SSH pull 反向模式 `qsync receive`（2026-12-30 新增）：接收端主动 SSH 到
+  源端执行隐藏 `qsync sender --stdio`，控制仍走 SSH stdio，数据仍走独立
+  TCP 帧并经同一 SSH 的 `-R 127.0.0.1:R:127.0.0.1:L` 反向转发；只支持 TCP，
+  不把数据混入控制 stdio，不新增协议版本或常驻 receive。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
 - `prototypes/` 和 `experiments/` 不进入发布构建。
@@ -97,8 +103,9 @@ M6 发布闭环已完成：`v0.1.0` tag 触发 CI 构建并上传 GitHub Release
 v0.1.1 已完成最小进度行（百分比/速率/ETA）和 IPv4/IPv6 双栈数据监听。
 物理 10GE 的 tmpfs 结果已达到线速，不支持再做批量 ACK 或 Tokio 化；TCP
 socket buffer 默认仍由 OS 自动调优，仅提供显式可选 `--tcp-socket-buffer`。
-v0.1 不实现 `qsync receive`；node-agent 的 sshd 已经覆盖无宿主 sshd
-的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收模式。
+v0.1 基线不实现无 SSH 的独立接收模式；node-agent 的 sshd 已覆盖无宿主
+sshd 的部署。只有完全不允许 SSH 时，才在后续版本评估独立直连接收。
+SSH pull 型 `qsync receive` 已于 2026-12-30 实现，见下。
 
 M9 QUIC 数据面已完成设计，Q0 栈验证通过（2026-12-12），Q1 数据面抽象、
 Q2 显式 QUIC、Q3 `auto`、Q4 产品路径矩阵与 v0.2.0 发布完成
@@ -203,6 +210,18 @@ SSH 数据通道保底完成（2026-12-15）：新增 `--data-path auto|direct|s
 stdio；隧道是可达性保底，不做多隧道或控制协议改造，仅禁用压缩、Linux 上
 设置 `PR_SET_PDEATHSIG` 避免发送端异常退出遗留 `ssh -N` 等低风险完善。
 设计见 `docs/ssh-data-channel.md`。
+
+SSH pull 反向接收 `qsync receive` 实现完成（2026-12-30）：接收端主动 SSH
+到源端执行隐藏 `qsync sender --stdio`，控制协议 v3 与 56 B 帧/checkpoint/
+续传语义不变，数据仍走独立 TCP 并经同一 SSH 的
+`-R 127.0.0.1:R:127.0.0.1:L` 反向转发；本地 receiver 强制覆盖
+`FileInfo.dest_path`/`overwrite`，数据 listener 只绑定 loopback，源端 sshd
+需允许 remote forwarding。只支持 TCP，不支持 QUIC/SOCKS5/自动重连/常驻
+receive/`--blake3`。fake SSH e2e 6 项（正常、续传、本地覆盖、转发拒绝、
+端口竞争重试、远端源缺失）和真实 OpenSSH 容器验证完成（128 MiB SHA、
+512 MiB kill -9 续传复用 4 chunks、`AllowTcpForwarding=no` 返回 rc=4 且
+无残留进程）；跨机真实网络和 1 GiB 以上吞吐基准待验证。设计、边界和验证
+记录见 `docs/ssh-data-channel.md` §9。
 
 SOCKS5 TCP 数据通道完成（2026-12-15）：新增 `--data-path socks5`、
 `--socks5 HOST:PORT` 及可选 `--socks5-user`/`--socks5-password`（RFC 1928
@@ -692,6 +711,11 @@ python3 -I experiments/scripts/run_m3_resume.py \
   默认数据面直连 qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH
   TCP 端口转发，`--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，
   均不改变控制协议、帧格式或恢复语义。
+- SSH pull 接收（`qsync receive`）复用控制协议 v3 和独立 TCP 数据面：接收端
+  发起 SSH 并绑定 `127.0.0.1:0` listener，源端 sshd 以 `-R` 反向转发；不得
+  把数据混入 SSH stdio，不得信任远端 `FileInfo.dest_path`/`overwrite`（使用
+  本地目标与本地 `--overwrite`），源端 sshd 需允许 remote forwarding；不改变
+  帧、checkpoint 和续传语义。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、

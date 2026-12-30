@@ -3,6 +3,7 @@ mod client;
 mod flow_balance;
 mod persistent;
 mod quic;
+mod receive;
 mod server;
 mod session;
 mod socks;
@@ -16,12 +17,16 @@ fn main() {
     let cli = cli::Cli::parse();
     let verbose = match &cli.command {
         cli::Command::Send(args) => args.verbose,
+        cli::Command::Receive(args) => args.verbose,
+        cli::Command::Sender(args) => args.verbose,
         cli::Command::Server(args) => args.verbose,
     };
     init_tracing(verbose);
 
     let result = match cli.command {
         cli::Command::Send(args) => client::run(args),
+        cli::Command::Receive(args) => receive::run(args),
+        cli::Command::Sender(args) => client::run_sender_stdio(args),
         cli::Command::Server(args) => server::run(args),
     };
 

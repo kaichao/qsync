@@ -1374,7 +1374,12 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
             "destination {} exists; pass --overwrite",
             to.display()
         ))),
-        Some(libc::ENOSYS) => link_noreplace(from, to),
+        // Some filesystems (for example NFSv3) reject RENAME_NOREPLACE with
+        // EINVAL or EOPNOTSUPP even though renameat2 exists; use the
+        // hard-link fallback there too.
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => {
+            link_noreplace(from, to)
+        }
         _ => Err(target(format!(
             "rename {} -> {}: {err}",
             from.display(),

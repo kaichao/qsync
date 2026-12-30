@@ -21,9 +21,9 @@ use qsync_core::resource::{MemoryBudget, quic_udp_buffer_per_connection};
 use qsync_core::transfer::sender::{Progress, SenderOptions, SenderStats, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{DataPath, SendArgs, ServerTransport, WriteMode, parse_size};
+use crate::cli::{DataPath, SendArgs, SenderStdioArgs, ServerTransport, WriteMode, parse_size};
 use crate::quic;
-use crate::session::ControlChannel;
+use crate::session::{ControlChannel, ControlTransport, StdioControlChannel};
 use crate::socks::{Socks5Auth, Socks5Proxy};
 use crate::ssh::{
     RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_attach_command,
@@ -46,6 +46,108 @@ enum Protocol {
     Tcp,
     Quic,
     Auto,
+}
+
+struct ReadyInfo {
+    tcp_port: Option<u16>,
+    quic: Option<QuicInfo>,
+    token: [u8; TOKEN_BYTES],
+}
+
+struct SenderPlan {
+    transfer_id: [u8; TRANSFER_ID_BYTES],
+    chunk_size: u32,
+    resume_bitmap: Bitmap,
+    inflight: usize,
+}
+
+fn wait_ready(channel: &mut impl ControlTransport) -> Result<ReadyInfo> {
+    let ready = channel.recv(READY_TIMEOUT).map_err(|err| match err {
+        QsyncError::DataConnection(message) => QsyncError::Ssh(message),
+        other => other,
+    })?;
+    let (tcp_port, quic, token) = match ready {
+        ControlMessage::Ready {
+            protocol,
+            token,
+            tcp_port,
+            quic,
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                return Err(QsyncError::Incompatible(format!(
+                    "server control protocol {protocol}"
+                )));
+            }
+            (tcp_port, quic, token)
+        }
+        ControlMessage::Error { code, message } => {
+            return Err(QsyncError::from_code(code, message));
+        }
+        other => return Err(unexpected("ready", &other)),
+    };
+    let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
+    Ok(ReadyInfo {
+        tcp_port,
+        quic,
+        token,
+    })
+}
+
+struct SenderHandshakeInput<'a> {
+    transport: Transport,
+    dest_path: &'a str,
+    overwrite: bool,
+    file_size: u64,
+    source: SourceIdentity,
+    parallel: usize,
+    chunk_size: Option<u32>,
+    inflight: Option<usize>,
+}
+
+fn sender_handshake(
+    channel: &mut impl ControlTransport,
+    input: SenderHandshakeInput<'_>,
+) -> Result<Option<SenderPlan>> {
+    let (chunk_size, inflight) =
+        effective_transfer_knobs(input.chunk_size, input.inflight, input.transport);
+    channel.send(&ControlMessage::FileInfo {
+        protocol: PROTOCOL_VERSION,
+        transport: input.transport,
+        dest_path: input.dest_path.to_string(),
+        overwrite: input.overwrite,
+        file_size: input.file_size,
+        chunk_size,
+        parallel: input.parallel as u8,
+        source: input.source,
+    })?;
+    let config_message = channel.recv(CONFIG_TIMEOUT)?;
+    if let ControlMessage::Error { code, message } = &config_message {
+        return Err(QsyncError::from_code(*code, message.clone()));
+    }
+    let ControlMessage::Config {
+        transfer_id,
+        chunk_size,
+        ..
+    } = &config_message
+    else {
+        return Err(unexpected("config", &config_message));
+    };
+    let transfer_id = decode_fixed::<TRANSFER_ID_BYTES>(transfer_id, "config.transfer_id")?;
+    let resume_bitmap = config_message
+        .resume_bitmap(input.file_size)?
+        .ok_or_else(|| QsyncError::Protocol("config message has no resume bitmap".into()))?;
+    let chunk_size = *chunk_size;
+    if resume_bitmap.is_complete() {
+        channel.send(&ControlMessage::Finish)?;
+        finish_result(channel)?;
+        return Ok(None);
+    }
+    Ok(Some(SenderPlan {
+        transfer_id,
+        chunk_size,
+        resume_bitmap,
+        inflight,
+    }))
 }
 
 pub fn run(args: SendArgs) -> Result<()> {
@@ -98,30 +200,10 @@ pub fn run(args: SendArgs) -> Result<()> {
     };
     let mut channel = ControlChannel::spawn(&args.ssh, &remote.ssh_target, &command)?;
 
-    let ready = channel.recv(READY_TIMEOUT).map_err(|err| match err {
-        QsyncError::DataConnection(message) => QsyncError::Ssh(message),
-        other => other,
-    })?;
-    let (tcp_port, quic, token) = match ready {
-        ControlMessage::Ready {
-            protocol,
-            token,
-            tcp_port,
-            quic,
-        } => {
-            if protocol != PROTOCOL_VERSION {
-                return Err(QsyncError::Incompatible(format!(
-                    "server control protocol {protocol}"
-                )));
-            }
-            (tcp_port, quic, token)
-        }
-        ControlMessage::Error { code, message } => {
-            return Err(QsyncError::from_code(code, message));
-        }
-        other => return Err(unexpected("ready", &other)),
-    };
-    let token = decode_fixed::<TOKEN_BYTES>(&token, "ready.token")?;
+    let ready = wait_ready(&mut channel)?;
+    let tcp_port = ready.tcp_port;
+    let quic = ready.quic;
+    let token = ready.token;
     if !persistent {
         if let Some(info) = &quic {
             if info.connections as usize != args.quic_connections {
@@ -185,47 +267,30 @@ pub fn run(args: SendArgs) -> Result<()> {
         data_path = ?args.data_path,
         "data transport selected"
     );
-    let (chunk_size, inflight) =
-        effective_transfer_knobs(args.chunk_size, args.inflight_chunks, transport);
-
-    channel.send(&ControlMessage::FileInfo {
-        protocol: PROTOCOL_VERSION,
-        transport,
-        dest_path: remote.path.clone(),
-        overwrite: args.overwrite,
-        file_size,
-        chunk_size,
-        parallel: args.parallel as u8,
-        source,
-    })?;
-
-    let config_message = channel.recv(CONFIG_TIMEOUT)?;
-    if let ControlMessage::Error { code, message } = &config_message {
-        return Err(QsyncError::from_code(*code, message.clone()));
-    }
-    let ControlMessage::Config {
-        transfer_id,
-        chunk_size,
-        ..
-    } = &config_message
+    let Some(plan) = sender_handshake(
+        &mut channel,
+        SenderHandshakeInput {
+            transport,
+            dest_path: &remote.path,
+            overwrite: args.overwrite,
+            file_size,
+            source,
+            parallel: args.parallel,
+            chunk_size: args.chunk_size,
+            inflight: args.inflight_chunks,
+        },
+    )?
     else {
-        return Err(unexpected("config", &config_message));
-    };
-    let transfer_id = decode_fixed::<TRANSFER_ID_BYTES>(transfer_id, "config.transfer_id")?;
-    let bitmap = config_message
-        .resume_bitmap(file_size)?
-        .ok_or_else(|| QsyncError::Protocol("config message has no resume bitmap".into()))?;
-    let chunk_size = *chunk_size;
-
-    if bitmap.is_complete() {
-        channel.send(&ControlMessage::Finish)?;
-        finish_result(&mut channel)?;
         if args.blake3 {
             let hash = qsync_core::summary::hash_file(&args.source)?;
             println!("{hash}  {}", args.source.display());
         }
         return Ok(());
-    }
+    };
+    let chunk_size = plan.chunk_size;
+    let inflight = plan.inflight;
+    let bitmap = plan.resume_bitmap;
+    let transfer_id = plan.transfer_id;
 
     let progress = Arc::new(Progress::default());
     let resumed_bytes = completed_bytes(&bitmap, chunk_size, file_size);
@@ -294,6 +359,182 @@ pub fn run(args: SendArgs) -> Result<()> {
         stats.resumed_chunks,
     );
     Ok(())
+}
+
+/// Hidden remote sender side for `qsync receive`: control messages use
+/// stdin/stdout, data connections use the SSH reverse-forwarded loopback port.
+pub fn run_sender_stdio(args: SenderStdioArgs) -> Result<()> {
+    if !args.stdio {
+        return Err(QsyncError::Config("qsync sender requires --stdio".into()));
+    }
+    validate_sender_stdio_args(&args)?;
+    let connect_addr = parse_connect_addr(&args.connect)?;
+    let mut channel = StdioControlChannel::spawn()?;
+    let ready = wait_ready(&mut channel)?;
+    if ready.tcp_port.is_none() {
+        return Err(QsyncError::Protocol(
+            "server did not offer tcp transport".into(),
+        ));
+    }
+    if ready.quic.is_some() {
+        return Err(QsyncError::Protocol(
+            "receive server unexpectedly offered quic transport".into(),
+        ));
+    }
+
+    let metadata = match fs::metadata(&args.source) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            let err = QsyncError::Target(format!("stat source {}: {err}", args.source.display()));
+            send_control_error(&mut channel, &err);
+            return Err(err);
+        }
+    };
+    if !metadata.is_file() {
+        let err = QsyncError::Target(format!(
+            "source {} is not a regular file",
+            args.source.display()
+        ));
+        send_control_error(&mut channel, &err);
+        return Err(err);
+    }
+    let file_size = metadata.len();
+    let source = match SourceIdentity::from_metadata(&metadata) {
+        Ok(source) => source,
+        Err(err) => {
+            send_control_error(&mut channel, &err);
+            return Err(err);
+        }
+    };
+    let Some(plan) = sender_handshake(
+        &mut channel,
+        SenderHandshakeInput {
+            transport: Transport::Tcp,
+            dest_path: "qsync-receive",
+            overwrite: false,
+            file_size,
+            source,
+            parallel: args.parallel,
+            chunk_size: args.chunk_size,
+            inflight: args.inflight_chunks,
+        },
+    )?
+    else {
+        channel.finish()?;
+        return Ok(());
+    };
+
+    let progress = Arc::new(Progress::default());
+    let resumed_bytes = completed_bytes(&plan.resume_bitmap, plan.chunk_size, file_size);
+    let (stop_tx, progress_thread) =
+        spawn_progress(Arc::clone(&progress), file_size, resumed_bytes);
+    let options = SenderOptions {
+        source: args.source.clone(),
+        expected_source: source,
+        chunk_size: plan.chunk_size,
+        parallel: args.parallel,
+        inflight: plan.inflight,
+        resume_bitmap: plan.resume_bitmap,
+        transfer_id: plan.transfer_id,
+        token: ready.token,
+        progress: Some(Arc::clone(&progress)),
+        blake3: false,
+    };
+    let send_result = connect_loopback_streams(connect_addr, args.parallel, args.connect_timeout)
+        .and_then(|streams| send(options, streams));
+    let _ = stop_tx.send(());
+    let _ = progress_thread.join();
+    let stats = send_result?;
+    channel.send(&ControlMessage::Finish)?;
+    finish_result(&mut channel)?;
+    eprintln!(
+        "qsync: sent {} bytes in {:.3}s ({:.1} MiB/s), {} chunks, {} resumed",
+        stats.bytes_sent,
+        stats.elapsed.as_secs_f64(),
+        throughput_mib_s(stats.bytes_sent, stats.elapsed),
+        stats.total_chunks,
+        stats.resumed_chunks,
+    );
+    Ok(())
+}
+
+fn send_control_error(channel: &mut impl ControlTransport, err: &QsyncError) {
+    let _ = channel.send(&ControlMessage::Error {
+        code: err.code().as_u32(),
+        message: err.to_string(),
+    });
+}
+
+fn validate_sender_stdio_args(args: &SenderStdioArgs) -> Result<()> {
+    if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
+        return Err(QsyncError::Config(format!(
+            "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
+        )));
+    }
+    if let Some(chunk_size) = args.chunk_size {
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
+            || chunk_size % CHUNK_SIZE_ALIGNMENT != 0
+        {
+            return Err(QsyncError::Config(format!(
+                "chunk size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} and {CHUNK_SIZE_ALIGNMENT}-byte aligned"
+            )));
+        }
+    }
+    let memory_limit = parse_memory_limit(&args.memory_limit)?;
+    let _ = MemoryBudget::detect_with_extra(memory_limit, args.parallel, 0)?;
+    Ok(())
+}
+
+fn parse_connect_addr(value: &str) -> Result<SocketAddr> {
+    let address: SocketAddr = value
+        .parse()
+        .map_err(|err| QsyncError::Config(format!("invalid --connect {value:?}: {err}")))?;
+    if address.port() == 0 || !address.ip().is_loopback() {
+        return Err(QsyncError::Config(format!(
+            "--connect must be a non-zero loopback address, got {address}"
+        )));
+    }
+    Ok(address)
+}
+
+fn connect_loopback_streams(
+    address: SocketAddr,
+    count: usize,
+    timeout: Duration,
+) -> Result<Vec<TcpStream>> {
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let deadline = Instant::now() + timeout;
+        let stream = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(QsyncError::DataConnection(format!(
+                    "timed out connecting to receive data port at {address}; check AllowTcpForwarding on the source sshd"
+                )));
+            }
+            match TcpStream::connect_timeout(&address, remaining) {
+                Ok(stream) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(QsyncError::DataConnection(format!(
+                            "timed out connecting to receive data port at {address}: {err}; check AllowTcpForwarding on the source sshd"
+                        )));
+                    }
+                    thread::sleep(remaining.min(TUNNEL_CONNECT_RETRY));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(QsyncError::DataConnection(format!(
+                        "connect receive data port at {address}: {err}"
+                    )));
+                }
+            }
+        };
+        stream.set_nodelay(true).ok();
+        streams.push(stream);
+    }
+    Ok(streams)
 }
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -457,7 +698,7 @@ fn send_quic(
     send_streams(options, streams)
 }
 
-fn finish_result(channel: &mut ControlChannel) -> Result<()> {
+fn finish_result(channel: &mut impl ControlTransport) -> Result<()> {
     let result = channel.recv(RESULT_TIMEOUT)?;
     match result {
         ControlMessage::Result { status, .. } => {
@@ -1783,5 +2024,17 @@ mod tests {
             completed_bytes(&bitmap, 4 * 1024 * 1024, 9 * 1024 * 1024),
             5 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn sender_stdio_connect_requires_nonzero_loopback() {
+        assert_eq!(
+            parse_connect_addr("127.0.0.1:41000").unwrap(),
+            "127.0.0.1:41000".parse::<SocketAddr>().unwrap()
+        );
+        assert!(parse_connect_addr("127.0.0.1:0").is_err());
+        assert!(parse_connect_addr("0.0.0.0:41000").is_err());
+        assert!(parse_connect_addr("192.0.2.1:41000").is_err());
+        assert!(parse_connect_addr("not-an-addr").is_err());
     }
 }

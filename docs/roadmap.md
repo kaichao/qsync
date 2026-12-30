@@ -217,6 +217,15 @@ qsync send
 
 这是 v0.2 的候选，不是 v0.1.1 的发布阻断项。
 
+2026-12-30 另完成并实现 SSH pull 型 `qsync receive`，用于“只有接收端能
+发起 SSH、源端无法连回接收端”的受限网络场景：接收端主动 SSH 到源端运行
+隐藏 `qsync sender --stdio`，控制沿用 SSH stdio 和控制协议 v3，数据仍走独立
+TCP 并经同一 SSH 的 `-R` 反向转发；不新增无 SSH 控制面、鉴权或协议版本。
+它与本节的无 SSH 独立接收是两条不同需求，不合并实施。fake SSH e2e 和真实
+OpenSSH 容器验证通过（128 MiB SHA、512 MiB kill -9 续传、`AllowTcpForwarding=no`
+错误路径）；跨机真实网络和 1 GiB 以上吞吐基准待验证。详见
+[ssh-data-channel.md](ssh-data-channel.md) §9。
+
 ## 3. 主要缺口
 
 ### P0：发布阻断项（已解决 2026-12-12）
@@ -438,7 +447,7 @@ required > budget => 退出码 2
 | 守护进程/Web UI/配置文件 | 不做 | 与一次性/最小常驻模型冲突；常驻仅提供控制 socket 能力 |
 | deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
 | `--json`/`--quiet` | 条件做 | 自动化场景需要时再加 |
-| 速率限制/多源/拉取模式 | 不做 | 非 v0.1 目标 |
+| 速率限制/多源/拉取模式 | 速率限制/多源不做；拉取模式（SSH pull `qsync receive`）已实现（2026-12-30） | 拉取模式仅作为接收端发起 SSH 受限网络的保底，设计与验证见 [ssh-data-channel.md](ssh-data-channel.md) §9；不改变 push 和高性能直连路径；仅 TCP，不支持 QUIC/SOCKS5/自动重连 |
 | Prometheus/指标 | 不做 | 没有守护进程，采集模型不匹配 |
 
 ## 7. 决策记录
@@ -995,6 +1004,23 @@ required > budget => 退出码 2
   config 别名）、`ProxyJump`、`AllowTcpForwarding=no` 错误路径、1 GiB
   kill -9 续传和 10 GiB 传输（163.0 MiB/s）。详见
   [ssh-data-channel.md](ssh-data-channel.md)。
+- **2026-12-30（SSH pull 型 `qsync receive` 最小设计、实现与验证）**：
+  面向“只有接收端能发起 SSH、数据端口不可直连”的受限网络场景，新增
+  SSH pull 型 `qsync receive`。接收端
+  `qsync receive <user@host:/path> <local-dest>` 主动 SSH 到源端，运行
+  隐藏 `qsync sender --stdio`；控制协议 v3、56 B 帧、checkpoint 和续传
+  语义不变，数据仍走独立 TCP 并通过同一 SSH 的
+  `-R 127.0.0.1:R:127.0.0.1:L` 反向转发。不采用控制 stdio 混传数据，
+  不新增 QUIC/SOCKS5/常驻/自动重连；本地 `dest_path`/`overwrite` 强制
+  覆盖远端 `FileInfo`，listener 只绑 loopback，源端 sshd 需允许 remote
+  forwarding。改动集中在 `crates/qsync`（`receive.rs` 新增，
+  `session.rs`/`client.rs`/`server.rs`/`ssh.rs`/`cli.rs` 适配），
+  `qsync-core` 控制协议和 checkpoint/帧不变；用户指南和实现规格已同步。
+  fake SSH e2e 覆盖正常/续传/覆盖/转发拒绝/端口重试/源缺失，真实 OpenSSH
+  容器验证 128 MiB SHA、512 MiB kill -9 续传和 `AllowTcpForwarding=no`
+  错误路径；跨机真实网络和 1 GiB 以上吞吐基准待验证。定位为受限网络保底，
+  不替代直连 qsync server/QUIC；与 §2.4 无 SSH 独立 receive 分开。详见
+  [ssh-data-channel.md](ssh-data-channel.md) §9。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 

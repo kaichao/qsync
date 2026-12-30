@@ -134,6 +134,7 @@ if [ -n "${{QSYNC_FAKE_SSH_LOG:-}}" ]; then
 fi
 no_command=0
 forward=""
+reverse=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o)
@@ -145,6 +146,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         -L)
             forward="$2"
+            shift 2
+            ;;
+        -R)
+            reverse="$2"
             shift 2
             ;;
         --)
@@ -164,6 +169,36 @@ if [ "$no_command" = "1" ]; then
         exit 1
     fi
     exec python3 {forwarder} "$forward"
+fi
+if [ -n "$reverse" ]; then
+    if [ -n "${{QSYNC_FAKE_SSH_DENY_REMOTE_FORWARD:-}}" ]; then
+        port=$(printf '%s' "$reverse" | cut -d: -f2)
+        printf 'Error: remote port forwarding failed for listen port %s\n' "$port" >&2
+        exit 255
+    fi
+    if [ -n "${{QSYNC_FAKE_SSH_REVERSE_FAIL_FILE:-}}" ]; then
+        count=0
+        if [ -f "$QSYNC_FAKE_SSH_REVERSE_FAIL_FILE" ]; then
+            count=$(cat "$QSYNC_FAKE_SSH_REVERSE_FAIL_FILE")
+        fi
+        count=$((count + 1))
+        printf '%s' "$count" > "$QSYNC_FAKE_SSH_REVERSE_FAIL_FILE"
+        if [ "$count" = "1" ]; then
+            port=$(printf '%s' "$reverse" | cut -d: -f2)
+            printf 'Error: remote port forwarding failed for listen port %s\n' "$port" >&2
+            exit 255
+        fi
+    fi
+    python3 {forwarder} "$reverse" &
+    forwarder_pid=$!
+    trap 'kill "$forwarder_pid" 2>/dev/null' EXIT INT TERM
+    shift
+    sh -c "$*"
+    status=$?
+    kill "$forwarder_pid" 2>/dev/null
+    wait "$forwarder_pid" 2>/dev/null
+    trap - EXIT INT TERM
+    exit "$status"
 fi
 shift
 exec sh -c "$*"
@@ -497,6 +532,32 @@ fn send_command(
         "send",
         source.to_str().unwrap(),
         destination,
+        "--ssh",
+        fake_ssh.to_str().unwrap(),
+        "--remote-bin",
+        env!("CARGO_BIN_EXE_qsync"),
+        "--parallel",
+        "2",
+        "--chunk-size",
+        "4MiB",
+    ]);
+    command.args(extra_args);
+    command
+}
+
+fn receive_command(
+    dir: &Path,
+    source: &Path,
+    destination: &Path,
+    fake_ssh: &Path,
+    extra_args: &[&str],
+) -> Command {
+    let remote_source = format!("fake@127.0.0.1:{}", source.display());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qsync"));
+    command.current_dir(dir).args([
+        "receive",
+        &remote_source,
+        destination.to_str().unwrap(),
         "--ssh",
         fake_ssh.to_str().unwrap(),
         "--remote-bin",
@@ -2665,5 +2726,202 @@ fn persistent_quic_start_forwards_quic_options() {
     assert!(output.status.success(), "stderr={stderr}");
     assert!(!socket.exists());
     std::mem::forget(guard);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_receives_over_loopback_with_fake_ssh() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &[])
+        .env("QSYNC_FAKE_SSH_LOG", &log)
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    assert!(!dir.join("qsync-receive").exists());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 1, "unexpected fake ssh log: {lines:?}");
+    let args = &lines[0].1;
+    assert!(args.contains(" -R 127.0.0.1:"), "{args}");
+    assert!(args.contains(" sender --stdio --source "), "{args}");
+    assert!(args.contains("--connect '127.0.0.1:"), "{args}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn real_binary_resumes_with_receive_over_fake_ssh() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    let chunk_size = 4 * 1024 * 1024;
+    let size = 9 * 1024 * 1024 + 1234;
+    write_pattern(&source, size);
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_partial_meta(&source, &dest, chunk_size as u32, &[0, 1]);
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &[])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(stderr.contains("resumed"), "stderr={stderr}");
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn receive_rejects_existing_destination_and_honors_local_overwrite() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    fs::write(&dest, b"existing destination").unwrap();
+    let fake_ssh = fake_ssh(&dir);
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &[])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        !output.status.success(),
+        "receive unexpectedly succeeded: {stderr}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"existing destination");
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &["--overwrite"])
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn receive_reports_reverse_forwarding_failure() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &[])
+        .env("QSYNC_FAKE_SSH_LOG", &log)
+        .env("QSYNC_FAKE_SSH_DENY_REMOTE_FORWARD", "1")
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains("AllowTcpForwarding"),
+        "expected forwarding hint, stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("remote port forwarding failed"),
+        "expected ssh forwarding error, stderr={stderr}"
+    );
+    assert!(!dest.exists());
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 3, "expected three attempts: {lines:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn receive_retries_remote_forward_port_conflict() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+    let fail_file = dir.join("reverse-fail-count");
+
+    let output = receive_command(&dir, &source, &dest, &fake_ssh, &[])
+        .env("QSYNC_FAKE_SSH_LOG", &log)
+        .env("QSYNC_FAKE_SSH_REVERSE_FAIL_FILE", &fail_file)
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("retrying with a new remote port"),
+        "stderr={stderr}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 2, "expected one retry: {lines:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn receive_reports_remote_sender_failure_without_retry() {
+    let dir = temp_dir();
+    let missing = dir.join("missing.bin");
+    let dest = dir.join("dest.bin");
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = receive_command(&dir, &missing, &dest, &fake_ssh, &[])
+        .env("QSYNC_FAKE_SSH_LOG", &log)
+        .output()
+        .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "stderr={stderr}");
+    assert!(stderr.contains("stat source"), "stderr={stderr}");
+    assert!(!dest.exists());
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 1, "unexpected retry: {lines:?}");
+    assert_logged_processes_exited(&lines);
+
     fs::remove_dir_all(&dir).unwrap();
 }

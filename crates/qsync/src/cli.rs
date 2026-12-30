@@ -24,6 +24,11 @@ pub struct Cli {
 pub enum Command {
     /// Send one local file to a remote file.
     Send(SendArgs),
+    /// Receive one remote file by starting the sender over SSH.
+    Receive(ReceiveArgs),
+    /// Internal sender side, started by `qsync receive` over SSH.
+    #[command(name = "sender", hide = true)]
+    Sender(SenderStdioArgs),
     /// Internal receiver side, started by `qsync send` over SSH.
     Server(ServerArgs),
 }
@@ -114,6 +119,89 @@ pub struct SendArgs {
     /// persistent server at startup instead.
     #[arg(long, value_enum, default_value = "buffered")]
     pub write_mode: WriteMode,
+    /// Verbose logs to stderr.
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+/// Parameters for `qsync receive`: pull one remote source file to a local
+/// destination over an SSH reverse TCP tunnel.
+#[derive(Debug, clap::Args)]
+pub struct ReceiveArgs {
+    /// Remote source: user@host:/path/file or user@[ipv6]:/path/file.
+    pub source: String,
+    /// Local destination file.
+    pub destination: PathBuf,
+    /// Allow replacing an existing destination or resetting residual state.
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Number of data connections, 1..=32.
+    #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
+    pub parallel: usize,
+    /// Chunk size, 4..=64 MiB and 1 MiB aligned; default 16 MiB for TCP.
+    #[arg(long, value_parser = parse_chunk_size)]
+    pub chunk_size: Option<u32>,
+    /// Memory budget passed to the remote sender: auto or a size such as 512M/2G.
+    #[arg(long, default_value = "auto")]
+    pub memory_limit: String,
+    /// Bytes received before forcing a checkpoint commit.
+    #[arg(long, default_value = "16MiB", value_parser = parse_positive_size)]
+    pub checkpoint_bytes: u64,
+    /// Maximum time between checkpoint commits.
+    #[arg(long, default_value = "100ms", value_parser = parse_duration)]
+    pub checkpoint_interval: Duration,
+    /// Uncommitted chunks allowed per worker, 1..=8; default 2 for TCP.
+    #[arg(long, value_parser = parse_inflight)]
+    pub inflight_chunks: Option<usize>,
+    /// Timeout for remote sender data connects to the reverse tunnel.
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    pub connect_timeout: Duration,
+    /// Receiver idle timeout before aborting.
+    #[arg(long, default_value = "60s", value_parser = parse_duration)]
+    pub idle_timeout: Duration,
+    /// SSH executable.
+    #[arg(long, default_value = "ssh")]
+    pub ssh: String,
+    /// Remote qsync executable on the source host.
+    #[arg(long, default_value = "qsync")]
+    pub remote_bin: String,
+    /// Receiver write mode: buffered or direct (O_DIRECT when supported,
+    /// with buffered fallback).
+    #[arg(long, value_enum, default_value = "buffered")]
+    pub write_mode: WriteMode,
+    /// Verbose logs to stderr.
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+/// Internal parameters for `qsync sender --stdio`, started by
+/// `qsync receive` over SSH. Not a public user command.
+#[derive(Debug, clap::Args)]
+pub struct SenderStdioArgs {
+    /// Use stdin/stdout as the JSON Lines control channel.
+    #[arg(long)]
+    pub stdio: bool,
+    /// Local source file on the source host.
+    #[arg(long)]
+    pub source: PathBuf,
+    /// Loopback address of the SSH reverse-forwarded data port.
+    #[arg(long)]
+    pub connect: String,
+    /// Number of data connections, 1..=32.
+    #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
+    pub parallel: usize,
+    /// Chunk size, 4..=64 MiB and 1 MiB aligned; default 16 MiB for TCP.
+    #[arg(long, value_parser = parse_chunk_size)]
+    pub chunk_size: Option<u32>,
+    /// Memory budget: auto or a size such as 512M/2G.
+    #[arg(long, default_value = "auto")]
+    pub memory_limit: String,
+    /// Uncommitted chunks allowed per worker, 1..=8; default 2 for TCP.
+    #[arg(long, value_parser = parse_inflight)]
+    pub inflight_chunks: Option<usize>,
+    /// Timeout for data TCP connects to the reverse-forwarded port.
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    pub connect_timeout: Duration,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -879,5 +967,78 @@ mod tests {
             .mode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn receive_defaults_and_rejects_unsupported_options() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "receive",
+            "user@host:/tmp/src.bin",
+            "/tmp/dest.bin",
+        ])
+        .unwrap();
+        let Command::Receive(args) = cli.command else {
+            panic!("expected receive command");
+        };
+        assert_eq!(args.parallel, qsync_core::config::DEFAULT_PARALLEL);
+        assert_eq!(args.chunk_size, None);
+        assert_eq!(args.inflight_chunks, None);
+        assert_eq!(args.checkpoint_bytes, 16 * 1024 * 1024);
+        assert_eq!(args.checkpoint_interval, Duration::from_millis(100));
+        assert_eq!(args.idle_timeout, Duration::from_secs(60));
+        assert_eq!(args.connect_timeout, Duration::from_secs(10));
+        assert_eq!(args.write_mode, WriteMode::Buffered);
+        assert!(!args.overwrite);
+        assert_eq!(args.ssh, "ssh");
+        assert_eq!(args.remote_bin, "qsync");
+
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "receive",
+                "user@host:/tmp/src.bin",
+                "/tmp/dest.bin",
+                "--protocol",
+                "tcp",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qsync",
+                "receive",
+                "user@host:/tmp/src.bin",
+                "/tmp/dest.bin",
+                "--blake3",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_hidden_sender_stdio_command() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "sender",
+            "--stdio",
+            "--source",
+            "/tmp/src.bin",
+            "--connect",
+            "127.0.0.1:41000",
+            "--parallel",
+            "4",
+            "--chunk-size",
+            "8MiB",
+        ])
+        .unwrap();
+        let Command::Sender(args) = cli.command else {
+            panic!("expected hidden sender command");
+        };
+        assert!(args.stdio);
+        assert_eq!(args.source, PathBuf::from("/tmp/src.bin"));
+        assert_eq!(args.connect, "127.0.0.1:41000");
+        assert_eq!(args.parallel, 4);
+        assert_eq!(args.chunk_size, Some(8 * 1024 * 1024));
     }
 }

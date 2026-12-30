@@ -6,13 +6,17 @@
   回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用错误路径、
   1 GiB kill -9 续传和跨机 10 GiB 传输通过；2026-12-26 真实跨机 10GE
   收尾用接收端 iptables 完成端口段阻断、`auto` 回退和放行验证（主机
-  iptables，非物理硬件防火墙或云安全组）。
+  iptables，非物理硬件防火墙或云安全组）。2026-12-30 完成并实现 SSH pull
+  反向模式 `qsync receive`（§9）；fake SSH e2e 与真实 OpenSSH 容器
+  128 MiB 传输、512 MiB kill -9 续传、`AllowTcpForwarding=no` 错误路径
+  和进程清理验证通过。
 - **目标**：当 SSH 控制通道可达、但接收端数据端口无法从发送端直连时，允许
   数据面经由同一 SSH 路径转发，保证 10 GiB 以上单文件传输仍能完成。
 - **范围**：在现有控制面/数据面分离架构上增加 SSH TCP 转发回退；不改变
   56 B 帧、BLAKE3 校验、chunk、checkpoint、meta 和恢复语义。
 - **非目标**：UDP/QUIC 经 SSH 转发、NAT 打洞、自动重连状态机、常驻 server、
-  目录/多文件，以及把数据直接混入 JSON Lines 控制流。
+  目录/多文件、无 SSH 的独立接收控制面，以及把数据直接混入 JSON Lines
+  控制流。
 
 ## 1. 背景与问题
 
@@ -289,3 +293,234 @@ ssh -o BatchMode=yes \
   `falling back to SSH data tunnel`）；允许端口 41200 直连 1115.3 MiB/s；
   规则已删除且 `iptables -S INPUT` 恢复基线。
 - 边界：主机 iptables 验证，非物理硬件防火墙或云安全组。
+
+## 9. qsync receive：SSH pull 反向模式（已实现）
+
+- **状态**：最小设计复查并实现（2026-12-30）；fake SSH e2e 和真实
+  OpenSSH 容器验证通过（§9.9）。不改变现有 `qsync send`、
+  `--data-path ssh`、`qsync server` 的默认行为或控制协议。
+- **动机**：存在只能由接收端主动 SSH 到源端的场景（例如在目标机登录后从
+  源机拉取文件，源机不能反向 SSH 到目标机，数据端口也不可达）。现有 push
+  模型要求发送端能 SSH 到接收端，无法启动 `qsync server --stdio`。
+- **定位**：受限网络下的可达性保底，不替代直连 `qsync server` 或 QUIC
+  高性能路径；只保证基本传输、校验和续传。与
+  [roadmap.md](roadmap.md) §2.4 的“无 SSH 独立接收”是两条不同需求，
+  不合并实施。
+
+### 9.1 范围与边界
+
+- **做**：接收端运行 `qsync receive <user@host:/path> <local-dest>`，主动
+  SSH 到源端启动隐藏的 `qsync sender --stdio`；控制消息走 SSH stdio，
+  数据仍走独立 TCP 帧，经同一 SSH 的 `-R` 反向端口转发回接收端；复用
+  控制协议 v3、56 B 帧、token、checkpoint、`.part`/`.meta` 和续传语义。
+- **不做**：把数据混入控制 stdio；QUIC、SOCKS5、直连/自动回退；常驻
+  receive server；并发会话或自动重连；目录/多文件；无 SSH 独立控制面；
+  `--blake3`（v1 不提供，避免污染控制 stdout）；面向高性能路径的调优。
+- **前提**：
+  - 接收端能以密钥方式免密（`BatchMode=yes`）SSH 到源端；可使用
+    `~/.ssh/config` 别名和 `ProxyJump`。
+  - 源端安装包含 `sender --stdio` 的同版本 qsync；旧版本无该隐藏子命令。
+  - 源端 sshd 允许 remote TCP forwarding（`AllowTcpForwarding yes` 或
+    `remote`；若配置了 `PermitListen`，需允许 `127.0.0.1` 上的转发端口）。
+  - 源端和接收端 loopback 可用；不需要在源端放行 qsync 数据端口，也不需要
+    源端访问接收端。
+
+### 9.2 CLI 与参数归属
+
+```text
+qsync receive <user@host:/path/file> <local-dest> [options]
+```
+
+| 参数 | 归属 | 说明 |
+|---|---|---|
+| `--overwrite` | 本地接收端 | 覆盖本地目标或重置本地残留；不使用远端 `FileInfo.overwrite` |
+| `--checkpoint-bytes` / `--checkpoint-interval` | 本地接收端 | 沿用现有默认 16 MiB / 100 ms |
+| `--idle-timeout` | 本地接收端 | 沿用默认 60 s |
+| `--write-mode` | 本地接收端 | `buffered` / `direct`，语义同现有 receiver |
+| `--parallel` / `--chunk-size` / `--inflight-chunks` | 远端发送端 | 与 `qsync send` 相同的取值范围和 TCP 默认值 |
+| `--memory-limit` | 远端发送端 | 源端发送内存预算；接收端沿用现有预算检查 |
+| `--connect-timeout` | 远端发送端 | 远端 sender 连接本机反向转发端口的单次超时 |
+| `--ssh` | 本地接收端 | SSH 可执行文件，默认 `ssh` |
+| `--remote-bin` | 本地接收端 | 源端 qsync 路径，默认 `qsync` |
+| `--verbose` | 两端 | 本地与远端日志输出到 stderr |
+
+- 本地目标路径沿用现有路径语义（不能是目录或以 `/` 结尾）；本地路径只用于
+  本地 Receiver，不传给源端。非 UTF-8 本地路径按 `PathBuf` 处理。
+- v1 拒绝 `--protocol`、`--data-path`、`--socks5*`、`--quic-*`、
+  `--server-socket`、`--port-range`、`--tcp-socket-buffer`、`--blake3`，
+  按参数错误返回（退出码 2）。
+- 隐藏内部命令：
+
+```text
+qsync sender --stdio --source PATH --connect 127.0.0.1:PORT [options]
+```
+
+  - stdin/stdout 只承载 JSON Lines 控制协议；进度、统计和诊断全部写
+    stderr，不能向 stdout 打印任何额外内容。
+  - 不启动 SSH、不做 transport/隧道选择；只连接 `--connect` 指定的地址。
+  - 发送 `FileInfo` 时使用固定占位 `dest_path = "qsync-receive"` 和
+    `overwrite = false`；本地接收端收到后强制替换为本地目标和本地
+    `--overwrite`。
+
+### 9.3 控制与数据流程
+
+1. 接收端解析远端源 `user@host:/path`（复用 `parse_destination`），校验
+   本地目标；在 `127.0.0.1:0` 绑定本地数据监听 `TcpListener`，得到端口 L。
+   只绑定 IPv4 loopback，不暴露到外部接口。
+2. 选择源端 loopback 上的转发端口 R，启动一个 SSH 进程，同时承载控制
+   stdio 和反向转发（见 §9.4）：
+   `ssh ... -R 127.0.0.1:R:127.0.0.1:L -- <source-target> "<remote-bin>
+   sender --stdio --source <escaped-path> --connect 127.0.0.1:R ..."`。
+3. 本地接收会话向 SSH stdin 写
+   `Ready { protocol: 3, token, tcp_port: Some(L), quic: None }`；远端
+   sender 从 stdin 读取，要求协议版本匹配且 `tcp_port` 存在。`Ready`
+   中的 `tcp_port` 仍如实表示接收端本地监听端口 L；远端 sender 实际连接
+   目标由隐藏参数 `--connect 127.0.0.1:R` 覆盖，不改变线上字段格式。
+4. 远端 sender 统计源文件，发送
+   `FileInfo { transport: Tcp, dest_path: "qsync-receive", overwrite: false,
+   file_size, chunk_size, parallel, source }`。本地接收端校验协议字段后，
+   将 `dest_path` 覆盖为本地 `local-dest`、将 `overwrite` 覆盖为本地
+   `--overwrite`，调用现有 `Receiver::prepare` 打开本地 `.part`/`.meta`，
+   返回 `Config { transfer_id, chunk_size, resume_bitmap, completed_chunks }`。
+5. 远端 sender 向 `127.0.0.1:R` 建立恰好 `parallel` 条 TCP 数据连接并携带
+   token；源端 sshd 为每条连接打开独立转发的 channel，接收端本地接收
+   恰好 `parallel` 条连接到 `127.0.0.1:L`。之后进入现有 TCP 数据帧、
+   ACK、checkpoint 和 commit 流程，`--parallel` 语义不变。
+6. 发送完成后远端 sender 发送 `Finish`；本地 Receiver 执行现有最终
+   `fdatasync`、rename、目录 fsync 和删除 `.meta`，返回 `Result`。远端
+   sender 读取 `Result` 后退出；本地命令等待 SSH 子进程正常退出。
+7. 进度和统计沿用发送端 stderr，经 SSH stderr 回到本地终端；本地 tracing
+   也写 stderr。控制 stdout 不作为用户输出通道。
+
+### 9.4 SSH 反向转发与端口处理
+
+- 同一 SSH 进程承载控制 session channel 和 `-R` 转发的数据 channel，
+  复用现有 sshd 监听端口和 OpenSSH 配置，不新增防火墙端口。
+- 固定选项：`BatchMode=yes`、`ServerAliveInterval=15`、
+  `ServerAliveCountMax=4`、`Compression=no`、`ExitOnForwardFailure=yes`。
+- 转发规格固定为 `-R 127.0.0.1:R:127.0.0.1:L`；两端都只监听 loopback，
+  不依赖 `GatewayPorts`，不暴露到外部接口。
+- 不使用 `-R 0` 动态端口分配（需要解析 OpenSSH 分配的端口，增加兼容性
+  复杂度），也不使用探测连接（探测连接会被接收端当作真实数据连接）。
+- R 由接收端选择高位随机端口。若 SSH 在尚未收到任何控制消息、尚未创建
+  `.part`/`.meta` 前因远端转发建立失败退出，最多重试 3 次并更换 R；
+  本地 listener L 在重试期间保持绑定。最终失败返回现有 SSH/数据连接
+  错误码，错误文本提示检查源端 `AllowTcpForwarding`、`PermitListen` 和
+  `--remote-bin`。
+- 所有 `parallel` 条数据连接连接同一个 `127.0.0.1:R`；OpenSSH 为每条 TCP
+  建立独立转发 channel，与发送端 `-L` 隧道的语义一致。
+- Linux 上为 SSH 子进程设置 `PR_SET_PDEATHSIG=SIGTERM`；正常完成、错误
+  返回和取消路径都必须 kill 并 wait SSH 子进程，避免遗留本地监听或远端
+  sender 进程。
+
+### 9.5 协议、安全与续传
+
+- **协议**：控制协议保持 v3，不新增消息、字段或版本；`Ready.tcp_port`
+  仍为接收端本地监听端口，`FileInfo.dest_path`/`overwrite` 在 receive
+  模式由本地接收端强制覆盖。源端和接收端都需要包含隐藏
+  `sender --stdio` 的新版本二进制；旧源端会以远端命令失败退出（退出码 3）。
+- **安全**：本地与远端数据监听都只绑定 `127.0.0.1`；接收端从不按远端
+  `FileInfo.dest_path` 写入任意本地路径，也不接受远端决定 `overwrite`；
+  本地目标路径不发送给源端；数据经 SSH 加密，数据面仍保留 token 校验。
+  源端运行由本地用户通过 SSH 启动的 qsync，与现有 `qsync send` 的信任
+  边界一致。
+- **续传**：`.part`/`.meta` 只存在于本地接收端。中断后重跑同一
+  `qsync receive` 命令，本地 Receiver 按 bitmap 跳过已提交 chunk；源文件
+  变化按现有 source identity 校验拒绝；目标已存在且无 `--overwrite` 返回
+  现有目标错误；`--overwrite` 清理本地残留。不自动重连。
+- **错误收尾**：本地接收端出错时先写 `Error` 并 flush 控制输出，关闭输入，
+  有限等待 SSH 子进程退出后 kill；远端 sender 在握手前出错时发送控制
+  `Error`，receive 模式接收端识别并沿用现有错误码映射；数据阶段远端
+  sender 退出则通过 SSH/控制通道关闭使接收会话中止。正常完成后等待 SSH
+  子进程退出并检查状态。
+- **大文件**：协议本身不限制单文件大小；4 TB 等大文件沿用现有 chunk/meta
+  设计。默认 16 MiB chunk 对应约 8 MB meta，且每次 checkpoint 全量重写；
+  可按需在 `qsync receive` 上调大 `--checkpoint-bytes`/`--checkpoint-interval`
+  （作用于本地接收端），代价是中断后重传窗口变大。不新增专门优化或自动
+  调参。
+
+### 9.6 代码结构与实施步骤
+
+改动集中在 `crates/qsync`，不改 `qsync-core` 数据帧、checkpoint 或状态机：
+
+1. `crates/qsync/src/cli.rs`：增加 `ReceiveArgs` 和隐藏
+   `SenderStdioArgs`/命令，参数校验与不支持的参数拒绝。
+2. `crates/qsync/src/main.rs`：分发 `receive` 和隐藏 `sender` 命令。
+3. `crates/qsync/src/receive.rs`（新增）：绑定本地 loopback listener、
+   选择 R、启动 SSH `-R`、重试、运行接收控制会话、等待/清理子进程。
+4. `crates/qsync/src/session.rs`：把控制通道抽象为可复用接口，区分
+   SSH 子进程控制通道和本地 stdio 控制通道。
+5. `crates/qsync/src/client.rs`：拆出控制握手/收尾与 sender 执行辅助，
+   供普通 `send` 与 `sender --stdio` 共用；保持 `qsync send`
+   行为、输出和错误码不变；确保 sender-stdio 的 stdout 纯控制。
+6. `crates/qsync/src/server.rs`：小重构，允许接收路径注入预绑定的
+   loopback listener，并对 `FileInfo.dest_path`/`overwrite` 做接收端覆盖；
+   现有 `server --stdio`、常驻 server 和 QUIC 路径不变。
+7. `crates/qsync/src/ssh.rs`：反向转发规格、远端 sender 命令参数和
+   shell escaping；端口/地址校验。
+8. `crates/qsync/tests/e2e.rs`：扩展 fake SSH 支持 `-R` 和远端命令，补
+   receive 的 fake SSH e2e。
+9. 已同步 `docs/user-guide.md`、`docs/v0.1-implementation-spec.md` 的
+   CLI/协议/验收与 `docs/README.md` 状态；本设计文档保留设计与边界。
+
+### 9.7 测试与验收
+
+- 单元测试：CLI 参数解析/非法组合、远端 sender 命令 escaping、反向转发
+  命令、端口重试逻辑、`dest_path`/`overwrite` 覆盖、`Ready.tcp_port` 语义。
+- fake SSH e2e：正常传输、断点续传、`kill -9` 本地/远端进程后重跑、
+  目标已存在拒绝、`--overwrite` 重置、源文件变化、远端源缺失、远端
+  qsync 不存在、`AllowTcpForwarding` 拒绝、远端转发端口冲突重试、
+  `parallel` 多条连接、stdout 不混入非 JSON 控制数据。
+- 真实 OpenSSH：1 GiB 传输、kill -9 续传、SSH config 别名和
+  `ProxyJump`、错误提示和进程清理；性能仅记录基线，不设高性能门槛。
+- 回归：`qsync send` 直连/`--data-path ssh`/QUIC、`qsync server --stdio`
+  和常驻 server 行为不变；fmt/clippy/workspace 测试和静态 musl 构建通过。
+
+### 9.8 设计复查结论（2026-12-30）
+
+- 数据不进入 SSH stdio：控制在 SSH stdio，数据仍走独立 TCP 帧并经
+  `-R` 转发，避免协议多路复用和对 `qsync-core` 的改造。
+- 本地 listener 必须先绑定才能得到 L 并传给 `ssh -R`，因此
+  `run_transport_session` 的绑定与发送 `Ready` 需要拆分；这是对
+  `server.rs` 唯一的结构性调整。
+- 远端 `FileInfo` 的落盘路径和覆盖标志不可信：接收端用固定占位
+  `dest_path` 接收并强制替换为本地目标与本地 `--overwrite`，本地路径不
+  发送给源端；这同时避免非 UTF-8 路径进入 String 协议字段。
+- sender-stdio 的 stdout 严格保留给 JSON Lines 控制；v1 不提供
+  `--blake3`，现有其他进度/统计输出均在 stderr。
+- `Ready.tcp_port` 保持本地监听端口 L 的真实语义；数据实际连接地址通过
+  隐藏 `--connect 127.0.0.1:R` 覆盖，不改协议字段。
+- 远端转发端口冲突重试只允许发生在任何控制消息和 `.part`/`.meta` 创建
+  之前，最多 3 次；失败后不留下 SSH 子进程或本地 listener。
+- 明确与 roadmap §2.4 的无 SSH 独立 receive 分离：本设计不需要新增
+  控制面鉴权、独立监听协议或协议版本。
+
+### 9.9 验证记录
+
+2026-12-30 fake SSH 自动化（`crates/qsync/tests/e2e.rs`，44 项 e2e 全部通过）：
+
+- 正常接收：5 MiB+ 数据 SHA 一致、无 `.part`/`.meta` 残留、stdout 为空、
+  SSH 日志包含 `-R 127.0.0.1:`、隐藏 `sender --stdio` 和 `--connect`。
+- 断点续传：已有部分 `.part`/`.meta` 复用，完成 SHA 一致、无残留。
+- 本地目标已存在时拒绝，`--overwrite` 只按本地标志覆盖并成功。
+- 远端 `AllowTcpForwarding` 拒绝：3 次尝试后返回退出码 4、错误包含
+  `AllowTcpForwarding`，无 dest、无残留进程。
+- 远端转发端口冲突：首次 SSH 失败后更换端口重试成功。
+- 远端源缺失：远端 sender 通过控制 `Error` 返回失败，不重试、不生成目标。
+
+2026-12-30 真实 OpenSSH 容器验证（不记录部署环境细节）：
+
+- 128 MiB 传输：使用静态 musl release 二进制，`rc=0`，源/目标 SHA-256
+  一致，stdout 为空，无 sidecar 残留（约 102.8 MiB/s，仅单次功能记录）；
+  日志确认 `Ready`、`FileInfo`、数据阶段和最终提交路径。
+- 512 MiB 传输中 kill -9 接收端后重跑（调试构建）：`rc=0`，SHA-256 一致，
+  续传复用 4 chunks，无 sidecar 残留。
+- 源端 sshd `AllowTcpForwarding=no`（调试构建）：`rc=4`，错误包含
+  `remote port forwarding failed` 和 `AllowTcpForwarding` 提示；3 次尝试后
+  无目标文件，无遗留 qsync/ssh 进程。
+- 尚未验证：跨机真实网络、`ProxyJump`、1 GiB 以上吞吐基准、远端 sender
+  kill -9；SSH config 别名（`HostName`/`Port`/`User`/`IdentityFile`）已在
+  容器验证中覆盖。
+- 回归：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D
+  warnings`、`cargo test --workspace` 和静态 musl release 构建通过；synthetic
+  fake SSH 不覆盖真实 packet loss/长连接，仍需按目标环境验证。

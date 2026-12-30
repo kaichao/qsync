@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+### 新增
+
+- SSH pull 接收：`qsync receive <user@host:/path> <local-dest>`。接收端主动
+  SSH 到源端启动隐藏 `qsync sender --stdio`，控制消息仍走 SSH stdio，数据
+  仍走独立 TCP 帧并经同一 SSH 的 `-R 127.0.0.1:R:127.0.0.1:L` 反向端口转发
+  （只支持 TCP）。控制协议保持 v3，帧/checkpoint/续传语义不变；本地目标路径
+  和 `--overwrite` 强制覆盖远端 `FileInfo` 占位值，数据 listener 只绑 loopback；
+  要求源端 sshd 允许 remote forwarding 且源端安装包含隐藏 `sender --stdio`
+  的同版本 qsync。不支持 QUIC、SOCKS5、自动重连、常驻 receive 或 `--blake3`；
+  定位为只有接收端能发起 SSH 时的可达性保底。见
+  `docs/ssh-data-channel.md` §9。
+
 ## [0.9.0] - 2026-12-25
 
 ### 新增

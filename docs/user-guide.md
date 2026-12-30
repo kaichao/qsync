@@ -171,6 +171,34 @@ qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
 - 隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连，只作为可达性保底。
   隧道内的 TCP 数据由 SSH 加密；直连 TCP 仍是明文，QUIC 仍使用 TLS。
 
+#### 3.5.1 接收端发起 SSH 拉取（`qsync receive`）
+
+当只有接收端能 SSH 到源端、源端不能反向 SSH 到接收端时，可用 `qsync receive`：
+
+```bash
+qsync receive user@source:/data/source.bin /data/dest.bin \
+  --remote-bin /usr/local/bin/qsync
+```
+
+- `qsync receive` 由接收端主动 SSH 到源端，运行隐藏的 `qsync sender --stdio`；
+  控制消息走 SSH stdio，数据仍走独立 TCP 帧，经同一 SSH 的 `-R` 反向端口
+  转发回接收端。源端不需要放行 qsync 数据端口，也不需要源端访问接收端。
+- 前提：接收端能以密钥方式免密（`BatchMode=yes`）SSH 到源端，可使用
+  `~/.ssh/config` 别名和 `ProxyJump`；源端安装包含隐藏 `sender --stdio`
+  的同版本 qsync（可用 `--remote-bin` 指定路径）；源端 sshd 允许 remote TCP
+  forwarding（`AllowTcpForwarding yes`/`remote`，若配置了 `PermitListen`
+  需允许 `127.0.0.1` 上的转发端口）。
+- 只支持 TCP；不支持 QUIC、SOCKS5、直连/自动回退、常驻 receive、自动重连、
+  `--blake3`。数据经 SSH 加密；吞吐与 `--data-path ssh` 同量级，受单条 SSH
+  连接限制，定位为可达性保底。
+- 中断后重跑同一命令按本地 `.part`/`.meta` 续传；本地目标已存在默认拒绝，
+  加 `--overwrite` 才覆盖或重置本地残留。`--checkpoint-*`、`--idle-timeout`、
+  `--write-mode` 作用于本地接收端；`--parallel`、`--chunk-size`、
+  `--inflight-chunks`、`--memory-limit`、`--connect-timeout` 作用于源端
+  发送端。本地目标路径和覆盖标志始终以本地 `qsync receive` 参数为准，不使用
+  源端 `FileInfo` 中的占位值。
+- 详见 [ssh-data-channel.md](ssh-data-channel.md) §9。
+
 ### 3.6 SOCKS5 数据通道（外部代理）
 
 需要统一代理出口时，可让 TCP 数据连接通过外部 SOCKS5 代理：
@@ -708,6 +736,33 @@ server 由 `send` 通过远端命令透传，常驻 server 的接收侧需在 se
 QUIC，也不计入 `--memory-limit` 的进程内存预算（每连接缓冲内存随
 `--parallel` 和该值增长，按可用内存设置）。
 
+### `qsync receive`
+
+```text
+qsync receive <user@host:/path/file> <local-dest> [options]
+```
+
+| 参数 | 说明 | 默认/范围 |
+|---|---|---|
+| `--overwrite` | 覆盖本地目标或重建本地残留状态 | false |
+| `--parallel N` | 数据连接数，传给源端 sender | 8，1～32 |
+| `--chunk-size SIZE` | chunk 大小，传给源端 sender | 16 MiB，4～64 MiB，1 MiB 对齐 |
+| `--memory-limit auto\|SIZE` | 源端发送内存预算 | auto |
+| `--checkpoint-bytes SIZE` | 本地接收端 checkpoint 字节阈值 | 16 MiB |
+| `--checkpoint-interval DURATION` | 本地接收端 checkpoint 时间间隔 | 100 ms |
+| `--inflight-chunks N` | 源端每 worker 未 commit chunk 上限 | 2，1～8 |
+| `--connect-timeout DURATION` | 源端连接反向转发端口的超时 | 10 s |
+| `--idle-timeout DURATION` | 本地接收端无有效帧超时 | 60 s |
+| `--write-mode buffered\|direct` | 本地接收端写路径 | buffered |
+| `--ssh PATH` | SSH 可执行文件 | `ssh` |
+| `--remote-bin PATH` | 源端 qsync 路径 | `qsync` |
+| `--verbose` | 详细日志到 stderr（同时传给源端 sender） | false |
+
+`qsync receive` 只支持 SSH 反向 TCP 转发；`--protocol`、`--data-path`、
+`--socks5*`、`--quic-*`、`--server-socket`、`--port-range`、
+`--tcp-socket-buffer`、`--blake3` 均为不支持参数（退出码 2）。隐藏子命令
+`qsync sender --stdio` 仅由 `qsync receive` 通过 SSH 启动，不面向用户。
+
 ### `qsync server`
 
 ```text
@@ -781,6 +836,10 @@ endpoint 和证书都会重建并在会话结束后释放。
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透、反向连接或服务发现；仅 SSH 可达时使用 `--data-path ssh`
   TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，吞吐低于直连）。
+- 接收端发起 SSH 拉取使用 `qsync receive`（见 3.5.1），只支持 SSH 反向 TCP
+  转发，不支持 QUIC、SOCKS5、自动重连或常驻 receive，不提供 `--blake3`；
+  要求源端 sshd 允许 remote forwarding 且源端安装包含隐藏 `sender --stdio`
+  的同版本 qsync，吞吐与 SSH 隧道同量级。
 - 需要统一代理出口时使用 `--data-path socks5`（SOCKS5 TCP `CONNECT`，支持
   可选用户名/密码；不支持 `UDP ASSOCIATE`、QUIC/UDP；代理不加密，吞吐受
   代理实现和路径限制）。该路径已通过 fake SOCKS5 e2e 和 1 GiB 真实代理

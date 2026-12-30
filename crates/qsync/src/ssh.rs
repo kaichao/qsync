@@ -33,6 +33,65 @@ pub fn tunnel_forward_spec(local_port: u16, remote_port: u16) -> String {
     format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
 }
 
+/// Remote port forward specification for OpenSSH `-R`: listen on the source
+/// host's loopback and forward to the receiver's loopback data listener.
+pub fn reverse_tunnel_forward_spec(remote_port: u16, local_port: u16) -> String {
+    format!("127.0.0.1:{remote_port}:127.0.0.1:{local_port}")
+}
+
+/// Build the single SSH command used by `qsync receive`: it carries the
+/// JSON Lines control channel on stdio and the reverse TCP data forward.
+pub fn reverse_tunnel_command(
+    ssh: &str,
+    target: &str,
+    remote_port: u16,
+    local_port: u16,
+    remote_command: &str,
+) -> Command {
+    let mut command = base_ssh_command(ssh);
+    command
+        .arg("-o")
+        .arg("Compression=no")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-R")
+        .arg(reverse_tunnel_forward_spec(remote_port, local_port))
+        .arg("--")
+        .arg(target)
+        .arg(remote_command);
+    command
+}
+
+/// Set `PR_SET_PDEATHSIG=SIGTERM` on Linux children so an abnormal parent
+/// exit does not leave SSH tunnel or receive processes behind.
+pub fn configure_pdeathsig(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the pre-exec hook only calls async-signal-safe libc
+        // functions and runs before exec in the child process.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other(
+                        "parent exited before SSH child started",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
 /// Build the `ssh -N -L` command that forwards all data connections over the
 /// same SSH target as the control channel. Compression is disabled so user
 /// SSH config cannot spend CPU on incompressible transfer data.
@@ -80,27 +139,7 @@ impl SshTunnel {
     pub fn spawn(ssh: &str, target: &str, remote_port: u16) -> Result<Self> {
         let local_port = allocate_local_port()?;
         let mut command = tunnel_command(ssh, target, local_port, remote_port);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-
-            let parent = unsafe { libc::getpid() };
-            // SAFETY: the pre-exec hook only calls async-signal-safe libc
-            // functions and runs before exec in the child process.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(std::io::Error::other(
-                            "parent exited before SSH data tunnel started",
-                        ));
-                    }
-                    Ok(())
-                });
-            }
-        }
+        configure_pdeathsig(&mut command);
         let child = command
             .spawn()
             .map_err(|err| QsyncError::Ssh(format!("spawn {ssh} for SSH data tunnel: {err}")))?;
@@ -295,6 +334,48 @@ pub fn remote_attach_command(remote_bin: &str, socket: &str) -> String {
     )
 }
 
+/// Options for the hidden remote `qsync sender --stdio` started by
+/// `qsync receive`.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteSenderOptions<'a> {
+    pub remote_bin: &'a str,
+    pub source: &'a str,
+    pub remote_forward_port: u16,
+    pub parallel: usize,
+    pub chunk_size: Option<u32>,
+    pub inflight_chunks: Option<usize>,
+    pub memory_limit: &'a str,
+    pub connect_timeout: Duration,
+    pub verbose: bool,
+}
+
+pub fn remote_sender_command(options: RemoteSenderOptions<'_>) -> String {
+    let mut command = format!(
+        "{} sender --stdio --source {} --connect {}",
+        shell_escape(options.remote_bin),
+        shell_escape(options.source),
+        shell_escape(&format!("127.0.0.1:{}", options.remote_forward_port))
+    );
+    command.push_str(" --parallel ");
+    command.push_str(&shell_escape(&options.parallel.to_string()));
+    if let Some(chunk_size) = options.chunk_size {
+        command.push_str(" --chunk-size ");
+        command.push_str(&shell_escape(&format!("{chunk_size}B")));
+    }
+    if let Some(inflight) = options.inflight_chunks {
+        command.push_str(" --inflight-chunks ");
+        command.push_str(&shell_escape(&inflight.to_string()));
+    }
+    command.push_str(" --memory-limit ");
+    command.push_str(&shell_escape(options.memory_limit));
+    command.push_str(" --connect-timeout ");
+    command.push_str(&shell_escape(&format_duration(options.connect_timeout)));
+    if options.verbose {
+        command.push_str(" --verbose");
+    }
+    command
+}
+
 fn format_duration(duration: Duration) -> String {
     format!("{}ms", duration.as_millis())
 }
@@ -481,5 +562,59 @@ mod tests {
         assert_eq!(err.exit_code(), 3);
         let text = err.to_string();
         assert!(text.contains("SSH data tunnel"), "{text}");
+    }
+
+    #[test]
+    fn builds_reverse_tunnel_command() {
+        let command = reverse_tunnel_command(
+            "ssh",
+            "alice@example.com",
+            41000,
+            54321,
+            "'qsync' sender --stdio",
+        );
+        assert_eq!(
+            command_args(&command),
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+                "-o",
+                "Compression=no",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-R",
+                "127.0.0.1:41000:127.0.0.1:54321",
+                "--",
+                "alice@example.com",
+                "'qsync' sender --stdio",
+            ]
+        );
+        assert_eq!(
+            reverse_tunnel_forward_spec(41000, 54321),
+            "127.0.0.1:41000:127.0.0.1:54321"
+        );
+    }
+
+    #[test]
+    fn builds_remote_sender_command_with_escaped_options() {
+        let command = remote_sender_command(RemoteSenderOptions {
+            remote_bin: "/opt/q sync/qsync",
+            source: "/tmp/a'b.bin",
+            remote_forward_port: 41000,
+            parallel: 4,
+            chunk_size: Some(8 * 1024 * 1024),
+            inflight_chunks: Some(2),
+            memory_limit: "512M",
+            connect_timeout: Duration::from_secs(3),
+            verbose: true,
+        });
+        assert_eq!(
+            command,
+            "'/opt/q sync/qsync' sender --stdio --source '/tmp/a'\\''b.bin' --connect '127.0.0.1:41000' --parallel '4' --chunk-size '8388608B' --inflight-chunks '2' --memory-limit '512M' --connect-timeout '3000ms' --verbose"
+        );
     }
 }

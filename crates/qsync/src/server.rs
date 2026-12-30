@@ -183,6 +183,77 @@ where
     )
 }
 
+/// Local receiver overrides for `qsync receive`. The remote sender sends a
+/// placeholder path/overwrite in `FileInfo`; the local receiver always uses
+/// the user-supplied local destination and overwrite flag.
+pub(crate) struct ReceiveOverrides {
+    pub dest_path: PathBuf,
+    pub overwrite: bool,
+}
+
+/// Bind a loopback-only data listener for `qsync receive`. The remote sender
+/// reaches it through the SSH `-R` reverse forward, never directly.
+pub(crate) fn bind_receive_listener() -> Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", 0)).map_err(|err| {
+        QsyncError::DataConnection(format!("bind receive data listener on loopback: {err}"))
+    })
+}
+
+/// Run one receive session with a pre-bound loopback listener. Used by
+/// `qsync receive`; the control protocol and data path stay identical to the
+/// one-shot `qsync server --stdio` receiver.
+pub(crate) fn run_receive_session<R, W>(
+    args: &ServerArgs,
+    input: R,
+    output: &mut W,
+    cancel: Arc<AtomicBool>,
+    listener: TcpListener,
+    overrides: &ReceiveOverrides,
+    received_any: Arc<AtomicBool>,
+) -> Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    let token = random_token()?;
+    let tcp_port = listener
+        .local_addr()
+        .map_err(|err| QsyncError::Ssh(format!("get receive listener address: {err}")))?
+        .port();
+    let control = ControlReader::spawn_with_received(input, Arc::clone(&cancel), received_any)?;
+    write_message(
+        output,
+        &ControlMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            token: hex::encode(token),
+            tcp_port: Some(tcp_port),
+            quic: None,
+        },
+    )
+    .map_err(control_io)?;
+    tracing::debug!(port = tcp_port, "sent receive ready");
+    serve_after_ready_with_overrides(
+        &control,
+        output,
+        token,
+        ServeSession {
+            args,
+            listener: Some(listener),
+            quic: None,
+            accept_rx: None,
+            overrides: Some(overrides),
+        },
+    )
+}
+
+struct ServeSession<'a> {
+    args: &'a ServerArgs,
+    listener: Option<TcpListener>,
+    quic: Option<&'a QuicServer>,
+    accept_rx: Option<&'a MpscReceiver<Result<QuicShard>>>,
+    overrides: Option<&'a ReceiveOverrides>,
+}
+
 /// Handle one transfer after the server has sent `Ready`. Shared by the
 /// one-shot stdio server and the persistent server.
 pub(crate) fn serve_after_ready<W: Write>(
@@ -194,7 +265,39 @@ pub(crate) fn serve_after_ready<W: Write>(
     quic: Option<&QuicServer>,
     accept_rx: Option<&MpscReceiver<Result<QuicShard>>>,
 ) -> Result<()> {
+    serve_after_ready_with_overrides(
+        control,
+        output,
+        token,
+        ServeSession {
+            args,
+            listener,
+            quic,
+            accept_rx,
+            overrides: None,
+        },
+    )
+}
+
+fn serve_after_ready_with_overrides<W: Write>(
+    control: &ControlReader,
+    output: &mut W,
+    token: [u8; TOKEN_BYTES],
+    session: ServeSession<'_>,
+) -> Result<()> {
+    let ServeSession {
+        args,
+        listener,
+        quic,
+        accept_rx,
+        overrides,
+    } = session;
     let file_info = control.recv_or_error(Duration::from_secs(30), output)?;
+    if overrides.is_some() {
+        if let ControlMessage::Error { code, message } = &file_info {
+            return Err(QsyncError::from_code(*code, message.clone()));
+        }
+    }
     let ControlMessage::FileInfo {
         transport,
         dest_path,
@@ -223,6 +326,11 @@ pub(crate) fn serve_after_ready<W: Write>(
         }
         other => other,
     };
+    let dest_path = match overrides {
+        Some(overrides) => overrides.dest_path.clone(),
+        None => PathBuf::from(dest_path),
+    };
+    let overwrite = overrides.map(|o| o.overwrite).unwrap_or(overwrite);
     let parallel = parallel as usize;
     let write_mode = receiver_write_mode(args.write_mode);
     let extra = match write_mode {
@@ -238,7 +346,7 @@ pub(crate) fn serve_after_ready<W: Write>(
         }
     }
     tracing::debug!(
-        dest = %dest_path,
+        dest = %dest_path.display(),
         file_size,
         chunk_size,
         parallel,
@@ -248,7 +356,7 @@ pub(crate) fn serve_after_ready<W: Write>(
     );
 
     let receiver = match Receiver::prepare(ReceiverOptions {
-        dest_path: PathBuf::from(dest_path),
+        dest_path,
         requested_chunk_size: chunk_size,
         file_size,
         source,
@@ -512,6 +620,29 @@ impl ControlReader {
     where
         R: Read + Send + 'static,
     {
+        let received_any = Arc::new(AtomicBool::new(false));
+        Self::spawn_inner(input, cancel, received_any)
+    }
+
+    fn spawn_with_received<R>(
+        input: R,
+        cancel: Arc<AtomicBool>,
+        received_any: Arc<AtomicBool>,
+    ) -> Result<Self>
+    where
+        R: Read + Send + 'static,
+    {
+        Self::spawn_inner(input, cancel, received_any)
+    }
+
+    fn spawn_inner<R>(
+        input: R,
+        cancel: Arc<AtomicBool>,
+        received_any: Arc<AtomicBool>,
+    ) -> Result<Self>
+    where
+        R: Read + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
         let thread_cancel = Arc::clone(&cancel);
         thread::Builder::new()
@@ -521,6 +652,7 @@ impl ControlReader {
                 loop {
                     match read_message(&mut input) {
                         Ok(Some(message)) => {
+                            received_any.store(true, Ordering::SeqCst);
                             if tx.send(Ok(message)).is_err() {
                                 break;
                             }
@@ -790,5 +922,13 @@ mod tests {
         let client = TcpStream::connect((Ipv4Addr::LOCALHOST, addr.port())).unwrap();
         let (server, _) = listener.accept().unwrap();
         drop((client, server));
+    }
+
+    #[test]
+    fn receive_listener_binds_loopback_only() {
+        let listener = bind_receive_listener().unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0);
     }
 }
