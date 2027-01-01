@@ -70,6 +70,13 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   源端执行隐藏 `qsync sender --stdio`，控制仍走 SSH stdio，数据仍走独立
   TCP 帧并经同一 SSH 的 `-R 127.0.0.1:R:127.0.0.1:L` 反向转发；只支持 TCP，
   不把数据混入控制 stdio，不新增协议版本或常驻 receive。
+- 可选发送端带宽限制 `--bw-limit SIZE`（2027-01-01 实现）：
+  在 `qsync-core` 发送数据面用跨连接/stream 共享的节拍器按 CHUNK_DATA
+  payload 字节限速，统一覆盖 TCP/QUIC/直连/SSH 隧道/SOCKS5/`auto`/常驻
+  send；`receive` 把它转发给远端 `sender --stdio`。`server` 不接受该参数，
+  不提供接收端强制限速，SSH 控制通道不限速；不改变协议、帧格式、`.meta`
+  和续传语义；未设置时不引入热路径开销。fmt/clippy/workspace 测试通过。
+  详见 `docs/bandwidth-limit.md`。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
 - `prototypes/` 和 `experiments/` 不进入发布构建。
@@ -716,6 +723,12 @@ python3 -I experiments/scripts/run_m3_resume.py \
   把数据混入 SSH stdio，不得信任远端 `FileInfo.dest_path`/`overwrite`（使用
   本地目标与本地 `--overwrite`），源端 sshd 需允许 remote forwarding；不改变
   帧、checkpoint 和续传语义。
+- 带宽限制（`--bw-limit`）只在发送端数据面公共路径实现：所有 worker/
+  stream/QUIC 连接共享同一限速器，按 CHUNK_DATA payload 字节与 1 MiB 帧
+  粒度计费；不得为 TCP/QUIC/各数据路径分别实现或修改帧格式/协议；不得把
+  限速加到控制通道、接收端写盘/ACK 或 `server` 参数；`receive` 必须把参数
+  转发给远端 sender；限速等待必须可由 worker 错误/取消唤醒；`SenderOptions`
+  必须拒绝零速率，统计耗时包含首帧限速等待；未设置时必须保持零额外等待/锁。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
   `--overwrite` 显式清理。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、

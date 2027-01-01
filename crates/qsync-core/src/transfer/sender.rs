@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use blake3::hazmat::HasherExt;
 
+use super::rate_limit::RateLimiter;
 use super::stream::{CloseHook, DataStream, StreamWrite};
 use crate::buffer::FrameBuffer;
 use crate::checkpoint::{Bitmap, SourceIdentity};
@@ -43,6 +44,7 @@ pub struct SenderOptions {
     pub token: [u8; TOKEN_BYTES],
     pub progress: Option<Arc<Progress>>,
     pub blake3: bool,
+    pub bw_limit: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -133,6 +135,9 @@ pub fn send_streams(options: SenderOptions, streams: Vec<DataStream>) -> Result<
     let file = Arc::new(file);
     let scheduler = Arc::new(ChunkScheduler::with_completed(plan, options.resume_bitmap)?);
     let started = Arc::new(OnceLock::new());
+    let limiter = options
+        .bw_limit
+        .map(|rate| Arc::new(RateLimiter::new(rate, Instant::now())));
 
     let cancel_streams: Vec<_> = streams.iter().map(DataStream::shutdown_handle).collect();
 
@@ -158,6 +163,7 @@ pub fn send_streams(options: SenderOptions, streams: Vec<DataStream>) -> Result<
         let token = options.token;
         let progress = options.progress.clone();
         let summary = summary.clone();
+        let limiter = limiter.clone();
         handles.push(thread::spawn(move || {
             sender_worker(
                 stream,
@@ -170,6 +176,7 @@ pub fn send_streams(options: SenderOptions, streams: Vec<DataStream>) -> Result<
                 token,
                 progress,
                 summary,
+                limiter,
             )
         }));
     }
@@ -202,6 +209,9 @@ pub fn send_streams(options: SenderOptions, streams: Vec<DataStream>) -> Result<
         }
         if first_error.is_some() && !streams_shutdown {
             shutdown_streams(&cancel_streams);
+            if let Some(limiter) = &limiter {
+                limiter.cancel();
+            }
             streams_shutdown = true;
         }
         if !handles.is_empty() {
@@ -269,6 +279,7 @@ fn sender_worker(
     token: [u8; TOKEN_BYTES],
     progress: Option<Arc<Progress>>,
     summary: Option<Arc<Blake3Summary>>,
+    limiter: Option<Arc<RateLimiter>>,
 ) -> Result<u64> {
     let (reader, mut writer, finish) = stream.into_parts();
     let mut reader = FrameReader::new(BufReader::with_capacity(DEFAULT_READ_BUFFER_SIZE, reader));
@@ -318,6 +329,7 @@ fn sender_worker(
             &file,
             chunk,
             &mut buffer,
+            limiter.as_deref(),
             &started,
             progress.as_deref(),
             summary.as_deref(),
@@ -346,11 +358,13 @@ fn sender_worker(
     Ok(frames)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_chunk(
     writer: &mut dyn StreamWrite,
     file: &File,
     chunk: Chunk,
     buffer: &mut FrameBuffer,
+    limiter: Option<&RateLimiter>,
     started: &OnceLock<Instant>,
     progress: Option<&Progress>,
     summary: Option<&Blake3Summary>,
@@ -389,6 +403,9 @@ fn send_chunk(
         buffer.set_header(&header)?;
 
         started.get_or_init(Instant::now);
+        if let Some(limiter) = limiter {
+            limiter.acquire(length as u64)?;
+        }
         writer
             .send_frame(buffer)
             .map_err(|err| QsyncError::DataConnection(format!("write chunk frame: {err}")))?;
@@ -507,6 +524,11 @@ fn validate_options(options: &SenderOptions, stream_count: usize) -> Result<()> 
             "--blake3 requires a power-of-two chunk size (4/8/16/32/64 MiB)".into(),
         ));
     }
+    if options.bw_limit == Some(0) {
+        return Err(QsyncError::Config(
+            "bandwidth limit must be greater than zero".into(),
+        ));
+    }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&options.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -538,6 +560,32 @@ mod tests {
             state ^= state << 17;
             *byte = (state >> 24) as u8;
         }
+    }
+
+    #[test]
+    fn rejects_zero_bandwidth_limit() {
+        let mut options = SenderOptions {
+            source: PathBuf::from("unused"),
+            expected_source: SourceIdentity {
+                size: 0,
+                mtime_ns: 0,
+                ino: 0,
+                dev: 0,
+            },
+            chunk_size: MIN_CHUNK_SIZE,
+            parallel: 1,
+            inflight: 1,
+            resume_bitmap: Bitmap::new(1).unwrap(),
+            transfer_id: [0; TRANSFER_ID_BYTES],
+            token: [0; TOKEN_BYTES],
+            progress: None,
+            blake3: false,
+            bw_limit: Some(0),
+        };
+        let err = validate_options(&options, 1).unwrap_err();
+        assert!(matches!(err, QsyncError::Config(_)), "{err}");
+        options.bw_limit = Some(1024);
+        validate_options(&options, 1).unwrap();
     }
 
     #[test]

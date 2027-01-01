@@ -33,6 +33,7 @@ const REMOTE_FORWARD_PORT_SPAN: u64 = 40_000;
 
 pub fn run(args: ReceiveArgs) -> Result<()> {
     validate_args(&args)?;
+    crate::cli::warn_bw_limit_idle(args.bw_limit, args.idle_timeout);
     let remote = parse_destination(&args.source)?;
     let server_args = build_server_args(&args);
     let listener = server::bind_receive_listener()?;
@@ -52,6 +53,7 @@ pub fn run(args: ReceiveArgs) -> Result<()> {
             parallel: args.parallel,
             chunk_size: args.chunk_size,
             inflight_chunks: args.inflight_chunks,
+            bw_limit: args.bw_limit,
             memory_limit: &args.memory_limit,
             connect_timeout: args.connect_timeout,
             verbose: args.verbose,
@@ -170,6 +172,11 @@ pub fn run(args: ReceiveArgs) -> Result<()> {
 }
 
 fn validate_args(args: &ReceiveArgs) -> Result<()> {
+    if args.bw_limit == Some(0) {
+        return Err(QsyncError::Config(
+            "--bw-limit must be greater than zero".into(),
+        ));
+    }
     if args.ssh.trim().is_empty() {
         return Err(QsyncError::Config("--ssh must not be empty".into()));
     }

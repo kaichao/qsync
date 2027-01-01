@@ -2,6 +2,13 @@ FROM rust:1.100.1 AS builder
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ENV HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY}
+# Use a crates.io mirror by default; pass --build-arg CARGO_MIRROR= to use
+# crates.io directly, or another sparse registry URL to override it.
+ARG CARGO_MIRROR=sparse+https://rsproxy.cn/index/
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' \
+          "${CARGO_MIRROR}" > /usr/local/cargo/config.toml; \
+    fi
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

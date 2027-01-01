@@ -104,6 +104,7 @@ fn loopback_transfer_builds_destination_and_removes_state() {
             token,
             progress: None,
             blake3: true,
+            bw_limit: None,
         },
         streams,
     )
@@ -207,6 +208,7 @@ fn generic_streams_transfer_without_tcp() {
             token,
             progress: None,
             blake3: true,
+            bw_limit: None,
         },
         sender_streams,
     )
@@ -289,6 +291,7 @@ fn tcp_loopback_streams_throughput_regression() {
             token,
             progress: None,
             blake3: false,
+            bw_limit: None,
         },
         streams,
     )
@@ -642,6 +645,7 @@ fn stale_sender_bitmap_resends_committed_chunk_idempotently_with(write_mode: Rec
             token,
             progress: None,
             blake3: false,
+            bw_limit: None,
         },
         streams,
     )
@@ -771,6 +775,7 @@ fn run_loopback_case_with_mode_in(
             token,
             progress: None,
             blake3: false,
+            bw_limit: None,
         },
         streams,
     )

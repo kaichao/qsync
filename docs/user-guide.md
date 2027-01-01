@@ -194,9 +194,10 @@ qsync receive user@source:/data/source.bin /data/dest.bin \
 - 中断后重跑同一命令按本地 `.part`/`.meta` 续传；本地目标已存在默认拒绝，
   加 `--overwrite` 才覆盖或重置本地残留。`--checkpoint-*`、`--idle-timeout`、
   `--write-mode` 作用于本地接收端；`--parallel`、`--chunk-size`、
-  `--inflight-chunks`、`--memory-limit`、`--connect-timeout` 作用于源端
-  发送端。本地目标路径和覆盖标志始终以本地 `qsync receive` 参数为准，不使用
-  源端 `FileInfo` 中的占位值。
+  `--inflight-chunks`、`--memory-limit`、`--connect-timeout`、`--bw-limit`
+  作用于源端发送端（`--bw-limit` 由 `receive` 转发给源端 sender，需要源端
+  安装支持该参数的 qsync）。本地目标路径和覆盖标志始终以本地 `qsync receive`
+  参数为准，不使用源端 `FileInfo` 中的占位值。
 - 详见 [ssh-data-channel.md](ssh-data-channel.md) §9。
 
 ### 3.6 SOCKS5 数据通道（外部代理）
@@ -695,6 +696,7 @@ qsync send <source> <user@host:path> [options]
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 |
 | `--connect-timeout DURATION` | TCP connect / SSH 隧道本地连接 / SOCKS5 建连与握手 / QUIC 握手超时 | 10 s |
 | `--idle-timeout DURATION` | 接收端无有效帧超时 | 60 s |
+| `--bw-limit SIZE` | 发送端聚合数据速率上限（字节/秒），如 `100m`、`500k`；不设置表示不限速 | 未设置 |
 | `--port-range A-B` | 数据端口范围；QUIC 至少包含 N 个端口 | 临时端口 |
 | `--quic-connections N` | 独立 QUIC 连接数；要求 N ≤ `--parallel` | 1，1～16 |
 | `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算，按连接均分 | 64 MiB |
@@ -726,6 +728,19 @@ qsync send <source> <user@host:path> [options]
 `ready` 中服务端提供的能力为准（见 3.7 节）。
 `--connect-timeout` 同时控制直连、SSH 隧道本地连接以及 SOCKS5 连接+握手的
 单次尝试超时。
+`--bw-limit` 限制的是发送端应用层数据速率，作用于所有连接/stream 的聚合
+总量，覆盖 TCP、QUIC、直连、`--data-path ssh`、SOCKS5、`auto` 和
+`--server-socket`；`SIZE` 为每秒字节数，支持 `100m`（100 MiB/s）、`500k`
+（500 KiB/s）这样的写法（`k`/`m`/`g` 按 1024 进制）。它不包含 56 B 帧头、
+TCP/IP/UDP/QUIC/SSH/SOCKS5 封装和重传，因此实际链路占用略高于设定值；
+1 MiB 帧粒度意味着低速时存在整帧突发。接收端按完整有效帧刷新 idle
+timeout，QUIC 连接也使用同一 `--idle-timeout` 作为连接空闲超时；若
+`1 MiB / --bw-limit` 不小于 `--idle-timeout`（默认 60 s，约对应
+17.1 KiB/s 及以下，接近时留余量）需同时调大 `--idle-timeout`。
+`--server-socket` 不能在 `send` 上传非默认 `--idle-timeout`，低速时需在
+常驻 server 启动时指定更大的值。`qsync server` 不接受 `--bw-limit`；
+`--server-socket` 时限速在发送端本地生效。`--bw-limit` 不写入 `.meta`，
+续传时可以直接修改速率而无需 `--overwrite`。
 `--tcp-socket-buffer` 是每 socket 的 TCP 发送/接收缓冲请求，只在显式传入时
 调用 `setsockopt(SO_SNDBUF/SO_RCVBUF)`；不传时保持系统自动调优。一次性
 server 由 `send` 通过远端命令透传，常驻 server 的接收侧需在 server 启动时
@@ -753,6 +768,7 @@ qsync receive <user@host:/path/file> <local-dest> [options]
 | `--inflight-chunks N` | 源端每 worker 未 commit chunk 上限 | 2，1～8 |
 | `--connect-timeout DURATION` | 源端连接反向转发端口的超时 | 10 s |
 | `--idle-timeout DURATION` | 本地接收端无有效帧超时 | 60 s |
+| `--bw-limit SIZE` | 源端发送端聚合数据速率上限（字节/秒），如 `100m`、`500k`；传给源端 sender | 未设置 |
 | `--write-mode buffered\|direct` | 本地接收端写路径 | buffered |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 源端 qsync 路径 | `qsync` |
@@ -762,6 +778,9 @@ qsync receive <user@host:/path/file> <local-dest> [options]
 `--socks5*`、`--quic-*`、`--server-socket`、`--port-range`、
 `--tcp-socket-buffer`、`--blake3` 均为不支持参数（退出码 2）。隐藏子命令
 `qsync sender --stdio` 仅由 `qsync receive` 通过 SSH 启动，不面向用户。
+`--bw-limit` 的速率单位、边界和帧粒度与 `qsync send` 相同（见上文），
+在源端 sender 生效；低速设置需同时调大本端 `--idle-timeout`，并确保源端
+qsync 支持该参数。
 
 ### `qsync server`
 
@@ -785,7 +804,9 @@ qsync server --stop --control-socket PATH
 由 `qsync send` 透传，也可在手工启动 server 时显式指定；在发送 `ready` 前
 设置到 TCP listener，accepted socket 继承该设置。`--write-mode` 同样由
 `qsync send --write-mode direct` 透传给一次性 server，或在常驻 server 启动时
-指定；`direct` 的不支持回退语义见第 9 节。
+指定；`direct` 的不支持回退语义见第 9 节。`qsync server` 不接受
+`--bw-limit`；限速属于发送端参数，`send --server-socket` 时在发送端本地
+生效。
 
 `--control-socket` 启动前台常驻 server；`--start` 派生后台常驻进程并在
 就绪后输出 pid/socket；`--stop` 通过控制 socket 停止并清理。常驻模式支持

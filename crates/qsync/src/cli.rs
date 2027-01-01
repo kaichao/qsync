@@ -65,6 +65,10 @@ pub struct SendArgs {
     /// Receiver idle timeout before aborting.
     #[arg(long, default_value = "60s", value_parser = parse_duration)]
     pub idle_timeout: Duration,
+    /// Aggregate sender bandwidth limit in bytes per second, e.g. 100m or
+    /// 500k.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub bw_limit: Option<u64>,
     /// Server data port range, A-B.
     #[arg(long)]
     pub port_range: Option<String>,
@@ -159,6 +163,10 @@ pub struct ReceiveArgs {
     /// Receiver idle timeout before aborting.
     #[arg(long, default_value = "60s", value_parser = parse_duration)]
     pub idle_timeout: Duration,
+    /// Aggregate sender bandwidth limit in bytes per second, e.g. 100m or
+    /// 500k; forwarded to the remote sender.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub bw_limit: Option<u64>,
     /// SSH executable.
     #[arg(long, default_value = "ssh")]
     pub ssh: String,
@@ -199,6 +207,10 @@ pub struct SenderStdioArgs {
     /// Uncommitted chunks allowed per worker, 1..=8; default 2 for TCP.
     #[arg(long, value_parser = parse_inflight)]
     pub inflight_chunks: Option<usize>,
+    /// Aggregate sender bandwidth limit in bytes per second, e.g. 100m or
+    /// 500k.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub bw_limit: Option<u64>,
     /// Timeout for data TCP connects to the reverse-forwarded port.
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
     pub connect_timeout: Duration,
@@ -446,6 +458,26 @@ fn parse_positive_size(input: &str) -> std::result::Result<u64, String> {
     Ok(bytes)
 }
 
+/// Warn when a full 1 MiB data frame interval is not shorter than the known
+/// idle timeout, since the receiver resets its idle timer only on full frames.
+pub fn warn_bw_limit_idle(bw_limit: Option<u64>, idle_timeout: Duration) {
+    let Some(rate) = bw_limit else {
+        return;
+    };
+    if idle_timeout.is_zero() {
+        return;
+    }
+    let frame_nanos = (1u128 << 20) * 1_000_000_000u128;
+    let interval_nanos = frame_nanos.div_ceil(u128::from(rate));
+    if interval_nanos >= idle_timeout.as_nanos() {
+        eprintln!(
+            "qsync: warning: --bw-limit {rate} B/s gives a 1 MiB frame interval of {:.1}s, which is not shorter than --idle-timeout {:?}; increase --idle-timeout to avoid idle timeouts",
+            interval_nanos as f64 / 1_000_000_000.0,
+            idle_timeout
+        );
+    }
+}
+
 fn parse_quic_connections(input: &str) -> std::result::Result<usize, String> {
     let value = input
         .trim()
@@ -604,8 +636,74 @@ mod tests {
     #[test]
     fn parses_positive_sizes() {
         assert_eq!(parse_positive_size("256MiB").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_positive_size("100m").unwrap(), 100 * 1024 * 1024);
+        assert_eq!(parse_positive_size("500k").unwrap(), 500 * 1024);
         assert!(parse_positive_size("0").is_err());
         assert!(parse_positive_size("0MiB").is_err());
+    }
+
+    #[test]
+    fn parses_bw_limit_for_send_receive_and_sender() {
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "send",
+            "source.bin",
+            "host:/dest.bin",
+            "--bw-limit",
+            "100m",
+        ])
+        .unwrap();
+        let Command::Send(args) = cli.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(args.bw_limit, Some(100 * 1024 * 1024));
+
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "receive",
+            "host:/source.bin",
+            "dest.bin",
+            "--bw-limit",
+            "500k",
+        ])
+        .unwrap();
+        let Command::Receive(args) = cli.command else {
+            panic!("expected receive command");
+        };
+        assert_eq!(args.bw_limit, Some(500 * 1024));
+
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "sender",
+            "--stdio",
+            "--source",
+            "source.bin",
+            "--connect",
+            "127.0.0.1:41000",
+            "--bw-limit",
+            "2m",
+        ])
+        .unwrap();
+        let Command::Sender(args) = cli.command else {
+            panic!("expected sender command");
+        };
+        assert_eq!(args.bw_limit, Some(2 * 1024 * 1024));
+
+        for value in ["0", "0m", "nope", "-1m"] {
+            assert!(
+                Cli::try_parse_from([
+                    "qsync",
+                    "send",
+                    "source.bin",
+                    "host:/dest.bin",
+                    "--bw-limit",
+                    value,
+                ])
+                .is_err(),
+                "expected --bw-limit {value} to be rejected"
+            );
+        }
+        assert!(Cli::try_parse_from(["qsync", "server", "--stdio", "--bw-limit", "1m"]).is_err());
     }
 
     #[test]

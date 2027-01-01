@@ -344,6 +344,7 @@ pub struct RemoteSenderOptions<'a> {
     pub parallel: usize,
     pub chunk_size: Option<u32>,
     pub inflight_chunks: Option<usize>,
+    pub bw_limit: Option<u64>,
     pub memory_limit: &'a str,
     pub connect_timeout: Duration,
     pub verbose: bool,
@@ -365,6 +366,10 @@ pub fn remote_sender_command(options: RemoteSenderOptions<'_>) -> String {
     if let Some(inflight) = options.inflight_chunks {
         command.push_str(" --inflight-chunks ");
         command.push_str(&shell_escape(&inflight.to_string()));
+    }
+    if let Some(limit) = options.bw_limit {
+        command.push_str(" --bw-limit ");
+        command.push_str(&shell_escape(&format!("{limit}B")));
     }
     command.push_str(" --memory-limit ");
     command.push_str(&shell_escape(options.memory_limit));
@@ -608,13 +613,31 @@ mod tests {
             parallel: 4,
             chunk_size: Some(8 * 1024 * 1024),
             inflight_chunks: Some(2),
+            bw_limit: Some(100 * 1024 * 1024),
             memory_limit: "512M",
             connect_timeout: Duration::from_secs(3),
             verbose: true,
         });
         assert_eq!(
             command,
-            "'/opt/q sync/qsync' sender --stdio --source '/tmp/a'\\''b.bin' --connect '127.0.0.1:41000' --parallel '4' --chunk-size '8388608B' --inflight-chunks '2' --memory-limit '512M' --connect-timeout '3000ms' --verbose"
+            "'/opt/q sync/qsync' sender --stdio --source '/tmp/a'\\''b.bin' --connect '127.0.0.1:41000' --parallel '4' --chunk-size '8388608B' --inflight-chunks '2' --bw-limit '104857600B' --memory-limit '512M' --connect-timeout '3000ms' --verbose"
         );
+    }
+
+    #[test]
+    fn remote_sender_command_omits_bw_limit_when_unset() {
+        let command = remote_sender_command(RemoteSenderOptions {
+            remote_bin: "qsync",
+            source: "/tmp/a.bin",
+            remote_forward_port: 41000,
+            parallel: 2,
+            chunk_size: None,
+            inflight_chunks: None,
+            bw_limit: None,
+            memory_limit: "auto",
+            connect_timeout: Duration::from_secs(10),
+            verbose: false,
+        });
+        assert!(!command.contains("--bw-limit"), "{command}");
     }
 }

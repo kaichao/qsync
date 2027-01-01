@@ -342,6 +342,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--inflight-chunks N` | 每 worker 未 commit chunk 上限 | TCP 2 / QUIC 1，1～8 | client |
 | `--connect-timeout DURATION` | TCP connect / 隧道本地连接 / SOCKS5 建连与握手 / QUIC 握手超时 | 10 s，> 0 | client |
 | `--idle-timeout DURATION` | 接收端无有效帧多久后退出 | 60 s，> 0 | server |
+| `--bw-limit SIZE` | 发送端聚合数据速率上限（字节/秒，如 `100m`/`500k`）；覆盖 TCP/QUIC 及所有数据路径；`receive` 转发给远端 sender；不写入 `.meta` | 未设置，> 0 | client（发送端） |
 | `--port-range A-B` | 数据端口范围（TCP/UDP） | 临时端口 | server |
 | `--tcp-socket-buffer SIZE` | 每 TCP 数据 socket 的 `SO_SNDBUF`/`SO_RCVBUF` 请求；未设置由 OS 自动调优，受 `net.core.rmem_max`/`wmem_max` 限制 | 未设置，> 0 | client + server |
 | `--write-mode buffered\|direct` | 接收端写路径；`direct` 尝试对齐 `O_DIRECT`，不支持的 FS/非对齐尾块/单 worker 回退 buffered；一次性 server 由 send 透传，常驻 server 启动时固定 | buffered | server |
@@ -391,6 +392,14 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
   日志和 `--verbose` 记录实际模式，回退告警。一次性 server 由 `send
   --write-mode direct` 透传（默认不写该参数以兼容旧远端）；常驻 server
   在启动时固定，`send --server-socket` 传非默认值报配置错误（退出码 2）。
+- `--bw-limit` 在发送端数据面用跨连接/stream 共享的节拍器限速，只计
+  CHUNK_DATA payload，帧粒度 1 MiB；`qsync send`/`receive` 接受并由
+  `receive` 透传给远端 sender，`qsync server` 不接受，`send --server-socket`
+  作为发送端本地会话参数生效。`--bw-limit` 不写入 `.meta`，重跑时可修改。
+  低速时需注意 `--idle-timeout`（接收端帧空闲检测和 QUIC 连接
+  `max_idle_timeout` 共用；默认 60 s 对应约 17.1 KiB/s，接近/低于时需调大；
+  `--server-socket` 需在 server 启动时调大）。详见
+  [bandwidth-limit.md](bandwidth-limit.md)。
 
 ### 5.2 内存预算
 

@@ -152,6 +152,9 @@ fn sender_handshake(
 
 pub fn run(args: SendArgs) -> Result<()> {
     let protocol = validate_args(&args)?;
+    if args.server_socket.is_none() {
+        crate::cli::warn_bw_limit_idle(args.bw_limit, args.idle_timeout);
+    }
     let socks5 = parse_socks5_config(&args)?;
     let persistent = args.server_socket.is_some();
     let auto_bbr = protocol == Protocol::Auto && args.data_path != DataPath::Ssh && bbr_available();
@@ -308,6 +311,7 @@ pub fn run(args: SendArgs) -> Result<()> {
         token,
         progress: Some(Arc::clone(&progress)),
         blake3: args.blake3,
+        bw_limit: args.bw_limit,
     };
     let mut session = probed;
     let mut tunnel = None;
@@ -439,6 +443,7 @@ pub fn run_sender_stdio(args: SenderStdioArgs) -> Result<()> {
         token: ready.token,
         progress: Some(Arc::clone(&progress)),
         blake3: false,
+        bw_limit: args.bw_limit,
     };
     let send_result = connect_loopback_streams(connect_addr, args.parallel, args.connect_timeout)
         .and_then(|streams| send(options, streams));
@@ -466,6 +471,11 @@ fn send_control_error(channel: &mut impl ControlTransport, err: &QsyncError) {
 }
 
 fn validate_sender_stdio_args(args: &SenderStdioArgs) -> Result<()> {
+    if args.bw_limit == Some(0) {
+        return Err(QsyncError::Config(
+            "--bw-limit must be greater than zero".into(),
+        ));
+    }
     if !(MIN_PARALLEL..=MAX_PARALLEL).contains(&args.parallel) {
         return Err(QsyncError::Config(format!(
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
@@ -718,6 +728,11 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
     if args.encrypt != "off" {
         return Err(QsyncError::Config(
             "v0.1 only supports --encrypt off".into(),
+        ));
+    }
+    if args.bw_limit == Some(0) {
+        return Err(QsyncError::Config(
+            "--bw-limit must be greater than zero".into(),
         ));
     }
     let protocol = parse_protocol(&args.protocol)?;
@@ -1849,6 +1864,10 @@ mod tests {
         );
         assert_eq!(
             validate_args(&parse_send(&["--tcp-socket-buffer", "32MiB"])).unwrap(),
+            Protocol::Auto
+        );
+        assert_eq!(
+            validate_args(&parse_send(&["--bw-limit", "8m"])).unwrap(),
             Protocol::Auto
         );
 

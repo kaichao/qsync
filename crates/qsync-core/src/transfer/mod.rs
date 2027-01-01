@@ -4,6 +4,7 @@
 //! preserves the v0.1 behavior; control messages and SSH live in the `qsync`
 //! binary, which owns the data-plane setup.
 
+mod rate_limit;
 pub mod receiver;
 pub mod sender;
 pub mod stream;
