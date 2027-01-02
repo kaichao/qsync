@@ -168,7 +168,7 @@
   远端转发端口，取消/父进程异常退出依赖 `PR_SET_PDEATHSIG`。
 - **不改 qsync-core**：不增加动态流 API 或动态 accept，不改变帧格式、
   `parallel` 语义、控制协议 v3 或 `.meta`；全部改动集中在
-  `crates/qsync`（`cli.rs`、`receive.rs`、`ssh.rs`、`client.rs` 隐藏
+  `crates/qsync`（`cli.rs`、`receive.rs`、`ssh.rs`、`client/` 隐藏
   sender 路径）及测试。
 
 ### 5.3 为什么不做运行时自适应扩容
@@ -184,7 +184,7 @@
 ## 6. 共享高性能数据面（50GE 的关键）
 
 当前 `qsync send` 的直连连接建立、BBR、bond `flow_balance`、
-`--tcp-socket-buffer`、QUIC 多连接和证书 pin 主要在 `client.rs` 路径中；
+`--tcp-socket-buffer`、QUIC 多连接和证书 pin 主要在 `client/transport.rs` 路径中；
 receive 的隐藏 sender 不能复制一套缩水实现，否则 50GE 能力无法同步。
 
 设计上抽出可复用的**连接建立/发送端传输栈**：
@@ -252,7 +252,7 @@ receive 的隐藏 sender 不能复制一套缩水实现，否则 50GE 能力无�
     契约（可选 `--connect`、数据路径/协议/直连地址/QUIC/socket buffer/
     idle timeout 参数）。`--protocol quic` 与 ssh 路径拒绝，QUIC 参数校验
     与 send 对齐。
-  - 共享连接栈：隐藏 sender 复用 `client.rs` 的直连 TCP
+  - 共享连接栈：隐藏 sender 复用 `client/transport.rs` 的直连 TCP
     `connect_streams`（`flow_balance`、BBR、socket buffer）、QUIC
     `connect/connect_more/probe`、`auto` 选择和内存预算校验；接收端复用
     `QuicServer`（支持指定绑定地址 `bind_on`）、TCP 监听、`Ready.quic`、
@@ -309,13 +309,13 @@ receive 的隐藏 sender 不能复制一套缩水实现，否则 50GE 能力无�
     总连接数仍为 `parallel`，所有流进入同一接收端 listener 和现有
     Receiver/meta v2 状态机。
   - 不改 `qsync-core`、帧格式、控制协议 v3、checkpoint/meta 和续传语义；
-    改动集中在 `crates/qsync` 的 `cli.rs`/`receive.rs`/`ssh.rs`/`client.rs`
-    及测试。`--verbose` 下记录实际承载数、端点和额外承载降级告警。
+    改动集中在 `crates/qsync` 的 `cli.rs`/`receive.rs`/`ssh.rs`/`client/`
+    子模块及测试。`--verbose` 下记录实际承载数、端点和额外承载降级告警。
   - 验证：单元/fake SSH e2e 覆盖 `--ssh-carriers 1` 旧单隧道、默认
     `auto=min(3, parallel)` 与上限 3（`parallel=5` 建立 3 条）、5 流轮询
     分布 2/2/1、显式 N>parallel 参数错误、额外承载全失败降级、额外端口
     冲突重试、`auto` 回退与转发禁用直连、错误路径清理、kill -9 后多承载
-    续传和已有直连路径回归；fmt/clippy/workspace 283 项测试通过
+    续传和已有直连路径回归；当时 fmt/clippy/workspace 283 项测试通过
     （e2e 68 项）。真实 1 Gbps/多千兆链路吞吐和 50GE 实机性能回归待执行。
   - 复查（2027-01-02）：未发现阻塞性功能问题。确认承载数在计划校验阶段
     固定并按路径归零；主/额外承载远端端口互不重复；主承载重试仅替换首个

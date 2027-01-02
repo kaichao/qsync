@@ -122,6 +122,10 @@
 > vs 1058.0（+12.6%），direct 无显著差异（0.0%/+0.7%），保留流水线，
 > 见报告 §7.20。
 > 详见 [50GE 报告](../experiments/reports/m9-hb-50ge.md)。
+> v0.9.0 之后、当前 `main` 分支已完成但尚未发布：checkpoint/meta v2
+> （2027-01-02）、`--bw-limit`（2027-01-01）、`qsync receive` SSH 拉取与
+> 直连/QUIC/多承载阶段 1/2（2027-01-02）、`qsync send` 多 SSH 隧道
+> （2027-01-02）；详见 §7 决策记录。
 > 本文记录当前基线、部署边界、主要缺口、M6 计划和功能取舍。用户操作见
 > [用户指南](user-guide.md)，协议细节见
 > [v0.1 实现规格](v0.1-implementation-spec.md)。
@@ -690,7 +694,7 @@ required > budget => 退出码 2
   10.4–10.8 GiB/s。实验中加入 mmap 写路径（`fileio.rs`/`receiver.rs`；
   仅 tmpfs 有收益，ext4 回退 6–9%，未验证 NVMe，随后已移除并恢复
   `pwrite`）和直连 TCP bond 自适应流均衡
-  （`flow_balance.rs`/`client.rs`；`layer3+4`/未知策略按源端口探测均衡，
+  （`flow_balance.rs`/`client/transport.rs`；`layer3+4`/未知策略按源端口探测均衡，
   `layer2+3`/`layer2` 等策略检测后回退）。32 GiB tmpfs 均衡后
   FWD-F4/P8/P16/P32 中位 3193.9/4881.2/5234.2/4278.3 MiB/s（较基线
   +7.9%/+6.4%/+4.2%/+6.4%），REV-P8 4382.0（+26.4%），slave 占比约
@@ -1056,7 +1060,7 @@ required > budget => 退出码 2
   协议 v3、帧、checkpoint/meta 或续传语义；不做运行时增益扩容。fake SSH
   e2e 覆盖单隧道、auto 裁剪/上限 3、5 流 2/2/1 分布、N>parallel 参数
   错误、额外承载降级/端口重试、auto 回退/直连、错误清理和 kill -9 续传；
-  fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
+  当时 fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
   吞吐与 50GE 实机性能回归待执行。详见
   [ssh-data-channel.md](ssh-data-channel.md) §9.11。
 - **2027-01-02（`qsync send` 多 SSH 隧道支持实现）**：按
@@ -1070,7 +1074,7 @@ required > budget => 退出码 2
   不改 `qsync-core`、控制协议 v3、帧、server、隐藏 sender 或续传语义；
   不做运行时隧道替换/重连，窗口后隧道退出由重跑按 `.part`/`.meta` 续传。
   fake SSH e2e 新增 8 项覆盖单隧道、多隧道轮询、主/额外隧道端口重试、
-  额外隧道降级、参数错误、已有状态续传和 kill -9 续传；fmt/clippy/
+  额外隧道降级、参数错误、已有状态续传和 kill -9 续传；当时 fmt/clippy/
   workspace 295 项测试通过（e2e 76 项）；真实 OpenSSH 多隧道实机验证
   待执行。详见 [ssh-data-channel.md](ssh-data-channel.md) §10。
 

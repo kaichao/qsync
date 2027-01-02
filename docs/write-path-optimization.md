@@ -368,7 +368,7 @@
 **功能/回归**：
 
 - `cargo fmt --all -- --check`、clippy、`cargo test --workspace`、
-  `crates/qsync/tests/e2e.rs` 全部通过（含真实二进制、多连接、
+  `crates/qsync/tests/e2e/` 全部通过（含真实二进制、多连接、
   kill -9 续传、`.part` 完整但未 rename、rename 后残留 meta、常驻
   server、SSH/SOCKS5/QUIC 路径）。
 - 新增覆盖：分片映射与最后一 chunk、重复 chunk 幂等、meta 恢复后只

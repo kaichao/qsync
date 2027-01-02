@@ -52,7 +52,7 @@ cargo test --workspace
   4 MiB chunk，验证接收端重建目标、删除 `.part`/`.meta`。
 - 同一测试文件：完整 bitmap + 已存在目标时，接收端不建立数据连接，直接清理
   meta；取消和 idle timeout 能关闭阻塞在 AUTH 读取的数据连接。
-- `crates/qsync/tests/e2e.rs`：真实 `qsync` 二进制，本地 fake `ssh` 透传远端
+- `crates/qsync/tests/e2e/`：真实 `qsync` 二进制，本地 fake `ssh` 透传远端
   命令，2 连接传输并比较文件内容。
 
 ### 手工 loopback

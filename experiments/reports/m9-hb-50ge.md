@@ -778,7 +778,7 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   接收端内存/NUMA 波动。
 
 - **传输层自适应均衡实现**（`crates/qsync/src/flow_balance.rs`，接入
-  `crates/qsync/src/client.rs` 直连 TCP 的 `connect_streams`；不改帧格式/
+  `crates/qsync/src/client/transport.rs` 直连 TCP 的 `connect_streams`；不改帧格式/
   控制协议）：
   - 仅对 `parallel > 1` 的直连 TCP 生效；由路由源 IP 找 egress 接口，
     再读 `/sys/class/net/<if>/bonding/{slaves,xmit_hash_policy}` 判断多
@@ -1441,7 +1441,7 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
   `cli.rs`（`SendArgs`/`ServerArgs` 字段与解析测试）、`client.rs`
   （TCP 数据 stream 配置与参数透传）、`server.rs`（listener 配置）、
   `persistent.rs`（`--start` 转发）、`ssh.rs`（远端命令构造与测试）、
-  `tests/e2e.rs`（一次性与常驻模式带参传输）。
+  `tests/e2e/`（一次性与常驻模式带参传输）。
 - **文档同步**：`docs/user-guide.md`、`docs/v0.1-implementation-spec.md`、
   `docs/persistent-server.md`、`docs/roadmap.md`、`AGENTS.md`、
   `docs/README.md` 已补充参数语义、内核上限/内存说明和常驻模式分工。
@@ -2107,7 +2107,7 @@ inflight 2）；其吞吐与显式 tcp 的差异来自哈希分布/运行波动�
     `.part` 的 mmap 写路径；该改动只对 tmpfs/高速页缓存有收益，ext4
     目标回退 6–9%，且未验证 NVMe。2026-12-22 随后移除 mmap 写路径，
     恢复默认 `pwrite`，不做 tmpfs/ramfs 专项门控。
-  - `crates/qsync/src/flow_balance.rs` + `client.rs`：直连 TCP 多连接
+  - `crates/qsync/src/flow_balance.rs` + `client/transport.rs`：直连 TCP 多连接
     自动侦测 Linux bond，并在源端口可影响哈希时用源端口均衡 slave；
     `layer2+3`/`layer2` 等策略及非适用环境自动回退。32 GiB tmpfs 下
     各并行度 slave 占比稳定约 50/50，P16 中位 5234.2 MiB/s、REV-P8

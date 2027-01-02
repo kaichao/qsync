@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod flow_balance;
+mod net;
 mod persistent;
 mod quic;
 mod receive;

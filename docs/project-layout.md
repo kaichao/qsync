@@ -48,11 +48,20 @@ qsync/
 │       ├── src/
 │       │   ├── main.rs
 │       │   ├── cli.rs
+│       │   ├── client.rs
+│       │   ├── client/{options,progress,stdio,transport}.rs
+│       │   ├── server.rs
+│       │   ├── persistent.rs
+│       │   ├── receive.rs
 │       │   ├── session.rs
 │       │   ├── ssh.rs
-│       │   ├── client.rs
-│       │   └── server.rs
-│       └── tests/                 # 含真实二进制 loopback e2e
+│       │   ├── ssh_carriers.rs
+│       │   ├── quic.rs
+│       │   ├── socks.rs
+│       │   ├── flow_balance.rs
+│       │   ├── net.rs
+│       │   └── tcp.rs
+│       └── tests/                 # e2e/{main,common,...}.rs 真实二进制 loopback e2e
 │
 ├── prototypes/
 │   ├── Cargo.toml

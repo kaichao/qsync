@@ -21,7 +21,8 @@ use qsync_core::config::{
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{ReceiveArgs, ReceiveDataPath, ServerArgs, ServerTransport};
-use crate::client::{Protocol, parse_port_range, parse_protocol, validate_quic_settings};
+use crate::client::{Protocol, parse_protocol, validate_quic_settings};
+use crate::net::parse_port_range;
 use crate::server::{self, ReceiveOverrides};
 use crate::ssh::{
     RemoteSenderOptions, configure_pdeathsig, parse_destination, receive_auto_tunnel_command,

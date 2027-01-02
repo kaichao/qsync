@@ -18,6 +18,7 @@ use qsync_core::transfer::receiver::{Receiver, ReceiverOptions, ReceiverWriteMod
 use qsync_core::{QsyncError, Result};
 
 use crate::cli::{ServerArgs, ServerMode, ServerTransport, WriteMode};
+use crate::net::{is_ipv6_unavailable, parse_port_range};
 use crate::quic::{QuicServer, QuicSession, QuicShard};
 
 pub fn run(args: ServerArgs) -> Result<()> {
@@ -982,43 +983,10 @@ fn bind_ipv4(port: u16) -> io::Result<TcpListener> {
     }
 }
 
-fn is_ipv6_unavailable(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::EADDRNOTAVAIL)
-    )
-}
-
-fn parse_port_range(range: &str) -> Result<(u16, u16)> {
-    let (start, end) = range
-        .split_once('-')
-        .ok_or_else(|| QsyncError::Config("port range must be A-B".into()))?;
-    let start = start
-        .parse::<u16>()
-        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
-    let end = end
-        .parse::<u16>()
-        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
-    if start == 0 || start > end {
-        return Err(QsyncError::Config(format!("invalid port range {range:?}")));
-    }
-    Ok((start, end))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpStream};
-
-    #[test]
-    fn parses_port_ranges() {
-        assert_eq!(parse_port_range("41000-41010").unwrap(), (41000, 41010));
-        assert_eq!(parse_port_range("41000-41000").unwrap(), (41000, 41000));
-        assert!(parse_port_range("41010-41000").is_err());
-        assert!(parse_port_range("0-10").is_err());
-        assert!(parse_port_range("41000").is_err());
-        assert!(parse_port_range("a-b").is_err());
-    }
 
     #[test]
     fn dual_stack_listener_accepts_ipv4() {

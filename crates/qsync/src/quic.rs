@@ -26,6 +26,8 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
+use crate::net::{is_ipv6_unavailable, parse_port_range};
+
 const ALPN: &[u8] = b"qsync/1";
 const SERVER_NAME: &str = "qsync";
 const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
@@ -1083,29 +1085,6 @@ fn set_udp_buffers(socket: &UdpSocket, requested: u64) {
             "UDP receive buffer capped by net.core.rmem_max; QUIC throughput may suffer"
         );
     }
-}
-
-fn parse_port_range(range: &str) -> Result<(u16, u16)> {
-    let (start, end) = range
-        .split_once('-')
-        .ok_or_else(|| QsyncError::Config("port range must be A-B".into()))?;
-    let start = start
-        .parse::<u16>()
-        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
-    let end = end
-        .parse::<u16>()
-        .map_err(|_| QsyncError::Config(format!("invalid port range {range:?}")))?;
-    if start == 0 || start > end {
-        return Err(QsyncError::Config(format!("invalid port range {range:?}")));
-    }
-    Ok((start, end))
-}
-
-fn is_ipv6_unavailable(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::EADDRNOTAVAIL)
-    )
 }
 
 fn remaining_until(deadline: Instant, timeout: Duration, what: &str) -> Result<Duration> {

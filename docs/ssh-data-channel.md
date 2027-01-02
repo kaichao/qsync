@@ -233,7 +233,7 @@ ssh -o BatchMode=yes \
    - 增加隧道参数构造、本地空闲端口分配、`SshTunnel` 启动/存活检查/
      `Drop` 清理；
    - 复用控制 SSH 的基础选项，避免两处参数漂移。
-3. `crates/qsync/src/client.rs`
+3. `crates/qsync/src/client/transport.rs`
    - 把数据连接拆分为直连 TCP、直连 QUIC 和 SSH TCP 隧道路径；
    - 实现 `auto` 的“零连接成功才回退”规则和隧道连接重试；
    - 保持现有 QUIC 检测、transport 选择、resume 和错误码路径。
@@ -479,8 +479,10 @@ direct/auto/QUIC 差异见 §9.10，阶段 2 多承载（额外 `ssh -N -R` 与�
   sender 退出则通过 SSH/控制通道关闭使接收会话中止。正常完成后等待 SSH
   子进程退出并检查状态。
 - **大文件**：协议本身不限制单文件大小；4 TB 等大文件沿用现有 chunk/meta
-  设计。默认 16 MiB chunk 对应约 8 MB meta，且每次 checkpoint 全量重写；
-  可按需在 `qsync receive` 上调大 `--checkpoint-bytes`/`--checkpoint-interval`
+  设计。`.meta` 自 meta v2（2027-01-02）起为单文件快照 + 增量日志，常规
+  checkpoint 只追加本次提交的增量记录，超过阈值才原子压缩快照，不再每次
+  全量重写（见 [checkpoint-meta-optimization.md](checkpoint-meta-optimization.md)）；
+  仍可按需在 `qsync receive` 上调大 `--checkpoint-bytes`/`--checkpoint-interval`
   （作用于本地接收端），代价是中断后重传窗口变大。不新增专门优化或自动
   调参。
 
@@ -495,7 +497,7 @@ direct/auto/QUIC 差异见 §9.10，阶段 2 多承载（额外 `ssh -N -R` 与�
    选择 R、启动 SSH `-R`、重试、运行接收控制会话、等待/清理子进程。
 4. `crates/qsync/src/session.rs`：把控制通道抽象为可复用接口，区分
    SSH 子进程控制通道和本地 stdio 控制通道。
-5. `crates/qsync/src/client.rs`：拆出控制握手/收尾与 sender 执行辅助，
+5. `crates/qsync/src/client.rs` 与 `client/stdio.rs`：拆出控制握手/收尾与 sender 执行辅助，
    供普通 `send` 与 `sender --stdio` 共用；保持 `qsync send`
    行为、输出和错误码不变；确保 sender-stdio 的 stdout 纯控制。
 6. `crates/qsync/src/server.rs`：小重构，允许接收路径注入预绑定的
@@ -503,7 +505,7 @@ direct/auto/QUIC 差异见 §9.10，阶段 2 多承载（额外 `ssh -N -R` 与�
    现有 `server --stdio`、常驻 server 和 QUIC 路径不变。
 7. `crates/qsync/src/ssh.rs`：反向转发规格、远端 sender 命令参数和
    shell escaping；端口/地址校验。
-8. `crates/qsync/tests/e2e.rs`：扩展 fake SSH 支持 `-R` 和远端命令，补
+8. `crates/qsync/tests/e2e/`：扩展 fake SSH 支持 `-R` 和远端命令，补
    receive 的 fake SSH e2e。
 9. 已同步 `docs/user-guide.md`、`docs/v0.1-implementation-spec.md` 的
    CLI/协议/验收与 `docs/README.md` 状态；本设计文档保留设计与边界。
@@ -542,7 +544,7 @@ direct/auto/QUIC 差异见 §9.10，阶段 2 多承载（额外 `ssh -N -R` 与�
 
 ### 9.9 验证记录
 
-2026-12-30 fake SSH 自动化（`crates/qsync/tests/e2e.rs`，44 项 e2e 全部通过）：
+2026-12-30 fake SSH 自动化（`crates/qsync/tests/e2e/`，当时 44 项 e2e 全部通过）：
 
 - 正常接收：5 MiB+ 数据 SHA 一致、无 `.part`/`.meta` 残留、stdout 为空、
   SSH 日志包含 `-R 127.0.0.1:`、隐藏 `sender --stdio` 和 `--connect`。
@@ -590,7 +592,7 @@ direct/auto/QUIC 差异见 §9.10，阶段 2 多承载（额外 `ssh -N -R` 与�
   使转发失败时直连仍可成功；源端 sender 沿用 `qsync send` 语义——零条
   直连连接成功才回退 `--connect 127.0.0.1:R`，部分直连成功后失败直接
   报错不混用。反向转发端口冲突重试仍只在未收到控制消息前最多 3 次。
-- **共享连接栈**：源端隐藏 sender 复用 `client.rs` 的直连 TCP
+- **共享连接栈**：源端隐藏 sender 复用 `client/transport.rs` 的直连 TCP
   `connect_streams`（`flow_balance`、BBR、socket buffer）、QUIC
   `connect/connect_more/probe`、`auto` 协议选择和内存预算校验；接收端复用
   `QuicServer`（新增 `bind_on` 指定绑定地址）、TCP listener、`ProbeAccept`、
@@ -629,7 +631,7 @@ direct QUIC 多连接（`--data-bind`/`--quic-connections`）、direct
   两端升级到本版本。fake SSH e2e 覆盖旧单隧道、`auto` 裁剪与上限 3、
   5 流 2/2/1 轮询分布、显式 N>parallel 参数错误、额外承载失败降级、
   端口冲突重试、`auto` 回退/直连成功、错误路径清理和 kill -9 多承载续传；
-  fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
+  当时 fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
   吞吐验证与 50GE 直连实机回归待执行。复查确认无阻塞性问题；额外承载
   启动采用 300 ms 稳定检查，窗口后承载退出不做运行时替换，数据连接失败
   后重跑同一命令按现有 `.part`/`.meta` 续传。
@@ -766,7 +768,7 @@ direct QUIC 多连接（`--data-bind`/`--quic-connections`）、direct
    - 保留 `-R` 远端端口分配、重复 `--connect` 生成、主控制 SSH 承载 1、
      `auto` 固定承载池和现有失败语义；
    - 重构后现有 receive 单元/e2e 行为与错误文本保持不变并通过回归。
-5. `crates/qsync/src/client.rs`
+5. `crates/qsync/src/client/transport.rs`
    - `connect_tcp_for_path`/`start_tunnel_and_connect` 从单个 `SshTunnel`
      改为 `Vec<SshCarrier>` 承载池：`DataPath::Ssh` 启动 N 条，
      `DataPath::Auto` 仅在回退时启动；保留直连、SOCKS5、QUIC 路径不变；
@@ -825,7 +827,7 @@ direct QUIC 多连接（`--data-bind`/`--quic-connections`）、direct
 - fake SSH e2e 新增 8 项覆盖：单隧道兼容、3 承载 5 流 2/2/1 分布、主隧道
   端口冲突重试、额外隧道端口冲突重试、额外隧道持续失败降级、N>parallel
   参数错误、多隧道已有状态续传和 kill -9 续传；更新默认多隧道下的旧 send
-  e2e 断言。全量 `cargo test --workspace` 295 项（qsync e2e 76 项）通过，
+  e2e 断言。当时全量 `cargo test --workspace` 295 项（qsync e2e 76 项）通过，
   `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --
   -D warnings` 通过。
 - 真实 OpenSSH 多隧道传输、清理、kill -9 续传及 1 Gbps/多千兆吞吐实机

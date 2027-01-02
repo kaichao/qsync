@@ -169,11 +169,12 @@ qsync sender --stdio ... --bw-limit SIZE   # 内部命令，由 receive 转发
 - `crates/qsync/src/cli.rs`：`SendArgs`/`ReceiveArgs`/`SenderStdioArgs`
   增加 `--bw-limit`（`--bw-limit` 为长参数名，字段 `bw_limit`），复用
   `parse_positive_size` 解析；参数非法返回退出码 2。
-- `crates/qsync/src/client.rs`：`send` 与 `run_sender_stdio` 把限速值
-  传入 `SenderOptions`。
+- `crates/qsync/src/client.rs`（`send`）与
+  `crates/qsync/src/client/stdio.rs`（`run_sender_stdio`）：把限速值传入
+  `SenderOptions`。
 - `crates/qsync/src/receive.rs`、`crates/qsync/src/ssh.rs`：转发参数到
   远端 sender。
-- 测试：`crates/qsync-core` 限速器单测，`crates/qsync/tests/e2e.rs` 限速
+- 测试：`crates/qsync-core` 限速器单测，`crates/qsync/tests/e2e/` 限速
   e2e。
 - 文档：`docs/v0.1-implementation-spec.md`、`docs/user-guide.md`、
   `docs/README.md`、`AGENTS.md` 同步。

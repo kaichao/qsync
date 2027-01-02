@@ -112,7 +112,7 @@ M4 的验收以真实二进制为主，不再新增原型：
 cargo test --workspace
 ```
 
-`crates/qsync/tests/e2e.rs` 用本地 fake `ssh` 透传远端 `qsync server --stdio`，
+`crates/qsync/tests/e2e/` 用本地 fake `ssh` 透传远端 `qsync server --stdio`，
 然后走真实 TCP 数据面。手工崩溃/续传和错误码验证见
 `reports/m4-ssh-integration.md`；真实 SSH 和容器网络实验见 M5。
 
