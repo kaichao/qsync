@@ -37,8 +37,11 @@
 > 回退/放行验证（物理硬件防火墙/云安全组未验证）。方案评审（2026-12-22）
 > 确定继续采用独立 `ssh -N -L`
 > 隧道，不复用控制 SSH stdio、不需要新增 SSH 服务端端口，隧道禁用压缩、
-> Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出子进程，按可达性保底定位不做
-> 多隧道优化。
+> Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出子进程，按可达性保底定位；
+> 2027-01-02 实现 send 固定最多 3 条独立 `ssh -N -L` 多隧道
+> （`--ssh-carriers auto|1|2|3`，默认 `auto = min(3, parallel)`，按
+> `i % N` 轮询数据流，额外隧道失败降级，见
+> [ssh-data-channel.md](ssh-data-channel.md) §10）。
 > SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 > `--data-path socks5` + `--socks5`，外部 SOCKS5 `CONNECT`（可选 RFC 1929
 > 认证），强制 TCP、控制协议不变；fake SOCKS5 e2e 通过；2026-12-26 用
@@ -352,6 +355,7 @@ loopback 各 1 GiB：目标 SHA-256 一致、无 sidecar 残留，TTY 进度行�
 | `--encrypt off` | v0.1 仅 off | off | client |
 | `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto | client |
 | `--data-path auto\|direct\|ssh\|socks5` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制 SSH 隧道；`socks5` 强制外部 SOCKS5 TCP 代理；`ssh`/`socks5` 只支持 TCP | auto | client |
+| `--ssh-carriers auto\|1\|2\|3` | SSH 数据承载/隧道数：`auto` 取 `min(3, parallel)`；显式 N 须 `N <= parallel`；send 用于 `--data-path ssh` 和 `auto` 回退（独立 `ssh -N -L`，流按 `i % N` 轮询）；receive 用于反向 `ssh -N -R` 多承载；direct/socks5 不建隧道 | auto | client（send/receive） |
 | `--socks5 HOST:PORT` | 外部 SOCKS5 代理地址；仅配合 `--data-path socks5` | 无 | client |
 | `--socks5-user USER` / `--socks5-password PASSWORD` | 可选 RFC 1929 认证；必须成对，长度 1～255 字节 | 无 | client |
 | `--server-socket PATH` | 远端常驻 server 的 Unix socket；支持 `--protocol tcp|quic|auto`，非默认 server 侧参数（含 `--quic-connections`、`--write-mode direct`）不能传入 | 无 | client |
@@ -447,7 +451,7 @@ required > budget => 退出码 2
 | 进度行（百分比/速率/ETA） | v0.1.1 已完成 | 10 GiB 场景可用性提升，成本低 |
 | IPv6 数据面 | v0.1.1 已完成双栈监听 | 同一端口接受 IPv4/IPv6；跨机路径待实测 |
 | `--verify` 全文件校验 | 暂缓 | 需要重读 10 GiB；现有帧/chunk 校验不覆盖落盘后位腐 |
-| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；SSH 方案评审完成（2026-12-22，独立 `ssh -N -L` 主方案，不复用控制 SSH stdio）；SSH 真实 OpenSSH 容器和跨机 10GE 验证完成（显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 10GE 收尾在接收端用 iptables 完成端口段阻断/`auto` 回退/放行验证，并用本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输和 kill -9 续传（主机 iptables，硬件防火墙/云安全组未验证；SOCKS5 认证/远端/异常/独立性能基准待执行）；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；独立隧道复用现有 sshd 端口、不新增 SSH 服务端端口、禁用压缩、Linux `PR_SET_PDEATHSIG` 防遗留，作为可达性保底不做多隧道优化；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
+| SSH 隧道/SOCKS5 TCP 代理/`--data-host`/NAT 穿透 | SSH TCP 转发和 SOCKS5 TCP 代理已完成（2026-12-15）；SSH 方案评审完成（2026-12-22，独立 `ssh -N -L` 主方案，不复用控制 SSH stdio）；SSH 真实 OpenSSH 容器和跨机 10GE 验证完成（显式隧道、`auto` 回退、SSH config 别名、`ProxyJump`、`AllowTcpForwarding` 禁用、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 10GE 收尾在接收端用 iptables 完成端口段阻断/`auto` 回退/放行验证，并用本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输和 kill -9 续传（主机 iptables，硬件防火墙/云安全组未验证；SOCKS5 认证/远端/异常/独立性能基准待执行）；2027-01-02 实现 `qsync send` 固定最多 3 条独立 `ssh -N -L` 多隧道（`--ssh-carriers auto\|1\|2\|3`，默认 `auto = min(3, parallel)`，按 `i % N` 轮询数据流，额外隧道失败降级，见 [ssh-data-channel.md](ssh-data-channel.md) §10）；`--data-host`/NAT 穿透仍暂缓 | 仅 SSH 可达时使用 `--data-path ssh` 或 `auto` 回退；独立隧道复用现有 sshd 端口、不新增 SSH 服务端端口、禁用压缩、Linux `PR_SET_PDEATHSIG` 防遗留；作为可达性保底支持固定最多 3 条隧道（`--ssh-carriers 1` 保持单隧道），不做运行时增删；统一代理出口使用 `--data-path socks5`（仅 TCP `CONNECT`，不加密、不支持 UDP）；不实现 UDP 隧道、NAT 打洞或 stdio 复用 |
 | 自动重连 | 不做 | 重跑续传已满足需求，自动重连会增加状态机 |
 | TLS/加密 | v0.2 | 威胁模型变化；WAN 先用 WireGuard/SSH 隧道 |
 | QUIC 数据面 | M9 已立项，Q0 通过、Q1/Q2/Q3 完成（见 §9） | M8：老内核发送端 100 ms/0.1% 丢包 10 GiB，QUIC+BBR 65.5 MiB/s vs TCP+CUBIC 8.0（8.2×）；新内核 TCP+BBR 105.0 vs QUIC 65.8；LAN 10GE TCP 1094 vs QUIC 202。M9 Q0（quinn）：老内核 106.3 vs 7.5（14.18×）；新内核 10 GiB 87.5 vs 105.9（82.6%，1 GiB 86.2%），未达 Q-G2 但非阻塞。M9 仅作为无内核 BBR 的 WAN 条件化路径，新内核和 LAN 继续 TCP+BBR |
@@ -1006,7 +1010,9 @@ required > budget => 退出码 2
   [高带宽计划](../experiments/reports/m9-high-bandwidth-plan.md) §5.4。
 - **2026-12-22（SSH 数据通道方案评审与适度优化）**：方案评审确定继续采用
   独立 `ssh -N -L` 隧道，不复用控制 SSH stdio；隧道复用现有 sshd 端口，
-  不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造。
+  不需要新增 SSH 服务端端口，作为可达性保底不做多隧道或控制协议改造
+  （2027-01-02 已另按 [ssh-data-channel.md](ssh-data-channel.md) §10 实现
+  send 固定最多 3 条多隧道，见下条）。
   隧道显式设置 `Compression=no`，Linux 上对 `ssh` 子进程设置
   `PR_SET_PDEATHSIG=SIGTERM`，避免发送端被 SIGKILL 后遗留 `ssh -N`。
   容器内真实 OpenSSH 和跨机 10GE 验证通过：显式隧道、`auto` 回退（SSH
@@ -1053,6 +1059,20 @@ required > budget => 退出码 2
   fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
   吞吐与 50GE 实机性能回归待执行。详见
   [ssh-data-channel.md](ssh-data-channel.md) §9.11。
+- **2027-01-02（`qsync send` 多 SSH 隧道支持实现）**：按
+  [ssh-data-channel.md](ssh-data-channel.md) §10 实现。先将 `receive` 的
+  承载进程/端点管理抽成 `ssh_carriers` 公共层（无行为变化），再由
+  `send` 使用：收到 `Ready.tcp_port` 后为 `--data-path ssh` 或 `auto` 的
+  SSH 回退启动固定最多 3 条独立 `ssh -N -L` 隧道，`--ssh-carriers` 默认
+  `auto = min(3, parallel)`，数据流按 `i % N` 轮询；主控制 SSH 仍运行
+  `server --stdio` 且不承担数据隧道。本地端口去重，启动 300 ms 稳定检查，
+  主/额外隧道启动失败统一最多重试 3 次，额外隧道仍失败降级到已建立隧道。
+  不改 `qsync-core`、控制协议 v3、帧、server、隐藏 sender 或续传语义；
+  不做运行时隧道替换/重连，窗口后隧道退出由重跑按 `.part`/`.meta` 续传。
+  fake SSH e2e 新增 8 项覆盖单隧道、多隧道轮询、主/额外隧道端口重试、
+  额外隧道降级、参数错误、已有状态续传和 kill -9 续传；fmt/clippy/
+  workspace 295 项测试通过（e2e 76 项）；真实 OpenSSH 多隧道实机验证
+  待执行。详见 [ssh-data-channel.md](ssh-data-channel.md) §10。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 

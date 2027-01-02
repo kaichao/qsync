@@ -9,7 +9,11 @@
   iptables，非物理硬件防火墙或云安全组）。2026-12-30 完成并实现 SSH pull
   反向模式 `qsync receive`（§9）；fake SSH e2e 与真实 OpenSSH 容器
   128 MiB 传输、512 MiB kill -9 续传、`AllowTcpForwarding=no` 错误路径
-  和进程清理验证通过。
+  和进程清理验证通过。2027-01-02 实现 `qsync send` 多 SSH 隧道支持
+  （`--ssh-carriers auto|1|2|3`，默认 `auto = min(3, parallel)`；独立
+  `ssh -N -L` 最多 3 条，数据流按 `i % N` 轮询，额外隧道失败降级，主/额外
+  隧道启动失败端口重试统一为最多 3 次）；fake SSH e2e、fmt/clippy 和
+  workspace 测试通过，真实 OpenSSH 多隧道及吞吐验证待执行（§10）。
 - **目标**：当 SSH 控制通道可达、但接收端数据端口无法从发送端直连时，允许
   数据面经由同一 SSH 路径转发，保证 10 GiB 以上单文件传输仍能完成。
 - **范围**：在现有控制面/数据面分离架构上增加 SSH TCP 转发回退；不改变
@@ -60,8 +64,10 @@ SSH stdio，数据面由发送端直连接收端 `ready` 返回的 TCP/QUIC 端�
 - 需要目标 sshd 允许端口转发（默认 `AllowTcpForwarding yes`）；若被禁用，
   本设计无法回退，必须明确报错。控制 SSH stdio 复用不采用，只有在未来
   明确需要支持禁用端口转发的受限 sshd 时再单独立项评估。
-- 数据吞吐受单个 SSH 连接、cipher 和 TCP 流限制，明显低于直连；它只作为
-  可达性保底，不应改变直连优先策略，也不做多隧道并发等过度优化。
+- 单隧道数据吞吐受单个 SSH 连接、cipher 和 TCP 流限制，明显低于直连；
+  它作为可达性保底不改变直连优先策略。2027-01-02 已支持固定最多 3 条
+  独立 `ssh -N -L` 隧道（`--ssh-carriers`，默认 `auto = min(3, parallel)`），
+  数据流按 `i % N` 轮询；仍不作为 10GE/50GE 线速方案，详见 §10。
 
 ### 2.1 评审结论（2026-12-22）
 
@@ -85,9 +91,10 @@ SSH stdio，数据面由发送端直连接收端 `ready` 返回的 TCP/QUIC 端�
   sshd 端口和认证配置，不需要在服务端新开 SSH 端口或放行额外端口。
   接收端 qsync server 仍打开原有的数据监听端口，由接收端 sshd 在本机经
   `127.0.0.1:<ready.tcp_port>` 转发访问；发送端网络无需直接访问该数据端口。
-- 不为 SSH 数据通道修改控制协议，也不引入多隧道并发、显式 cipher 选择等
-  复杂优化；只做低风险设置（如隧道禁用压缩）和健壮性完善，性能定位为
-  可达性保底。
+- 2026-12-22 评审确定不为 SSH 数据通道修改控制协议，也不引入显式 cipher
+  选择等复杂优化；只做低风险设置（如隧道禁用压缩）和健壮性完善，性能
+  定位为可达性保底。2027-01-02 按 §10 实现固定最多 3 条 send 多 SSH
+  隧道（默认 `--ssh-carriers auto`），仍不改控制协议。
 - 通过 ControlMaster 给控制 SSH 动态加 `-L` 仍依赖端口转发且共享单条外层
   连接，生命周期更复杂，不作为主方案。
 
@@ -201,6 +208,8 @@ ssh -o BatchMode=yes \
 
 - 所有 `parallel` 条数据连接都连接同一个本地端口；OpenSSH 会为每条 TCP
   连接建立独立的转发通道，接收端 server 仍按原有 `parallel` 逻辑接受。
+  这是 `--ssh-carriers 1` 的单隧道兼容行为；多隧道见 §10（2027-01-02
+  已实现）。
 - 本地 socket 设置 `TCP_NODELAY`；不需要在 loopback 上启用 BBR，数据真正
   经过的 WAN/TCP 路径由 SSH 连接本身决定。
 - 隧道在发送阶段全程存活；正常完成、错误返回和提前取消时都必须 kill 并
@@ -624,3 +633,228 @@ direct QUIC 多连接（`--data-bind`/`--quic-connections`）、direct
   吞吐验证与 50GE 直连实机回归待执行。复查确认无阻塞性问题；额外承载
   启动采用 300 ms 稳定检查，窗口后承载退出不做运行时替换，数据连接失败
   后重跑同一命令按现有 `.part`/`.meta` 续传。
+
+## 10. qsync send：多 SSH 隧道支持（已实现，2027-01-02）
+
+- **状态**：方案记录、复查并实现（2027-01-02）。用户确认
+  `--ssh-carriers` 默认 `auto = min(3, parallel)`，主隧道启动失败重试
+  次数统一为 3 次；`receive` 抽取公共承载层后行为不变。`qsync send` 在
+  `--data-path ssh` 或 `auto` 的 SSH 回退路径使用固定最多 3 条独立
+  `ssh -N -L` 隧道，`--ssh-carriers 1` 保持单隧道兼容行为。
+- **目标**：让 SSH push 路径（`qsync send`）也能使用固定最多 3 条独立
+  `ssh -N -L` 数据隧道，把 `parallel` 条数据 TCP 流按 `i % N` 轮询分配到
+  多条隧道，缓解单个 `sshd-session` 单核瓶颈，同时保持协议、恢复语义和
+  直连优先策略不变。
+- **非目标**：QUIC/UDP 经 SSH 隧道、修改控制协议 v3、动态纳管/运行时
+  替换隧道、自动重连、运行时按吞吐增益增删隧道、新的传输协议或
+  `qsync-core` 数据面改造。
+
+### 10.1 方案结论与拆分原则
+
+**结论**：给 `send` 增加多 SSH 隧道是可行的，改动集中在 `crates/qsync`；
+不改 `qsync-core`、控制协议 v3、56 B 帧、BLAKE3、server、隐藏
+`sender --stdio`、checkpoint/meta 或续传语义。
+
+建议先做一次 `receive` 的**无行为变化小范围重构**，抽出 SSH 承载的公共
+进程/端点管理，再接 `send`；不建议一开始就把 `receive` 的多连接规划整体
+抽象成同时服务两个方向的通用框架。两端的关键差异：
+
+| 维度 | `qsync receive`（已有） | `qsync send`（本方案） |
+|---|---|---|
+| 方向与 SSH 参数 | `-R` 反向转发到本地 listener | `-L` 本地转发到远端 server 数据端口 |
+| 端口可知时机 | 本地 listener 先绑定，端口 L 在启动 SSH 前已知 | 远端数据端口 `ready.tcp_port` 在控制通道收到 `Ready` 后才知道 |
+| 主控制 SSH | 同时承载控制 stdio 和承载 1 的 `-R` | 运行 `server --stdio`，**不承载数据隧道**；N 条 `ssh -N -L` 都是在 `Ready` 后启动的独立隧道 |
+| 端点归属 | 接收端分配远端转发端口 Ri，通过重复 `--connect` 传给远端 sender | 发送端分配本地转发端口 Li，本端数据流直接连接 Li；不需要改远端命令或协议 |
+| `auto` 生命周期 | 可预先建立固定承载池，直连成功时不用隧道并在结束清理 | 直连成功后不启动任何隧道；仅在零条直连成功回退 SSH 时启动 N 条隧道 |
+
+因此共享层只覆盖“承载进程生命周期 + 端点连接管理”，`-R` 的远端端口规划、
+重复 `--connect` 参数与主控制 SSH 复用仍留在 `receive`；`-L` 的本地端口
+规划、`Ready.tcp_port` 衔接和延迟启动留在 `send`。
+
+### 10.2 CLI 与参数语义
+
+拟新增 `qsync send` 参数：
+
+```text
+--ssh-carriers auto|1|2|3
+```
+
+- 复用 `cli.rs` 已有的 `SshCarriers` 枚举和 `parse_ssh_carriers` 解析器，
+  固定上限仍为 3。
+- 显式 `N` 必须满足 `N <= --parallel`，否则返回参数错误（退出码 2）。
+  具体语义与 `receive` 对齐：`ssh` 与 `auto` 的 SSH 回退路径有效，`direct`
+  和 `socks5` 路径不创建隧道（有效承载数为 0）；`--protocol quic` 与
+  `--data-path ssh` 仍为参数错误，`auto` 选中 QUIC 时不回退隧道。
+- **默认值**：采用与 `receive` 对称的 `auto = min(3, parallel)`；`--parallel`
+  为 1 时仍只启动 1 条隧道，显式 `1` 保持单隧道兼容行为，显式 `2`/`3`
+  固定隧道数。
+- 对 `send`，`--ssh-carriers N` 表示启动 **N 条独立数据隧道进程**
+  `ssh -N -L`；控制 SSH（运行 `server --stdio`）不计入 N，也不承担数据
+  转发。`--ssh-carriers 1` 必须保持当前单隧道命令、行为、日志线索和清理
+  语义。
+- 适用于一次性 `server --stdio` 和 `--server-socket` 常驻 server 的 SSH
+  TCP 数据路径（持久 server 启动参数限制不变）；QUIC 仍不走 SSH。
+- `--parallel` 仍表示数据 TCP 流总数，不因承载数变化；`--connect-timeout`
+  仍控制单次直连/隧道本地连接尝试的超时；本地隧道端口使用 loopback
+  临时端口，不新增公开端口段参数。
+
+### 10.3 执行流程与边界
+
+1. 控制通道启动并收到 `Ready`，取得 `tcp_port`；完成 `Config` 握手。
+   若续传 bitmap 已完成、无需发送数据，则不启动任何数据隧道。
+2. `--data-path ssh`：启动 N 条独立
+   `ssh -N -L 127.0.0.1:Li:127.0.0.1:<ready.tcp_port>`（公共选项与 §5.1
+   一致：`BatchMode=yes`、`ServerAliveInterval=15`、
+   `ServerAliveCountMax=4`、`Compression=no`、
+   `ExitOnForwardFailure=yes`，Linux 设置 `PR_SET_PDEATHSIG`）。
+3. `--data-path auto`：先保持现有直连逻辑；直连成功不启动隧道进程；仅在
+   零条直连连接建立成功时启动 N 条隧道；部分直连连接成功后又失败时仍直接
+   报错，不混用直连和隧道。
+4. 隧道启动与降级：每条隧道使用互不重复的本地端口 Li；启动后做 300 ms
+   稳定检查，提前退出按端口/本地监听冲突处理，最多重试 3 次并更换新 Li；
+   额外隧道仍失败时降级到已建立隧道（至少保留主隧道；若主隧道也失败则
+   返回隧道错误）。降级只发生在尚未建立任何数据连接之前。
+5. **不使用探测连接判断就绪**：远端 server 按 `parallel` 接收真实数据
+   连接，额外探测连接会被当作数据连接。沿用现有 connect 阶段对本地转发
+   端口的短间隔 `ConnectionRefused` 重试，并检查隧道子进程是否提前退出；
+   每个真实连接成功即占用一条数据流。
+6. 把 `parallel` 条数据流按 `i % established_N` 轮询连接到各 Li 的本地
+   端口；每条流各自完成 token 校验、帧协议、ACK、checkpoint 和续传流程。
+   接收端仍只有一个数据监听端口，接受来自多条隧道的 TCP 连接，不改变
+   server 的 `parallel` 接收逻辑。
+7. 运行中边界与 `receive` 多承载一致：300 ms 检查只是启动探测，窗口之后
+   或传输过程中隧道退出时不做动态替换或重新分配流；对应数据连接失败并
+   返回错误，重跑同一命令按现有 `.part`/`.meta` 续传。部分流已建立后
+   不再降级重排，避免混合状态。
+8. 错误与清理：SSH 进程无法启动归为 `QsyncError::Ssh`（退出码 3），数据
+   连接/隧道退出归为 `QsyncError::DataConnection`（退出码 4），错误文本
+   保留 `SSH data tunnel` 和 `AllowTcpForwarding` 排查线索，并在日志中
+   记录承载序号、本地端口和失败原因。所有隧道由 RAII `Drop` 执行
+   kill + wait；正常完成、错误返回和提前取消都不能遗留 `ssh -N` 进程。
+
+### 10.4 共享重构与代码改动（已实现）
+
+已抽出公共模块 `crates/qsync/src/ssh_carriers.rs`（在 `main.rs` 注册）并
+接入 `send`：
+
+1. `crates/qsync/src/cli.rs`
+   - 复用 `SshCarriers`/`parse_ssh_carriers`，在 `SendArgs` 增加
+     `ssh_carriers`；
+   - 承载数校验/解析集中在 `ssh_carriers::resolve_ssh_carrier_count`
+     （显式 N 范围、`N <= parallel`），避免 `send`/`receive` 规则漂移。
+2. 新增 `crates/qsync/src/ssh_carriers.rs`
+   - 通用 `SshCarrier` 承载子进程结构（child、端点端口、`poll_exit`/
+     `wait_startup`、异常 `Drop` kill + wait、`PR_SET_PDEATHSIG`）；
+   - 统一 SSH 选项、启动 300 ms 稳定检查、失败最多 3 次重试、额外承载
+     失败降级、本地端口去重分配（`start_local_tunnels`）；
+   - 多端点轮询连接辅助：`connect_local_tunnel_streams`（本地 `-L` 隧道）
+     和 `connect_loopback_streams`（receive 的本地 `--connect` 端点）+
+     `TunnelConnectFailure`；
+   - 常量集中：`MAX_SSH_CARRIERS = 3`、`CARRIER_STARTUP_ATTEMPTS = 3`、
+     `CARRIER_STARTUP_GRACE = 300 ms`、`CARRIER_POLL_INTERVAL = 20 ms`、
+     `TUNNEL_CONNECT_RETRY = 50 ms`。
+3. `crates/qsync/src/ssh.rs`
+   - 保留 `tunnel_command`（本地 `-L`）、`reverse_carrier_command`
+     （反向 `-R`）等命令构造，复用同一组基础 SSH 选项；
+   - 移除旧的 `SshTunnel`，由共享 `SshCarrier` 替代；`--ssh-carriers 1`
+     的命令参数与旧单隧道一致。
+4. `crates/qsync/src/receive.rs`
+   - 用共享 `SshCarrier`、`CARRIER_STARTUP_ATTEMPTS`/
+     `CARRIER_STARTUP_GRACE` 和 `resolve_ssh_carrier_count` 替换
+     `ReverseCarrier`、`start_extra_carriers`、`wait_extra_carrier_startup`
+     等实现；
+   - 保留 `-R` 远端端口分配、重复 `--connect` 生成、主控制 SSH 承载 1、
+     `auto` 固定承载池和现有失败语义；
+   - 重构后现有 receive 单元/e2e 行为与错误文本保持不变并通过回归。
+5. `crates/qsync/src/client.rs`
+   - `connect_tcp_for_path`/`start_tunnel_and_connect` 从单个 `SshTunnel`
+     改为 `Vec<SshCarrier>` 承载池：`DataPath::Ssh` 启动 N 条，
+     `DataPath::Auto` 仅在回退时启动；保留直连、SOCKS5、QUIC 路径不变；
+   - `connect_local_tunnel_streams` 接收多个本地端点并按 `i % N` 轮询连接，
+     保留本地端口连接重试、隧道进程退出检测和 `TUNNEL_CONNECT_RETRY`；
+   - `connect_loopback_streams`/`TunnelConnectFailure` 迁入共享模块，保持
+     空端点返回 `QsyncError::Config`、已建立流计数和错误分类不变；
+   - `annotate_tunnel_error` 按承载池是否存在补充提示，确保错误码和现有
+     错误线索兼容；
+   - 本地端口分配使用已用端口集合去重，避免多条隧道并发启动时复用同一 `Li`。
+6. 不改动：`qsync-core`、`server.rs`、`session.rs` 控制协议、隐藏
+   `sender --stdio`、`receive` 的 CLI/协议语义、checkpoint/meta。
+
+### 10.5 实施步骤与验收
+
+**按两步实施（已完成）：**
+
+1. **第一步（准备重构）**：抽取 `ssh_carriers` 公共层并让 `receive` 接入；
+   保持行为、命令参数、错误文本和现有测试不变；运行
+   `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --
+   -D warnings`、`cargo test --workspace`（含 e2e）全部通过。
+2. **第二步（send 多隧道）**：实现 `SendArgs` 参数、多条 `ssh -N -L`
+   启动/降级/清理和流轮询分配；扩展 fake SSH e2e 与单元测试；同步文档并
+   跑全量检查。
+
+**验收条件：**
+
+- `--ssh-carriers 1` 保持现有单隧道行为，只启动 1 条数据隧道，不引入额外
+  SSH 进程。
+- 显式 `--ssh-carriers N`（2/3）和默认 `auto = min(3, parallel)` 在
+  `parallel >= N` 时启动 N 条独立隧道；`parallel` 条流按 `i % N` 轮询，
+  接收端仍只监听一个数据端口并完成同一 `.part`/`.meta` 流程。
+- 额外隧道启动失败降级到已建立隧道（至少保留主隧道），端口冲突更换新本地
+  端口重试；`N > parallel` 返回参数错误；`auto` 直连成功不启动任何隧道，
+  直连零成功回退时启动多隧道；部分直连成功后失败不混用隧道。
+- 错误/完成/取消路径无残留 `ssh -N` 进程；SSH 数据隧道错误提示保留
+  `SSH data tunnel`/`AllowTcpForwarding` 线索；kill -9 后重跑按
+  `.part`/`.meta` 续传。
+- 现有 `qsync send` 直连 TCP/QUIC、SOCKS5、`--data-path auto/direct/ssh`、
+  `qsync server --stdio`、常驻 server 和 `qsync receive` 全部回归通过；
+  真实 OpenSSH 多隧道传输、清理和 kill -9 续传通过（吞吐基准按目标网络
+  另测，不作为功能阻断）。
+- 已同步文档：`docs/ssh-data-channel.md`（实现记录与验证）、
+  `docs/user-guide.md`（参数与使用边界）、`docs/v0.1-implementation-spec.md`
+  （CLI/行为）、`docs/roadmap.md`、`docs/README.md` 和 `AGENTS.md` 的
+  SSH 边界说明。
+
+2027-01-02 实现验证：
+
+- 公共 `ssh_carriers` 抽取并接入 `receive`；现有 receive 单元/e2e 全部回归
+  通过，行为、命令参数和错误文本保持兼容。
+- `send` 已实现 `--ssh-carriers auto|1|2|3`（默认 `auto`）、N 条独立
+  `ssh -N -L`、本地端口去重、300 ms 启动检查、主/额外隧道统一最多 3 次
+  重试、额外隧道失败降级、`parallel` 条流 `i % N` 轮询和 RAII/
+  `PR_SET_PDEATHSIG` 清理。
+- fake SSH e2e 新增 8 项覆盖：单隧道兼容、3 承载 5 流 2/2/1 分布、主隧道
+  端口冲突重试、额外隧道端口冲突重试、额外隧道持续失败降级、N>parallel
+  参数错误、多隧道已有状态续传和 kill -9 续传；更新默认多隧道下的旧 send
+  e2e 断言。全量 `cargo test --workspace` 295 项（qsync e2e 76 项）通过，
+  `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --
+  -D warnings` 通过。
+- 真实 OpenSSH 多隧道传输、清理、kill -9 续传及 1 Gbps/多千兆吞吐实机
+  验证待执行（本次仅 fake SSH 自动化与单元测试）。
+
+### 10.6 复查结论与确认结果（2027-01-02）
+
+复查（2027-01-02）：
+
+- **无阻塞性功能问题**：`send` 的远端数据端口在 `Ready` 后才可知，因此
+  主控制 SSH 不应承担第一条 `-L` 承载；N 条独立 `ssh -N -L` 在
+  `Ready`/`Config` 后启动，所有隧道转发到同一远端 server 数据端口，
+  不需要修改协议、server 或隐藏 sender。
+- **共享边界合理**：先抽取承载进程/端点管理，再保留 `-R`/`-L` 各自规划；
+  不应把 `receive` 的预建固定池、远端端口规划和重复 `--connect` 强加到
+  `send`，也不应让 `send` 的延迟回退逻辑影响 `receive` 现状。
+- **已纳入方案的边界**：不使用探测连接；`auto` 直连成功后不启动隧道；
+  降级只发生在建立数据流前；窗口后或传输中隧道退出不动态替换/重排，重跑
+  续传；本地端口 Li 需去重并重试；错误线索和 RAII/PDEATHSIG 清理保持不
+  变；`--ssh-carriers 1` 保持单隧道兼容。
+- **用户确认并已实现的两项**：
+  1. `send --ssh-carriers` 默认值采用 `auto = min(3, parallel)`；
+  2. 主隧道与额外隧道启动失败重试次数统一为 3 次（共享
+     `CARRIER_STARTUP_ATTEMPTS`；仅失败路径变化）。
+- 已按 §10.5 两步实施并完成自动化验证；真实 OpenSSH 多隧道实机验证待执行。
+- **实现复查（2027-01-02）**：浅层复查 `send` 多隧道、公共
+  `ssh_carriers` 抽取和 `receive` 接入，未发现阻塞性问题；确认
+  `--ssh-carriers` 默认/显式校验与生效路径、`--ssh-carriers 1` 兼容、
+  `Ready`/`Config` 后启动、`auto` 仅回退时建隧道、本地端口去重、启动
+  最多 3 次尝试与额外隧道降级、`i % N` 流分配、错误线索和 RAII/
+  `PR_SET_PDEATHSIG` 清理均符合方案；已知边界仍为启动窗口后或传输中
+  隧道退出不动态替换/重排，重跑按 `.part`/`.meta` 续传。

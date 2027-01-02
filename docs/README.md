@@ -35,8 +35,11 @@ TCP 转发回退，控制协议不变；fake SSH e2e 通过；真实 OpenSSH 容
 10 GiB 传输通过）；2026-12-26 在 10GE 双机用接收端 iptables 完成端口段
 阻断/`auto` 回退/放行验证（物理硬件防火墙/云安全组未验证）。方案评审（2026-12-22）确定继续采用
 独立 `ssh -N -L` 隧道，不复用控制 SSH stdio、不需要新增 SSH 服务端端口，
-隧道禁用压缩，Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出的 `ssh -N`，
-不做多隧道优化。SOCKS5 TCP 数据通道实现完成（2026-12-15）：
+隧道禁用压缩，Linux 上用 `PR_SET_PDEATHSIG` 清理异常退出的 `ssh -N`；
+2027-01-02 实现 `qsync send` 固定最多 3 条独立 `ssh -N -L` 多隧道
+（`--ssh-carriers auto|1|2|3`，默认 `auto = min(3, parallel)`，按
+`i % N` 轮询数据流，额外隧道失败降级，主/额外隧道启动失败最多重试 3 次）。
+SOCKS5 TCP 数据通道实现完成（2026-12-15）：
 `--data-path socks5` + `--socks5`（可选认证），外部 SOCKS5 `CONNECT`、
 强制 TCP、控制协议不变；fake SOCKS5 e2e 通过；2026-12-26 用本机 OpenSSH
 `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输（162.7 MiB/s）和 kill -9
@@ -218,7 +221,9 @@ buffered 无可见退化。2026-12-25 C2 已产品化为显式
   v2/v3、传输映射、TLS、多连接阶段和验收标准。
 - [SSH 数据通道保底设计](ssh-data-channel.md)：SSH TCP 端口转发回退、
   `--data-path` 行为、隧道生命周期和验收条件；§9 为接收端发起 SSH 的
-  pull 型 `qsync receive` 设计与实现（2026-12-30）。
+  pull 型 `qsync receive` 设计与实现（2026-12-30）；§10 为 `qsync send`
+  多 SSH 隧道支持设计与实现（2027-01-02，`--ssh-carriers auto|1|2|3`，
+  默认最多 3 条独立 `ssh -N -L`，按 `i % N` 轮询数据流）。
 - [SOCKS5 TCP 数据通道设计与边界](socks5-data-path.md)：`--data-path socks5`
   行为、SOCKS5 握手、性能/安全边界和待验证项。
 - [常驻 server 设计与边界（TCP / QUIC）](persistent-server.md)：
@@ -272,9 +277,9 @@ buffered 无可见退化。2026-12-25 C2 已产品化为显式
 | M8 | QUIC 数据面评估（老内核 WAN 动机） | 完成 |
 | M9 | QUIC 数据面集成（老内核 WAN 条件化） | Q0-Q5 完成（T2 后 Q-G2 93.9%）；P4 多连接 D1/D2/D3 完成（D3 2026-12-14，默认 1 连接）；v0.2.0 已发布；v0.3.0 已发布（2026-12-14）；W1-0 完成（2026-12-14）；W1-1 完成（2026-12-15，W1-2 未达标，分配器替换方向停止）；P6（W2）完成并停止（2026-12-15，主门槛未通过，继续 quinn） |
 | v0.9.0 | 常驻 server、SSH/SOCKS5 数据通道、高 BDP TCP 调优、direct 写路径、提交流水线、bond 流均衡 | 发布（2026-12-25） |
-| SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退 | 实现完成（2026-12-15）；方案评审确定独立隧道（2026-12-22，不复用控制 SSH stdio，不新增 SSH 服务端端口，禁用隧道压缩，Linux `PR_SET_PDEATHSIG` 防遗留）；fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证通过（2026-12-22：显式隧道、auto 回退、SSH config 别名、ProxyJump、AllowTcpForwarding 禁用错误路径、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 在 10GE 双机用接收端 iptables 完成端口段阻断/`auto` 回退/放行验证（物理硬件防火墙/云安全组未验证） |
+| SSH 数据通道 | `--data-path auto\|direct\|ssh`，独立 `ssh -N -L` TCP 转发回退；2027-01-02 新增 send 固定最多 3 条独立 `ssh -N -L` 多隧道（`--ssh-carriers auto\|1\|2\|3`，默认 `auto = min(3, parallel)`，数据流按 `i % N` 轮询，额外隧道失败降级，主/额外隧道启动失败最多重试 3 次） | 实现完成（2026-12-15）；方案评审确定独立隧道（2026-12-22，不复用控制 SSH stdio，不新增 SSH 服务端端口，禁用隧道压缩，Linux `PR_SET_PDEATHSIG` 防遗留）；fake SSH e2e、真实 OpenSSH 容器和跨机 10GE 验证通过（2026-12-22：显式隧道、auto 回退、SSH config 别名、ProxyJump、AllowTcpForwarding 禁用错误路径、1 GiB kill -9 续传、10 GiB 传输）；2026-12-26 在 10GE 双机用接收端 iptables 完成端口段阻断/`auto` 回退/放行验证（物理硬件防火墙/云安全组未验证）；2027-01-02 完成 send 多隧道与公共 `ssh_carriers` 抽取，fake SSH e2e 新增 8 项，fmt/clippy/workspace 295 项测试（e2e 76 项）通过，真实 OpenSSH 多隧道实机验证待执行；见 [ssh-data-channel.md](ssh-data-channel.md) §10 |
 | SOCKS5 数据通道 | `--data-path socks5` + `--socks5`，外部 SOCKS5 TCP `CONNECT`（可选认证） | 实现完成（2026-12-15）；fake SOCKS5 e2e 通过；2026-12-26 用本机 OpenSSH `ssh -N -D` 真实 SOCKS5 代理完成 1 GiB 传输（162.7 MiB/s）和 kill -9 续传验证；认证/远端代理/异常/独立性能基准待执行 |
-| qsync receive（SSH pull） | 接收端发起 SSH，隐藏 `qsync sender --stdio`；默认 `ssh` 反向转发，新增 `direct`/`auto` 直连 TCP/QUIC、send 能力复用及固定最多 3 条反向 SSH 多承载 | 最小实现（2026-12-30）与真实 OpenSSH 容器验证通过；阶段 1（2027-01-02）新增 `--data-path`、`--protocol`、`--quic-*`、`--tcp-socket-buffer`、`--port-range`、`--data-bind`、`--data-host`；阶段 2（2027-01-02）新增 `--ssh-carriers auto\|1\|2\|3`（默认 `min(3, parallel)`）、独立 `ssh -N -R` 额外承载、失败降级/端口重试和重复 `--connect` 轮询流分配；fake SSH e2e 68 项、workspace 283 项测试通过，fmt/clippy 通过；50GE 与 1 Gbps/多千兆实机性能回归待执行；见 [ssh-data-channel.md](ssh-data-channel.md) §9 与 [receive-data-path-optimization.md](receive-data-path-optimization.md) |
+| qsync receive（SSH pull） | 接收端发起 SSH，隐藏 `qsync sender --stdio`；默认 `ssh` 反向转发，新增 `direct`/`auto` 直连 TCP/QUIC、send 能力复用及固定最多 3 条反向 SSH 多承载 | 最小实现（2026-12-30）与真实 OpenSSH 容器验证通过；阶段 1（2027-01-02）新增 `--data-path`、`--protocol`、`--quic-*`、`--tcp-socket-buffer`、`--port-range`、`--data-bind`、`--data-host`；阶段 2（2027-01-02）新增 `--ssh-carriers auto\|1\|2\|3`（默认 `min(3, parallel)`）、独立 `ssh -N -R` 额外承载、失败降级/端口重试和重复 `--connect` 轮询流分配；公共 `ssh_carriers` 抽取并接入 send；fake SSH e2e 76 项、workspace 295 项测试通过，fmt/clippy 通过；50GE 与 1 Gbps/多千兆实机性能回归待执行；见 [ssh-data-channel.md](ssh-data-channel.md) §9 与 [receive-data-path-optimization.md](receive-data-path-optimization.md) |
 | 带宽限制（`--bw-limit`） | 发送端共享节拍器聚合限速，覆盖 TCP/QUIC/SSH/SOCKS5/`auto`/常驻 send/receive | 实现完成（2027-01-01）并复查通过；fmt/clippy/workspace 245 项测试通过（覆盖 TCP/QUIC/SSH 隧道/SOCKS5/`receive` 转发/常驻 send/续传和 idle timeout）；见 [bandwidth-limit.md](bandwidth-limit.md) |
 | checkpoint/meta 持久化优化 | meta v2 快照 + 增量日志、周期压缩、v1 兼容迁移、提交触发宽限期 | 实现完成（2027-01-02）；fmt/clippy/workspace 260 项测试通过；50GE/LAN 性能回归与 NFS 实机烟测待执行；见 [checkpoint-meta-optimization.md](checkpoint-meta-optimization.md) |
 | 常驻 server（TCP/QUIC） | `server --control-socket/--start/--stop` + `send --server-socket`，Unix socket 串行会话，每会话独立数据面 endpoint | TCP：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 验证通过；QUIC/`both`：fake SSH e2e 与真实 OpenSSH 跨机 10 GiB 连续传输/busy/kill -9/stop 续传验证通过（2026-12-15），endpoint 开销已实测 |

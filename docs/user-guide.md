@@ -156,23 +156,39 @@ NAT 穿透，也不做反向连接；只允许 SSH 可通过时使用下一节�
 
 ```bash
 qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
+# 固定使用 2 条独立本地 SSH 隧道
+qsync send /data/source.bin node01:/data/dest.bin \
+  --data-path ssh --ssh-carriers 2
 ```
 
-- 隧道使用独立的 `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<ready.tcp_port>`
-  进程，复用与控制通道相同的 `--ssh`、目标名、现有 sshd 端口和 OpenSSH 配置，
-  不需要新增 SSH 服务端监听端口或额外防火墙规则；因此 `~/.ssh/config` 别名和
+- `--data-path ssh`（或 `auto` 回退）使用独立的
+  `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<ready.tcp_port>` 进程，复用与
+  控制通道相同的 `--ssh`、目标名、现有 sshd 端口和 OpenSSH 配置，不需要
+  新增 SSH 服务端监听端口或额外防火墙规则；因此 `~/.ssh/config` 别名和
   `ProxyJump` 跳板机都能工作。
 - 接收端 qsync 仍会打开原有数据监听端口，由接收端 sshd 在本机经
   `127.0.0.1:<ready.tcp_port>` 转发访问，发送端网络无需直连该数据端口。
 - 需要目标 sshd 允许端口转发（OpenSSH 默认 `AllowTcpForwarding yes`）；
   被禁用或隧道提前退出时会报数据连接错误并提示检查 `AllowTcpForwarding`。
-- 一个隧道进程承载全部 `--parallel` 条 TCP 连接，隧道内显式禁用压缩；
+- 默认 `--ssh-carriers auto` 按 `min(3, parallel)` 启动最多 3 条独立
+  `ssh -N -L` 隧道，`parallel` 条数据 TCP 流按 `i % N` 轮询分配到各隧道
+  （每个隧道都是独立 SSH 进程和 sshd 会话，仍只转发到同一远端数据端口）；
+  显式 `--ssh-carriers 1` 保持单隧道行为，显式 N 须 `N <= parallel`，否则
+  参数错误。`--data-path direct`/`socks5` 不启动隧道。
+- 单隧道时一个隧道进程承载全部 `--parallel` 条 TCP 连接；多隧道时不使用
+  额外探测连接，每个真实数据连接计入 `parallel`。隧道内显式禁用压缩；
   隧道模式只支持 TCP，`--protocol quic --data-path ssh` 是参数错误（退出码 2）。
   `auto` 探测并选择 QUIC 后也不会改走 TCP 隧道。
+- 隧道启动后做 300 ms 稳定检查，本地端口/隧道启动失败最多重试 3 次并更换
+  新本地端口；额外隧道仍失败时降级到已建立隧道（至少保留主隧道）。窗口
+  之后或传输中隧道退出不会动态替换或重排数据流，数据连接报错后重跑命令按
+  `.part`/`.meta` 续传。
 - 直连只有部分连接建立后失败时不会混用直连和隧道，直接报错；重跑命令按
-  `.part`/`.meta` 续传。直连成功时不会额外启动隧道进程。
-- 隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连，只作为可达性保底。
-  隧道内的 TCP 数据由 SSH 加密；直连 TCP 仍是明文，QUIC 仍使用 TLS。
+  `.part`/`.meta` 续传。`auto` 直连成功时不会额外启动隧道进程。
+- 单隧道吞吐受单个 SSH 连接及其 TCP 流限制，明显低于直连；默认最多 3 条
+  固定隧道可缓解单 `sshd` 单核瓶颈，但不能冲击 10GE/50GE 线速，只作为
+  可达性保底。隧道内的 TCP 数据由 SSH 加密；直连 TCP 仍是明文，QUIC 仍
+  使用 TLS。
 
 #### 3.5.1 接收端发起 SSH 拉取（`qsync receive`）
 
@@ -630,8 +646,8 @@ checkpoint 默认 16 MiB/100 ms。meta v2 的常规提交只追加本次 pending
 磁盘目标已实测无回退，见 [M9 Q5 报告](../experiments/reports/m9-q5.md)。
 
 `--data-path ssh` 和 `--data-path socks5` 是非直连可达性路径，不应作为
-高吞吐默认值：SSH 隧道受单个 SSH 连接和 SSH 加密吞吐限制；SOCKS5 受代理
-用户态转发和其出站 TCP 拥塞控制限制。使用 SOCKS5 时，发送端 `auto` 的 BBR
+高吞吐默认值：SSH 隧道受固定最多 3 条 SSH 连接/`sshd` 单核和 SSH 加密
+吞吐限制；SOCKS5 受代理用户态转发和其出站 TCP 拥塞控制限制。使用 SOCKS5 时，发送端 `auto` 的 BBR
 只作用于发送端到代理的 socket，WAN 段由代理出口决定；代理本机/出口的
 拥塞控制和缓冲需要单独验证。
 
@@ -766,6 +782,7 @@ qsync send <source> <user@host:path> [options]
 | `--encrypt off` | v0.1 仅支持 off | off |
 | `--protocol auto\|tcp\|quic` | 数据面传输；`auto` 按本机 BBR 和 QUIC 探测选择 | auto |
 | `--data-path auto\|direct\|ssh\|socks5` | 数据通道路径；`auto` 直连优先、零连接成功才回退 SSH TCP 隧道；`ssh` 强制隧道；`socks5` 强制外部 SOCKS5 TCP 代理；`ssh`/`socks5` 只支持 TCP | auto |
+| `--ssh-carriers auto\|1\|2\|3` | SSH 数据隧道数：`auto` 取 `min(3, parallel)`；显式 N 须 `N <= parallel`；仅 `--data-path ssh` 和 `auto` 回退生效，direct/socks5 不建隧道；`1` 保持单隧道 | auto |
 | `--socks5 HOST:PORT` | 外部 SOCKS5 代理地址；仅配合 `--data-path socks5`，IPv6 写成 `[addr]:port` | 无 |
 | `--socks5-user USER` | SOCKS5 用户名（RFC 1929）；与 `--socks5-password` 成对 | 无 |
 | `--socks5-password PASSWORD` | SOCKS5 密码（RFC 1929）；与 `--socks5-user` 成对 | 无 |
@@ -778,7 +795,10 @@ qsync send <source> <user@host:path> [options]
 `--protocol quic`（或 `auto` 最终选择 QUIC）不会回退到 SSH TCP 隧道。
 `--data-path socks5` 要求 `--socks5`，强制 TCP、不探测 QUIC；
 `--protocol quic --data-path socks5` 是参数错误；`--socks5` 相关参数只能
-与 `--data-path socks5` 一起使用。`--server-socket` 复用远端常驻 server，
+与 `--data-path socks5` 一起使用。`--ssh-carriers` 默认 `auto` 在
+`--data-path ssh`/`auto` 回退时按 `min(3, parallel)` 启动最多 3 条独立
+`ssh -N -L` 隧道，`parallel` 条流按 `i % N` 轮询；显式 `--ssh-carriers 1`
+保持单隧道行为，显式 N 须 `N <= parallel`。`--server-socket` 复用远端常驻 server，
 支持 `--protocol tcp|quic|auto`；非默认 server 侧参数（含
 `--quic-connections`、`--write-mode direct`）不能与它一起使用，实际传输以
 `ready` 中服务端提供的能力为准（见 3.7 节）。
@@ -899,7 +919,8 @@ endpoint 和证书都会重建并在会话结束后释放。
   SSH 下发并 pin）；`auto` 回退 TCP 时没有这层加密。
 - `--data-path ssh`（或 `auto` 回退到隧道）时，TCP 数据连接经 SSH `-L`
   转发，隧道内的数据由 SSH 加密；直连 TCP 仍是明文。SSH 隧道只支持 TCP，
-  吞吐受单个 SSH 连接限制。
+  默认 `--ssh-carriers auto` 使用最多 3 条固定隧道，吞吐受隧道数和单个
+  SSH 连接限制。
 - `--data-path socks5` 的数据连接经外部 SOCKS5 代理的 TCP `CONNECT`；SOCKS5
   不加密，发送端到代理的链路和文件内容为明文，代理不在本机时不要用于
   不可信网络。该模式只支持 TCP，不支持 QUIC/UDP。
@@ -927,8 +948,10 @@ endpoint 和证书都会重建并在会话结束后释放。
 - 不支持自动重连；断线后重跑同一命令续传。
 - 不支持 NAT 穿透或服务发现；仅 SSH 可达时 `qsync send` 使用
   `--data-path ssh` TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，
-  吞吐低于直连）；`qsync receive` 默认使用反向 SSH TCP 隧道，直连可达时可用
-  `--data-path direct|auto`。
+  吞吐低于直连；默认 `--ssh-carriers auto` 最多 3 条 `ssh -N -L` 隧道，
+  `--ssh-carriers 1` 保持单隧道；窗口后或传输中隧道退出不动态替换，重跑
+  按 `.part`/`.meta` 续传）；`qsync receive` 默认使用反向 SSH TCP 隧道，
+  直连可达时可用 `--data-path direct|auto`。
 - 接收端发起 SSH 拉取使用 `qsync receive`（见 3.5.1）：默认 `--data-path
   ssh` 使用 loopback + 反向 SSH TCP 隧道，要求源端 sshd 允许 remote
   forwarding 且源端安装包含隐藏 `sender --stdio` 的同版本 qsync；默认

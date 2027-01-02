@@ -65,7 +65,14 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   独立 `ssh -N -L` TCP 隧道，`direct` 只直连，`ssh` 强制隧道，`socks5`
   强制经外部 SOCKS5 TCP 代理（可选用户名/密码认证）；`ssh`/`socks5` 只支持
   TCP，`--protocol quic` 与二者组合为参数错误，QUIC 不经隧道或代理。
-  控制协议、帧格式和恢复语义不变。
+  控制协议、帧格式和恢复语义不变。固定最多 3 条 send 多 SSH 隧道已于
+  2027-01-02 实现：`--ssh-carriers auto|1|2|3`（默认
+  `auto = min(3, parallel)`，显式 N 须 `N <= parallel`，仅 ssh/auto 回退
+  生效，direct/socks5 不建隧道），收到 `Ready.tcp_port` 后启动 N 条独立
+  `ssh -N -L` 隧道，`parallel` 条流按 `i % N` 轮询；主/额外隧道启动失败
+  最多重试 3 次并更换本地端口，额外隧道仍失败降级，窗口后或传输中隧道
+  退出不做运行时替换/重连，重跑按 `.part`/`.meta` 续传；共享
+  `crates/qsync/src/ssh_carriers.rs` 承载进程/端点管理。
 - SSH pull 反向模式 `qsync receive`（2026-12-30 新增，2027-01-02 阶段 1）：
   接收端主动 SSH 到源端执行隐藏 `qsync sender --stdio`，控制仍走 SSH stdio，
   数据走独立帧；默认 `--data-path ssh` 经同一 SSH 的
@@ -232,9 +239,27 @@ SSH 数据通道保底完成（2026-12-15）：新增 `--data-path auto|direct|s
 10GE 收尾在接收端用 iptables 端口段验证阻断、`auto` 回退和放行通过
 （物理硬件防火墙或云安全组仍未验证）。
 方案评审（2026-12-22）确定继续采用独立 `ssh -N -L` 隧道，不复用控制 SSH
-stdio；隧道是可达性保底，不做多隧道或控制协议改造，仅禁用压缩、Linux 上
+stdio；隧道是可达性保底，不做控制协议改造，仅禁用压缩、Linux 上
 设置 `PR_SET_PDEATHSIG` 避免发送端异常退出遗留 `ssh -N` 等低风险完善。
 设计见 `docs/ssh-data-channel.md`。
+
+2027-01-02 实现 `qsync send` 固定最多 3 条独立 `ssh -N -L` 多隧道：
+`--ssh-carriers auto|1|2|3`（默认 `auto = min(3, parallel)`，显式 N 须
+`N <= parallel`；仅 ssh/auto 回退生效，direct/socks5 不建隧道）；收到
+`Ready.tcp_port` 后启动 N 条独立 `ssh -N -L` 隧道，`parallel` 条数据流
+按 `i % N` 轮询到不同本地端口，主控制 SSH 不承担数据隧道。先抽取
+`crates/qsync/src/ssh_carriers.rs` 公共层并让 `receive` 接入（行为不变），
+再由 send 使用；本地端口去重、300 ms 启动稳定检查、主/额外隧道启动失败
+最多重试 3 次（统一 `CARRIER_STARTUP_ATTEMPTS`）、额外隧道仍失败降级，
+复用 `Compression=no`、`ExitOnForwardFailure=yes`、Linux
+`PR_SET_PDEATHSIG` 和 RAII kill/wait；不做运行时隧道替换/重连，窗口后
+退出由重跑按 `.part`/`.meta` 续传。不改 `qsync-core`、控制协议 v3、帧、
+server、隐藏 sender 或续传语义；`--ssh-carriers 1` 保持单隧道兼容。
+fake SSH e2e 新增 8 项覆盖单隧道、3 承载 5 流 2/2/1 分布、主/额外隧道
+端口冲突重试、额外隧道持续失败降级、N>parallel 参数错误、已有状态续传
+和 kill -9 续传；fmt/clippy/workspace 295 项测试通过（e2e 76 项）。真实
+OpenSSH 多隧道传输/清理/续传与吞吐实机验证待执行。见
+`docs/ssh-data-channel.md` §10。
 
 SSH pull 反向接收 `qsync receive` 实现完成（2026-12-30）：接收端主动 SSH
 到源端执行隐藏 `qsync sender --stdio`，控制协议 v3 与 56 B 帧/checkpoint/
@@ -626,8 +651,11 @@ M4/M5 已知限制：
   通过）；2026-12-26 接收端 iptables 端口段与 `auto` 回退验证通过（物理
   硬件防火墙/云安全组未验证）。隧道只支持 TCP（`AllowTcpForwarding` 必须开启），复用现有 sshd
   端口、不新增 SSH 服务端端口，禁用压缩，Linux 上用 `PR_SET_PDEATHSIG`
-  清理异常退出的 `ssh -N`；吞吐低于直连，不做多隧道、UDP/QUIC 隧道、
-  stdio 复用、`--data-host` 或 NAT 打洞。
+  清理异常退出的 `ssh -N`；默认 `--ssh-carriers auto` 使用最多 3 条固定
+  `ssh -N -L` 多隧道（`--ssh-carriers 1` 保持单隧道；额外隧道失败降级，
+  主/额外启动失败最多重试 3 次；不做运行时替换/重连），吞吐低于直连；
+  不做 UDP/QUIC 隧道、stdio 复用、`--data-host` 或 NAT 打洞。真实 OpenSSH
+  多隧道实机验证待执行。
 - 自动回退只在零条直连 TCP 连接建立成功时触发；部分直连连接已建立后失败
   不会混用隧道，直接报错，重跑命令按 `.part`/`.meta` 续传。
 - `--data-path socks5` 已通过 fake SOCKS5 e2e 和 2026-12-26 10GE 收尾验证
@@ -772,7 +800,12 @@ python3 -I experiments/scripts/run_m3_resume.py \
   node-agent 内部协议。node-agent 只提供 SSH 入口，不自定义代理数据面。
   默认数据面直连 qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH
   TCP 端口转发，`--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，
-  均不改变控制协议、帧格式或恢复语义。
+  均不改变控制协议、帧格式或恢复语义。send SSH 多隧道由 `--ssh-carriers`
+  在启动时决定（上限 3、默认 `auto = min(3, parallel)`；显式 N 须
+  `N <= parallel`），在收到 `Ready.tcp_port` 后为 ssh/auto 回退启动 N 条
+  独立 `ssh -N -L`，`parallel` 条流按 `i % N` 轮询；不得为此修改
+  `qsync-core`、控制协议 v3、帧、server 或隐藏 sender，也不做运行时增删/
+  替换隧道；`--ssh-carriers 1` 保持单隧道兼容。
 - SSH pull 接收（`qsync receive`）复用控制协议 v3 和独立数据面：默认
   `--data-path ssh` 由接收端发起 SSH 并绑定 loopback listener，源端 sshd 以
   `-R` 反向转发 TCP；`direct`/`auto` 可配置接收端监听地址并使用现有

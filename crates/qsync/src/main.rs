@@ -8,6 +8,7 @@ mod server;
 mod session;
 mod socks;
 mod ssh;
+mod ssh_carriers;
 mod tcp;
 
 use clap::Parser;

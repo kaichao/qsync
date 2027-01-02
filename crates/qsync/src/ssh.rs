@@ -5,7 +5,7 @@
 //! shell-escaped arguments.
 
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use qsync_core::{QsyncError, Result};
@@ -202,68 +202,6 @@ pub fn allocate_local_port() -> Result<u16> {
         .map_err(|err| {
             QsyncError::DataConnection(format!("read local SSH data tunnel port: {err}"))
         })
-}
-
-/// Running `ssh -N -L` process. Dropping it kills and reaps the process so
-/// normal exits, errors and early cancellation leave no orphan tunnel.
-pub struct SshTunnel {
-    child: Child,
-    local_port: u16,
-    exited: bool,
-    exit_description: Option<String>,
-}
-
-impl SshTunnel {
-    pub fn spawn(ssh: &str, target: &str, remote_port: u16) -> Result<Self> {
-        let local_port = allocate_local_port()?;
-        let mut command = tunnel_command(ssh, target, local_port, remote_port);
-        configure_pdeathsig(&mut command);
-        let child = command
-            .spawn()
-            .map_err(|err| QsyncError::Ssh(format!("spawn {ssh} for SSH data tunnel: {err}")))?;
-        Ok(Self {
-            child,
-            local_port,
-            exited: false,
-            exit_description: None,
-        })
-    }
-
-    pub fn local_port(&self) -> u16 {
-        self.local_port
-    }
-
-    /// Check whether the tunnel process is still running. Returns the exit
-    /// description once the process has exited.
-    pub fn poll_exit(&mut self) -> Result<Option<String>> {
-        if self.exited {
-            return Ok(self.exit_description.clone());
-        }
-        match self.child.try_wait() {
-            Ok(None) => Ok(None),
-            Ok(Some(status)) => {
-                self.exited = true;
-                let description = format!(
-                    "SSH data tunnel exited with {status}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
-                );
-                self.exit_description = Some(description.clone());
-                Ok(Some(description))
-            }
-            Err(err) => Err(QsyncError::DataConnection(format!(
-                "check SSH data tunnel: {err}"
-            ))),
-        }
-    }
-}
-
-impl Drop for SshTunnel {
-    fn drop(&mut self) {
-        if !self.exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.exited = true;
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,18 +609,6 @@ mod tests {
     fn allocates_nonzero_tunnel_port() {
         let port = allocate_local_port().unwrap();
         assert_ne!(port, 0);
-    }
-
-    #[test]
-    fn tunnel_spawn_failure_is_ssh_error_with_context() {
-        let missing = "/nonexistent/qsync-ssh-for-test";
-        let err = match SshTunnel::spawn(missing, "host", 1234) {
-            Ok(_) => panic!("spawn unexpectedly succeeded"),
-            Err(err) => err,
-        };
-        assert_eq!(err.exit_code(), 3);
-        let text = err.to_string();
-        assert!(text.contains("SSH data tunnel"), "{text}");
     }
 
     #[test]

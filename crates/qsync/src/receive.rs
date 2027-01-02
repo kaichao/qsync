@@ -25,14 +25,13 @@ use crate::client::{Protocol, parse_port_range, parse_protocol, validate_quic_se
 use crate::server::{self, ReceiveOverrides};
 use crate::ssh::{
     RemoteSenderOptions, configure_pdeathsig, parse_destination, receive_auto_tunnel_command,
-    receive_direct_command, remote_sender_command, reverse_carrier_command, reverse_tunnel_command,
+    receive_direct_command, remote_sender_command, reverse_tunnel_command,
     reverse_tunnel_forward_spec_to,
 };
+use crate::ssh_carriers::{
+    CARRIER_STARTUP_ATTEMPTS, CARRIER_STARTUP_GRACE, SshCarrier, resolve_ssh_carrier_count,
+};
 
-const RECEIVE_FORWARD_ATTEMPTS: usize = 3;
-const MAX_SSH_CARRIERS: usize = 3;
-const EXTRA_CARRIER_STARTUP_GRACE: Duration = Duration::from_millis(300);
-const EXTRA_CARRIER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SSH_SUCCESS_TIMEOUT: Duration = Duration::from_secs(10);
 const SSH_ERROR_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_FORWARD_PORT_START: u64 = 20_000;
@@ -46,22 +45,6 @@ struct ReceivePlan {
     /// Effective reverse SSH data carriers; zero when the path is direct or
     /// QUIC-only.
     ssh_carriers: usize,
-}
-
-struct ReverseCarrier {
-    child: Child,
-    remote_port: u16,
-    exited: bool,
-}
-
-impl Drop for ReverseCarrier {
-    fn drop(&mut self) {
-        if !self.exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.exited = true;
-        }
-    }
 }
 
 pub fn run(args: ReceiveArgs) -> Result<()> {
@@ -112,14 +95,14 @@ pub fn run(args: ReceiveArgs) -> Result<()> {
         tracing::debug!(
             requested = plan.ssh_carriers,
             established = 1 + extra_carriers.len(),
-            remote_ports = ?extra_carriers.iter().map(|carrier| carrier.remote_port).collect::<Vec<_>>(),
+            remote_ports = ?extra_carriers.iter().map(|carrier| carrier.endpoint_port()).collect::<Vec<_>>(),
             "extra SSH reverse data carriers ready"
         );
     }
 
     let mut last_error: Option<QsyncError> = None;
     let mut last_forward_failed = false;
-    for attempt in 1..=RECEIVE_FORWARD_ATTEMPTS {
+    for attempt in 1..=CARRIER_STARTUP_ATTEMPTS {
         let remote_forward_port = if plan.tunnel_allowed {
             Some(pick_unique_remote_forward_port(
                 attempt as u32,
@@ -131,7 +114,8 @@ pub fn run(args: ReceiveArgs) -> Result<()> {
         let mut remote_forward_ports = Vec::new();
         if let Some(port) = remote_forward_port {
             remote_forward_ports.push(port);
-            remote_forward_ports.extend(extra_carriers.iter().map(|carrier| carrier.remote_port));
+            remote_forward_ports
+                .extend(extra_carriers.iter().map(|carrier| carrier.endpoint_port()));
             tracing::debug!(
                 attempt,
                 carriers = remote_forward_ports.len(),
@@ -259,7 +243,7 @@ pub fn run(args: ReceiveArgs) -> Result<()> {
                 let status = wait_child_status(&mut child, SSH_ERROR_TIMEOUT);
                 join_stderr(stderr_handle);
                 let forward_failed_now = forward_failed.load(Ordering::SeqCst);
-                let can_retry = attempt < RECEIVE_FORWARD_ATTEMPTS
+                let can_retry = attempt < CARRIER_STARTUP_ATTEMPTS
                     && !received_any
                     && forward_failed_now
                     && matches!(status, Some(status) if !status.success());
@@ -321,17 +305,7 @@ fn validate_args(args: &ReceiveArgs) -> Result<ReceivePlan> {
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
         )));
     }
-    let resolved_ssh_carriers = match args.ssh_carriers.fixed_count() {
-        Some(count) => {
-            if count > args.parallel {
-                return Err(QsyncError::Config(format!(
-                    "--ssh-carriers {count} requires --parallel >= {count}"
-                )));
-            }
-            count
-        }
-        None => args.parallel.min(MAX_SSH_CARRIERS),
-    };
+    let resolved_ssh_carriers = resolve_ssh_carrier_count(args.ssh_carriers, args.parallel)?;
     if let Some(chunk_size) = args.chunk_size {
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
             || chunk_size % CHUNK_SIZE_ALIGNMENT != 0
@@ -474,17 +448,20 @@ fn start_extra_carriers(
     local_port: u16,
     extra_count: usize,
     used_ports: &mut Vec<u16>,
-) -> Vec<ReverseCarrier> {
+) -> Vec<SshCarrier> {
     let mut carriers = Vec::with_capacity(extra_count);
     for slot in 0..extra_count {
         let mut started = None;
-        for attempt in 1..=RECEIVE_FORWARD_ATTEMPTS {
+        for attempt in 1..=CARRIER_STARTUP_ATTEMPTS {
             let remote_port = pick_unique_remote_forward_port(attempt as u32, used_ports);
             let spec = reverse_tunnel_forward_spec_to(local_host, remote_port, local_port);
-            let mut command = reverse_carrier_command(ssh, target, &spec);
-            configure_pdeathsig(&mut command);
-            let mut child = match command.spawn() {
-                Ok(child) => child,
+            let mut carrier = match SshCarrier::spawn_reverse_carrier(
+                ssh,
+                target,
+                &spec,
+                remote_port,
+            ) {
+                Ok(carrier) => carrier,
                 Err(err) => {
                     tracing::warn!(
                         carrier = slot + 2,
@@ -495,18 +472,12 @@ fn start_extra_carriers(
                     break;
                 }
             };
-            match wait_extra_carrier_startup(&mut child, EXTRA_CARRIER_STARTUP_GRACE) {
+            match carrier.wait_startup(CARRIER_STARTUP_GRACE) {
                 Ok(()) => {
-                    started = Some(ReverseCarrier {
-                        child,
-                        remote_port,
-                        exited: false,
-                    });
+                    started = Some(carrier);
                     break;
                 }
                 Err(reason) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     tracing::warn!(
                         carrier = slot + 2,
                         attempt,
@@ -530,25 +501,6 @@ fn start_extra_carriers(
         }
     }
     carriers
-}
-
-fn wait_extra_carrier_startup(
-    child: &mut Child,
-    grace: Duration,
-) -> std::result::Result<(), String> {
-    let deadline = Instant::now() + grace;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Err(format!("exited with {status}")),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Ok(());
-                }
-                thread::sleep(EXTRA_CARRIER_POLL_INTERVAL);
-            }
-            Err(err) => return Err(format!("check process: {err}")),
-        }
-    }
 }
 
 fn spawn_stderr_forwarder(
@@ -645,6 +597,7 @@ fn annotate_early_error(err: QsyncError, tunnel_enabled: bool) -> QsyncError {
 mod tests {
     use super::*;
     use crate::cli::Cli;
+    use crate::ssh_carriers::MAX_SSH_CARRIERS;
     use clap::Parser;
 
     fn parse_receive(extra: &[&str]) -> ReceiveArgs {

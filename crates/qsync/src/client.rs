@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::IsTerminal;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -29,8 +29,11 @@ use crate::quic;
 use crate::session::{ControlChannel, ControlTransport, StdioControlChannel};
 use crate::socks::{Socks5Auth, Socks5Proxy};
 use crate::ssh::{
-    RemoteServerOptions, RemoteSpec, SshTunnel, parse_destination, remote_attach_command,
-    remote_command,
+    RemoteServerOptions, RemoteSpec, parse_destination, remote_attach_command, remote_command,
+};
+use crate::ssh_carriers::{
+    SshCarrier, connect_local_tunnel_streams, connect_loopback_streams, resolve_ssh_carrier_count,
+    start_local_tunnels,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,10 +42,6 @@ const RESULT_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Minimum QUIC handshake RTT that selects QUIC in `auto` mode. Low-RTT
 /// paths stay on TCP; see docs/quic-data-plane.md §3.3.
 const AUTO_QUIC_RTT_THRESHOLD: Duration = Duration::from_millis(10);
-/// Startup attempts for `ssh -N -L`; a second attempt retries the tiny race
-/// where another process grabs the local tunnel port first.
-const TUNNEL_START_ATTEMPTS: usize = 2;
-const TUNNEL_CONNECT_RETRY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -786,52 +785,6 @@ fn parse_connect_addr(value: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
-fn connect_loopback_streams(
-    endpoints: &[SocketAddr],
-    count: usize,
-    timeout: Duration,
-) -> Result<Vec<TcpStream>> {
-    if endpoints.is_empty() {
-        return Err(QsyncError::Config(
-            "no SSH reverse tunnel endpoint available".into(),
-        ));
-    }
-    let mut streams = Vec::with_capacity(count);
-    for index in 0..count {
-        let address = endpoints[index % endpoints.len()];
-        let deadline = Instant::now() + timeout;
-        let stream = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(QsyncError::DataConnection(format!(
-                    "timed out connecting to receive data port at {address}; check AllowTcpForwarding on the source sshd"
-                )));
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(stream) => break stream,
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(QsyncError::DataConnection(format!(
-                            "timed out connecting to receive data port at {address}: {err}; check AllowTcpForwarding on the source sshd"
-                        )));
-                    }
-                    thread::sleep(remaining.min(TUNNEL_CONNECT_RETRY));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    return Err(QsyncError::DataConnection(format!(
-                        "connect receive data port at {address}: {err}"
-                    )));
-                }
-            }
-        };
-        stream.set_nodelay(true).ok();
-        streams.push(stream);
-    }
-    Ok(streams)
-}
-
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const MIB: f64 = 1024.0 * 1024.0;
@@ -1078,6 +1031,7 @@ fn validate_args(args: &SendArgs) -> Result<Protocol> {
             "parallel must be {MIN_PARALLEL}..={MAX_PARALLEL}"
         )));
     }
+    resolve_ssh_carrier_count(args.ssh_carriers, args.parallel)?;
     if let Some(chunk_size) = args.chunk_size {
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
             || chunk_size % CHUNK_SIZE_ALIGNMENT != 0
@@ -1450,19 +1404,13 @@ enum DirectConnectFailure {
     },
 }
 
-struct TunnelConnectFailure {
-    error: QsyncError,
-    established: usize,
-    tunnel_exited: bool,
-}
-
 fn connect_tcp_for_path(
     args: &SendArgs,
     remote: &RemoteSpec,
     port: u16,
     auto_bbr: bool,
     socks5: Option<&Socks5Config>,
-    tunnel: &mut Option<SshTunnel>,
+    tunnel: &mut Option<Vec<SshCarrier>>,
 ) -> Result<Vec<TcpStream>> {
     let streams = match args.data_path {
         DataPath::Direct => connect_streams(
@@ -1477,10 +1425,12 @@ fn connect_tcp_for_path(
             DirectConnectFailure::Partial { error, .. } => error,
         })?,
         DataPath::Ssh => {
+            let carrier_count = resolve_ssh_carrier_count(args.ssh_carriers, args.parallel)?;
             let (started, streams) = start_tunnel_and_connect(
                 &args.ssh,
                 &remote.ssh_target,
                 port,
+                carrier_count,
                 args.parallel,
                 args.connect_timeout,
             )?;
@@ -1513,10 +1463,12 @@ fn connect_tcp_for_path(
                     error = %direct_error,
                     "direct TCP data connection failed; falling back to SSH data tunnel"
                 );
+                let carrier_count = resolve_ssh_carrier_count(args.ssh_carriers, args.parallel)?;
                 match start_tunnel_and_connect(
                     &args.ssh,
                     &remote.ssh_target,
                     port,
+                    carrier_count,
                     args.parallel,
                     args.connect_timeout,
                 ) {
@@ -1544,131 +1496,22 @@ fn start_tunnel_and_connect(
     ssh: &str,
     target: &str,
     remote_port: u16,
-    count: usize,
+    carrier_count: usize,
+    stream_count: usize,
     timeout: Duration,
-) -> Result<(SshTunnel, Vec<TcpStream>)> {
-    for attempt in 1..=TUNNEL_START_ATTEMPTS {
-        let mut tunnel = SshTunnel::spawn(ssh, target, remote_port)?;
-        tracing::debug!(
-            attempt,
-            local_port = tunnel.local_port(),
-            remote_port,
-            "started SSH data tunnel"
-        );
-        match connect_tunnel_streams(&mut tunnel, count, timeout) {
-            Ok(streams) => return Ok((tunnel, streams)),
-            Err(failure) => {
-                if failure.established == 0
-                    && failure.tunnel_exited
-                    && attempt < TUNNEL_START_ATTEMPTS
-                {
-                    tracing::warn!(
-                        attempt,
-                        error = %failure.error,
-                        "SSH data tunnel exited during startup; retrying with a new local port"
-                    );
-                    continue;
-                }
-                return Err(failure.error);
-            }
+) -> Result<(Vec<SshCarrier>, Vec<TcpStream>)> {
+    let mut carriers = start_local_tunnels(ssh, target, remote_port, carrier_count)?;
+    match connect_local_tunnel_streams(&mut carriers, stream_count, timeout) {
+        Ok(streams) => Ok((carriers, streams)),
+        Err(failure) => {
+            tracing::debug!(
+                established = failure.established,
+                tunnel_exited = failure.tunnel_exited,
+                "SSH data tunnel stream connection failed"
+            );
+            Err(failure.error)
         }
     }
-    Err(QsyncError::DataConnection(
-        "SSH data tunnel failed to start".into(),
-    ))
-}
-
-fn connect_tunnel_streams(
-    tunnel: &mut SshTunnel,
-    count: usize,
-    timeout: Duration,
-) -> std::result::Result<Vec<TcpStream>, TunnelConnectFailure> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, tunnel.local_port()));
-    let mut streams = Vec::with_capacity(count);
-    for _ in 0..count {
-        let deadline = Instant::now() + timeout;
-        let stream = loop {
-            match tunnel.poll_exit() {
-                Ok(Some(description)) => {
-                    return Err(TunnelConnectFailure {
-                        error: QsyncError::DataConnection(description),
-                        established: streams.len(),
-                        tunnel_exited: true,
-                    });
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    return Err(TunnelConnectFailure {
-                        error: err,
-                        established: streams.len(),
-                        tunnel_exited: false,
-                    });
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                let error = QsyncError::DataConnection(format!(
-                    "timed out connecting to SSH data tunnel at {address}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
-                ));
-                return Err(TunnelConnectFailure {
-                    error,
-                    established: streams.len(),
-                    tunnel_exited: false,
-                });
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(stream) => break stream,
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        let error = QsyncError::DataConnection(format!(
-                            "timed out connecting to SSH data tunnel at {address}: {err}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
-                        ));
-                        return Err(TunnelConnectFailure {
-                            error,
-                            established: streams.len(),
-                            tunnel_exited: false,
-                        });
-                    }
-                    thread::sleep(remaining.min(TUNNEL_CONNECT_RETRY));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    match tunnel.poll_exit() {
-                        Ok(Some(description)) => {
-                            let error = QsyncError::DataConnection(format!(
-                                "{description}; connect {address}: {err}"
-                            ));
-                            return Err(TunnelConnectFailure {
-                                error,
-                                established: streams.len(),
-                                tunnel_exited: true,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(poll_err) => {
-                            return Err(TunnelConnectFailure {
-                                error: poll_err,
-                                established: streams.len(),
-                                tunnel_exited: false,
-                            });
-                        }
-                    }
-                    let error = QsyncError::DataConnection(format!(
-                        "connect SSH data tunnel at {address}: {err}; check SSH connectivity and AllowTcpForwarding on the remote sshd"
-                    ));
-                    return Err(TunnelConnectFailure {
-                        error,
-                        established: streams.len(),
-                        tunnel_exited: false,
-                    });
-                }
-            }
-        };
-        stream.set_nodelay(true).ok();
-        streams.push(stream);
-    }
-    Ok(streams)
 }
 
 fn connect_socks5_streams(
@@ -2068,6 +1911,65 @@ mod tests {
             server_transport_for(Protocol::Tcp, true, DataPath::Direct),
             ServerTransport::Tcp
         );
+    }
+
+    #[test]
+    fn send_ssh_carriers_validate_parallel() {
+        use clap::Parser;
+
+        let parse_send = |extra: &[&str]| {
+            let mut argv = vec!["qsync", "send", "source.bin", "host:/dest.bin"];
+            argv.extend_from_slice(extra);
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+            let crate::cli::Command::Send(args) = cli.command else {
+                panic!("expected send command");
+            };
+            args
+        };
+
+        let args = parse_send(&[]);
+        assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
+        assert_eq!(
+            resolve_ssh_carrier_count(args.ssh_carriers, args.parallel).unwrap(),
+            3
+        );
+
+        let args = parse_send(&["--ssh-carriers", "3", "--parallel", "3"]);
+        assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
+        assert_eq!(
+            resolve_ssh_carrier_count(args.ssh_carriers, args.parallel).unwrap(),
+            3
+        );
+
+        for extra in [
+            &["--ssh-carriers", "3", "--parallel", "2"][..],
+            &[
+                "--data-path",
+                "direct",
+                "--ssh-carriers",
+                "3",
+                "--parallel",
+                "2",
+            ][..],
+        ] {
+            let err = validate_args(&parse_send(extra)).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(
+                err.to_string()
+                    .contains("--ssh-carriers 3 requires --parallel >= 3"),
+                "{err}"
+            );
+        }
+
+        let args = parse_send(&[
+            "--data-path",
+            "direct",
+            "--ssh-carriers",
+            "2",
+            "--parallel",
+            "2",
+        ]);
+        assert_eq!(validate_args(&args).unwrap(), Protocol::Auto);
     }
 
     #[test]

@@ -175,6 +175,25 @@ if [ "$no_command" = "1" ]; then
         if [ -n "${{QSYNC_FAKE_SSH_TUNNEL_EXIT:-}}" ]; then
             exit "${{QSYNC_FAKE_SSH_TUNNEL_EXIT}}"
         fi
+        if [ -n "${{QSYNC_FAKE_SSH_FORWARD_FAIL_FILE:-}}" ]; then
+            count=0
+            if [ -f "$QSYNC_FAKE_SSH_FORWARD_FAIL_FILE" ]; then
+                count=$(cat "$QSYNC_FAKE_SSH_FORWARD_FAIL_FILE")
+            fi
+            count=$((count + 1))
+            printf '%s' "$count" > "$QSYNC_FAKE_SSH_FORWARD_FAIL_FILE"
+            fail=0
+            if [ -n "${{QSYNC_FAKE_SSH_FORWARD_FAIL_AT:-}}" ] && [ "$count" = "$QSYNC_FAKE_SSH_FORWARD_FAIL_AT" ]; then
+                fail=1
+            fi
+            if [ -n "${{QSYNC_FAKE_SSH_FORWARD_FAIL_FROM:-}}" ] && [ "$count" -ge "$QSYNC_FAKE_SSH_FORWARD_FAIL_FROM" ]; then
+                fail=1
+            fi
+            if [ "$fail" = "1" ]; then
+                printf 'Error: cannot bind local port for forwarding\n' >&2
+                exit 255
+            fi
+        fi
         exec python3 {forwarder} "$forward"
     fi
     if [ -n "$reverse" ]; then
@@ -564,6 +583,18 @@ fn send_command(
     fake_ssh: &Path,
     extra_args: &[&str],
 ) -> Command {
+    send_command_with_parallel(dir, source, destination, fake_ssh, 2, extra_args)
+}
+
+fn send_command_with_parallel(
+    dir: &Path,
+    source: &Path,
+    destination: &str,
+    fake_ssh: &Path,
+    parallel: usize,
+    extra_args: &[&str],
+) -> Command {
+    let parallel = parallel.to_string();
     let mut command = Command::new(env!("CARGO_BIN_EXE_qsync"));
     command.current_dir(dir).args([
         "send",
@@ -574,7 +605,7 @@ fn send_command(
         "--remote-bin",
         env!("CARGO_BIN_EXE_qsync"),
         "--parallel",
-        "2",
+        &parallel,
         "--chunk-size",
         "4MiB",
     ]);
@@ -706,6 +737,19 @@ fn carrier_forward_port(args: &str) -> u16 {
         .collect::<String>()
         .parse()
         .unwrap_or_else(|_| panic!("malformed -R port in carrier args: {args}"))
+}
+
+fn tunnel_local_port(args: &str) -> u16 {
+    let marker = " -L 127.0.0.1:";
+    let at = args
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing -L in tunnel args: {args}"));
+    args[at + marker.len()..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("malformed -L port in tunnel args: {args}"))
 }
 
 fn assert_logged_processes_exited(lines: &[(i32, String)]) {
@@ -1581,22 +1625,26 @@ fn real_binary_transfers_over_explicit_ssh_data_tunnel() {
     assert!(!stderr.contains("auto selected data transport"), "{stderr}");
 
     let lines = ssh_log_lines(&log);
-    assert_eq!(lines.len(), 2, "unexpected fake ssh log: {lines:?}");
+    assert_eq!(lines.len(), 3, "unexpected fake ssh log: {lines:?}");
     let control = lines
         .iter()
         .find(|(_, args)| !is_tunnel_invocation(args))
         .expect("missing control ssh invocation");
-    let tunnel = lines
+    let tunnels: Vec<_> = lines
         .iter()
-        .find(|(_, args)| is_tunnel_invocation(args))
-        .expect("missing tunnel ssh invocation");
+        .filter(|(_, args)| is_tunnel_invocation(args))
+        .collect();
+    assert_eq!(tunnels.len(), 2, "expected two tunnels: {lines:?}");
     assert!(control.1.contains("--transport tcp"), "{}", control.1);
-    assert!(
-        tunnel.1.contains("-o ExitOnForwardFailure=yes"),
-        "{}",
-        tunnel.1
-    );
-    assert!(tunnel.1.contains(" -- fake@127.0.0.1"), "{}", tunnel.1);
+    for (_, args) in &tunnels {
+        assert!(args.contains("-o ExitOnForwardFailure=yes"), "{args}");
+        assert!(args.contains(" -- fake@127.0.0.1"), "{args}");
+    }
+    let local_ports: Vec<u16> = tunnels
+        .iter()
+        .map(|(_, args)| tunnel_local_port(args))
+        .collect();
+    assert_ne!(local_ports[0], local_ports[1], "{local_ports:?}");
     assert_logged_processes_exited(&lines);
 
     fs::remove_dir_all(&dir).unwrap();
@@ -1682,13 +1730,13 @@ fn auto_data_path_falls_back_to_ssh_tunnel_when_direct_is_unreachable() {
     assert!(!sidecar(&dest, ".qsync.meta").exists());
 
     let lines = ssh_log_lines(&log);
-    assert_eq!(lines.len(), 2, "unexpected fake ssh log: {lines:?}");
+    assert_eq!(lines.len(), 3, "unexpected fake ssh log: {lines:?}");
     assert_eq!(
         lines
             .iter()
             .filter(|(_, args)| is_tunnel_invocation(args))
             .count(),
-        1
+        2
     );
     assert_logged_processes_exited(&lines);
 
@@ -1833,10 +1881,7 @@ fn ssh_data_path_reports_tunnel_exit_and_cleans_up() {
         .iter()
         .filter(|(_, args)| is_tunnel_invocation(args))
         .count();
-    assert!(
-        (1..=3).contains(&tunnel_count),
-        "unexpected tunnel attempts: {lines:?}"
-    );
+    assert_eq!(tunnel_count, 3, "unexpected tunnel attempts: {lines:?}");
     assert_logged_processes_exited(&lines);
 
     fs::remove_dir_all(&dir).unwrap();
@@ -1874,6 +1919,497 @@ fn ssh_data_path_reports_denied_forwarding() {
         "missing tunnel invocation: {lines:?}"
     );
     assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_ssh_carriers_one_keeps_single_tunnel() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "ssh", "--ssh-carriers", "1"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 2, "unexpected fake ssh log: {lines:?}");
+    let tunnels = lines
+        .iter()
+        .filter(|(_, args)| is_tunnel_invocation(args))
+        .collect::<Vec<_>>();
+    assert_eq!(tunnels.len(), 1, "{lines:?}");
+    assert!(tunnels[0].1.contains(" -N "), "{}", tunnels[0].1);
+    assert!(
+        tunnels[0].1.contains("-o ExitOnForwardFailure=yes"),
+        "{}",
+        tunnels[0].1
+    );
+    assert!(
+        tunnels[0].1.contains(" -- fake@127.0.0.1"),
+        "{}",
+        tunnels[0].1
+    );
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_ssh_carriers_auto_caps_at_three_and_round_robins_streams() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+    let accept_log = dir.join("accepts.log");
+
+    let output = send_command_with_parallel(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        5,
+        &["--data-path", "ssh"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .env("QSYNC_FAKE_SSH_ACCEPT_LOG", &accept_log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 4, "unexpected fake ssh log: {lines:?}");
+    let tunnels = lines
+        .iter()
+        .filter(|(_, args)| is_tunnel_invocation(args))
+        .collect::<Vec<_>>();
+    assert_eq!(tunnels.len(), 3, "expected three tunnels: {lines:?}");
+    for (_, args) in &tunnels {
+        assert!(args.contains(" -N "), "{args}");
+        assert!(args.contains("Compression=no"), "{args}");
+        assert!(args.contains("ExitOnForwardFailure=yes"), "{args}");
+    }
+    let local_ports: Vec<u16> = tunnels
+        .iter()
+        .map(|(_, args)| tunnel_local_port(args))
+        .collect();
+    let mut unique_ports = local_ports.clone();
+    unique_ports.sort_unstable();
+    unique_ports.dedup();
+    assert_eq!(unique_ports.len(), 3, "{local_ports:?}");
+
+    let mut accepts = HashMap::<u16, usize>::new();
+    for line in fs::read_to_string(&accept_log).unwrap().lines() {
+        *accepts.entry(line.parse::<u16>().unwrap()).or_default() += 1;
+    }
+    let mut counts: Vec<usize> = local_ports
+        .iter()
+        .map(|port| accepts.get(port).copied().unwrap_or(0))
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, vec![1, 2, 2], "{accepts:?} {local_ports:?}");
+    assert_eq!(accepts.values().sum::<usize>(), 5, "{accepts:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_extra_tunnel_failure_degrades_to_primary() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+    let accept_log = dir.join("accepts.log");
+    let fail_file = dir.join("forward-fail-count");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "ssh"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .env("QSYNC_FAKE_SSH_ACCEPT_LOG", &accept_log)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_FILE", &fail_file)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_FROM", "2")
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("continuing with established tunnels"),
+        "expected degradation warning, stderr={stderr}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 5, "unexpected fake ssh log: {lines:?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|(_, args)| is_tunnel_invocation(args))
+            .count(),
+        4,
+        "expected primary plus three extra attempts: {lines:?}"
+    );
+    let mut accepts = HashMap::<u16, usize>::new();
+    for line in fs::read_to_string(&accept_log).unwrap().lines() {
+        *accepts.entry(line.parse::<u16>().unwrap()).or_default() += 1;
+    }
+    assert_eq!(accepts.len(), 1, "{accepts:?}");
+    assert_eq!(accepts.values().next().copied(), Some(2), "{accepts:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_primary_tunnel_retries_local_port_conflict() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+    let accept_log = dir.join("accepts.log");
+    let fail_file = dir.join("forward-fail-count");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "ssh"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .env("QSYNC_FAKE_SSH_ACCEPT_LOG", &accept_log)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_FILE", &fail_file)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_AT", "1")
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("retrying with a new local port"),
+        "expected local port retry warning, stderr={stderr}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 4, "unexpected fake ssh log: {lines:?}");
+    let local_ports: Vec<u16> = lines
+        .iter()
+        .filter(|(_, args)| is_tunnel_invocation(args))
+        .map(|(_, args)| tunnel_local_port(args))
+        .collect();
+    assert_eq!(local_ports.len(), 3, "{lines:?}");
+    let mut unique_ports = local_ports.clone();
+    unique_ports.sort_unstable();
+    unique_ports.dedup();
+    assert_eq!(unique_ports.len(), 3, "{local_ports:?}");
+
+    let mut accepts = HashMap::<u16, usize>::new();
+    for line in fs::read_to_string(&accept_log).unwrap().lines() {
+        *accepts.entry(line.parse::<u16>().unwrap()).or_default() += 1;
+    }
+    assert_eq!(accepts.len(), 2, "{accepts:?}");
+    assert!(accepts.values().all(|count| *count == 1), "{accepts:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_extra_tunnel_retries_local_port_conflict() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+    let accept_log = dir.join("accepts.log");
+    let fail_file = dir.join("forward-fail-count");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "ssh"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .env("QSYNC_FAKE_SSH_ACCEPT_LOG", &accept_log)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_FILE", &fail_file)
+    .env("QSYNC_FAKE_SSH_FORWARD_FAIL_AT", "2")
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("retrying with a new local port"),
+        "expected local port retry warning, stderr={stderr}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&dest).unwrap());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 4, "unexpected fake ssh log: {lines:?}");
+    let local_ports: Vec<u16> = lines
+        .iter()
+        .filter(|(_, args)| is_tunnel_invocation(args))
+        .map(|(_, args)| tunnel_local_port(args))
+        .collect();
+    assert_eq!(local_ports.len(), 3, "{lines:?}");
+    let mut unique_ports = local_ports.clone();
+    unique_ports.sort_unstable();
+    unique_ports.dedup();
+    assert_eq!(unique_ports.len(), 3, "{local_ports:?}");
+
+    let mut accepts = HashMap::<u16, usize>::new();
+    for line in fs::read_to_string(&accept_log).unwrap().lines() {
+        *accepts.entry(line.parse::<u16>().unwrap()).or_default() += 1;
+    }
+    assert_eq!(accepts.len(), 2, "{accepts:?}");
+    assert!(accepts.values().all(|count| *count == 1), "{accepts:?}");
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_explicit_ssh_carriers_rejects_more_than_parallel() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 5 * 1024 * 1024 + 1234);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        &["--data-path", "ssh", "--ssh-carriers", "3"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("--ssh-carriers 3 requires --parallel >= 3"),
+        "stderr={stderr}"
+    );
+    assert!(!dest.exists());
+    assert!(
+        !log.exists(),
+        "SSH unexpectedly spawned: {:?}",
+        ssh_log_lines(&log)
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_multi_tunnel_resumes_from_existing_state() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    let chunk_size = 4 * 1024 * 1024;
+    let size = 9 * 1024 * 1024 + 1234;
+    write_pattern(&source, size);
+    let data = fs::read(&source).unwrap();
+    fs::write(sidecar(&dest, ".qsync.part"), &data).unwrap();
+    write_partial_meta(&source, &dest, chunk_size as u32, &[0, 1]);
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let output = send_command_with_parallel(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        3,
+        &["--data-path", "ssh", "--ssh-carriers", "3"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(stderr.contains("resumed"), "stderr={stderr}");
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+
+    let lines = ssh_log_lines(&log);
+    assert_eq!(lines.len(), 4, "unexpected fake ssh log: {lines:?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|(_, args)| is_tunnel_invocation(args))
+            .count(),
+        3,
+        "{lines:?}"
+    );
+    assert_logged_processes_exited(&lines);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn send_multi_tunnel_resumes_after_kill() {
+    let dir = temp_dir();
+    let source = dir.join("source.bin");
+    let dest = dir.join("dest.bin");
+    write_pattern(&source, 16 * 1024 * 1024);
+    let data = fs::read(&source).unwrap();
+    let fake_ssh = fake_ssh(&dir);
+    let log = dir.join("fake-ssh.log");
+
+    let mut command = send_command_with_parallel(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        3,
+        &[
+            "--data-path",
+            "ssh",
+            "--bw-limit",
+            "8m",
+            "--ssh-carriers",
+            "3",
+        ],
+    );
+    command
+        .env("QSYNC_FAKE_SSH_LOG", &log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+
+    let meta_path = sidecar(&dest, ".qsync.meta");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(bytes) = fs::read(&meta_path) {
+            if let Ok(decoded) = TransferMeta::decode_file(&bytes) {
+                if decoded.meta.completed_chunks() >= 1 {
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("send exited before the first checkpoint: {status}");
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for the first send checkpoint");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "killed send unexpectedly succeeded"
+    );
+    assert!(sidecar(&dest, ".qsync.part").exists());
+    assert!(!dest.exists());
+
+    let killed_lines = ssh_log_lines(&log);
+    assert_eq!(
+        killed_lines.len(),
+        4,
+        "unexpected fake ssh log: {killed_lines:?}"
+    );
+    wait_logged_processes_exited(&killed_lines);
+
+    let second_log = dir.join("fake-ssh-second.log");
+    let output = send_command_with_parallel(
+        &dir,
+        &source,
+        &format!("fake@127.0.0.1:{}", dest.display()),
+        &fake_ssh,
+        3,
+        &["--data-path", "ssh", "--ssh-carriers", "3"],
+    )
+    .env("QSYNC_FAKE_SSH_LOG", &second_log)
+    .output()
+    .unwrap();
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "resume failed: status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(stderr.contains("resumed"), "stderr={stderr}");
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(!sidecar(&dest, ".qsync.part").exists());
+    assert!(!sidecar(&dest, ".qsync.meta").exists());
+    let second_lines = ssh_log_lines(&second_log);
+    assert_eq!(
+        second_lines.len(),
+        4,
+        "unexpected fake ssh log: {second_lines:?}"
+    );
+    assert_logged_processes_exited(&second_lines);
 
     fs::remove_dir_all(&dir).unwrap();
 }

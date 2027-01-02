@@ -98,6 +98,10 @@ pub struct SendArgs {
     /// Data channel path: auto, direct, ssh or socks5.
     #[arg(long, value_enum, default_value = "auto")]
     pub data_path: DataPath,
+    /// Number of independent SSH data tunnels: auto (min(3, parallel)), 1, 2
+    /// or 3. Only used by --data-path ssh and the auto SSH fallback.
+    #[arg(long, default_value = "auto", value_parser = parse_ssh_carriers)]
+    pub ssh_carriers: SshCarriers,
     /// SOCKS5 proxy host:port for TCP data connections; requires
     /// --data-path socks5.
     #[arg(long)]
@@ -217,7 +221,7 @@ pub struct ReceiveArgs {
     pub verbose: bool,
 }
 
-/// Number of independent reverse SSH data carriers for `qsync receive`.
+/// Number of independent SSH data carriers for `qsync send` and `qsync receive`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SshCarriers {
     Auto,
@@ -962,6 +966,7 @@ mod tests {
         assert_eq!(send.idle_timeout, server.idle_timeout);
         assert_eq!(send.protocol, "auto");
         assert_eq!(send.data_path, DataPath::Auto);
+        assert_eq!(send.ssh_carriers, SshCarriers::Auto);
         assert_eq!(send.chunk_size, None);
         assert_eq!(send.inflight_chunks, None);
         assert_eq!(send.tcp_socket_buffer, None);
@@ -1001,6 +1006,43 @@ mod tests {
         assert_eq!(args.inflight_chunks, Some(4));
         assert_eq!(args.connect_timeout, Duration::from_secs(3));
         assert_eq!(args.idle_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn send_parses_ssh_carriers() {
+        for (value, expected) in [
+            ("auto", SshCarriers::Auto),
+            ("1", SshCarriers::One),
+            ("2", SshCarriers::Two),
+            ("3", SshCarriers::Three),
+        ] {
+            let cli = Cli::try_parse_from([
+                "qsync",
+                "send",
+                "source.bin",
+                "host:/dest.bin",
+                "--ssh-carriers",
+                value,
+            ])
+            .unwrap();
+            let Command::Send(args) = cli.command else {
+                panic!("expected send command");
+            };
+            assert_eq!(args.ssh_carriers, expected);
+        }
+        for value in ["0", "4", "2.0", "nope"] {
+            assert!(
+                Cli::try_parse_from([
+                    "qsync",
+                    "send",
+                    "source.bin",
+                    "host:/dest.bin",
+                    "--ssh-carriers",
+                    value,
+                ])
+                .is_err()
+            );
+        }
     }
 
     #[test]
