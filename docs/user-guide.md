@@ -70,9 +70,12 @@ install -m 0755 qsync /usr/local/bin/qsync
 ```
 
 发送端和接收端应使用相同版本。v0.9.0 的控制协议仍为 v3（与 v0.3.0 相同），
-帧格式和 `.meta` 布局未变；新增能力通过可选参数或默认行为提供，建议两端
-同时升级到同一版本，升级前停止旧传输。接收端无法写入 `/usr/local/bin` 时，
-把二进制放到用户目录，并通过 `--remote-bin` 指定绝对路径。
+帧格式未变；包含 checkpoint/meta 优化的版本将 `.meta` 升级为 v2（快照 +
+增量日志），旧版本 qsync 会以退出码 9 拒绝 v2，升级或降级前请停止旧传输并
+保持两端同版本；降级续传需 `--overwrite` 重新开始或继续使用支持 v2 的版本。
+协议和 `.meta` 布局细节见 [实现规格](v0.1-implementation-spec.md) §8.2。
+接收端无法写入 `/usr/local/bin` 时，把二进制放到用户目录，并通过
+`--remote-bin` 指定绝对路径。
 
 如果使用容器：
 
@@ -173,32 +176,73 @@ qsync send /data/source.bin node01:/data/dest.bin --data-path ssh
 
 #### 3.5.1 接收端发起 SSH 拉取（`qsync receive`）
 
-当只有接收端能 SSH 到源端、源端不能反向 SSH 到接收端时，可用 `qsync receive`：
+当只有接收端能 SSH 到源端时，可用 `qsync receive`：
 
 ```bash
+# 默认：SSH 反向 TCP 隧道（受限网络保底）
 qsync receive user@source:/data/source.bin /data/dest.bin \
   --remote-bin /usr/local/bin/qsync
+
+# 直连可达时：源端反向直连接收端（可复用 TCP/QUIC/50GE 参数）
+qsync receive user@source:/data/source.bin /data/dest.bin \
+  --remote-bin /usr/local/bin/qsync \
+  --data-path direct --protocol auto \
+  --data-bind 0.0.0.0 --data-host 192.0.2.10 --port-range 41000-41010
+
+# 直连优先，直连不可达时回退 SSH 反向隧道（默认按 parallel 选择最多 3 条承载）
+qsync receive user@source:/data/source.bin /data/dest.bin \
+  --remote-bin /usr/local/bin/qsync --data-path auto
+
+# 固定使用 2 条独立反向 SSH 承载（各占源端独立 sshd 进程）
+qsync receive user@source:/data/source.bin /data/dest.bin \
+  --remote-bin /usr/local/bin/qsync --data-path ssh --ssh-carriers 2
 ```
 
 - `qsync receive` 由接收端主动 SSH 到源端，运行隐藏的 `qsync sender --stdio`；
-  控制消息走 SSH stdio，数据仍走独立 TCP 帧，经同一 SSH 的 `-R` 反向端口
-  转发回接收端。源端不需要放行 qsync 数据端口，也不需要源端访问接收端。
+  控制消息走 SSH stdio，数据走独立帧协议。
+  - 默认 `--data-path ssh`：数据经 SSH 的 `-R 127.0.0.1:R:127.0.0.1:L`
+    反向转发 TCP，两端只监听 loopback；源端不需要放行 qsync 数据端口，
+    也不需要源端访问接收端。默认 `--ssh-carriers auto` 按 `min(3, parallel)`
+    启动固定数量的独立反向 SSH 承载：主 SSH 承载控制与承载 1，额外
+    `ssh -N -R` 承载各占源端独立 `sshd` 进程；`parallel` 条数据流按
+    `i % N` 轮询分配。显式 `--ssh-carriers 1` 保持单隧道行为；显式 N 必须
+    `N <= parallel`，否则参数错误。额外承载启动失败会降级到已建立承载
+    （至少保留主承载 1）。吞吐仍受 SSH 隧道及单 `sshd` 单核数量限制，
+    更高带宽使用 `direct`/`auto` 直连。
+  - `--data-path direct`：接收端按 `--data-bind`（默认双栈通配）和
+    `--port-range` 监听数据端口，源端 sender 反向直连接收端，支持 TCP/QUIC
+    并复用 `qsync send` 的 `flow_balance`、BBR、socket buffer、QUIC 多连接
+    等能力；SSH 命令不传 `-R`，不要求源端 sshd 允许 remote forwarding。
+    直连 TCP 为明文，QUIC 使用证书 pin；接收端需放行数据端口且源端可达
+    接收端地址。
+  - `--data-path auto`：按现有 `auto` 语义直连优先，零条直连连接成功才回退
+    SSH 反向 TCP 隧道；部分直连成功后失败不混用直连和隧道。直连地址由
+    `--data-host` 指定；未设置时源端 sender 取 `SSH_CONNECTION` 中可见的
+    接收端源地址（经 `ProxyJump` 时可能看到跳板地址，需显式 `--data-host`）。
+  - `--protocol quic` 只走直连，不支持 QUIC over SSH；`--protocol quic` 与
+    `--data-path ssh` 是参数错误（退出码 2）。
 - 前提：接收端能以密钥方式免密（`BatchMode=yes`）SSH 到源端，可使用
   `~/.ssh/config` 别名和 `ProxyJump`；源端安装包含隐藏 `sender --stdio`
-  的同版本 qsync（可用 `--remote-bin` 指定路径）；源端 sshd 允许 remote TCP
-  forwarding（`AllowTcpForwarding yes`/`remote`，若配置了 `PermitListen`
-  需允许 `127.0.0.1` 上的转发端口）。
-- 只支持 TCP；不支持 QUIC、SOCKS5、直连/自动回退、常驻 receive、自动重连、
-  `--blake3`。数据经 SSH 加密；吞吐与 `--data-path ssh` 同量级，受单条 SSH
-  连接限制，定位为可达性保底。
+  的同版本 qsync（可用 `--remote-bin` 指定路径）。默认 ssh/auto 回退要求
+  源端 sshd 允许 remote TCP forwarding（`AllowTcpForwarding yes`/`remote`，
+  若配置了 `PermitListen` 需允许 `127.0.0.1` 上的转发端口）。
 - 中断后重跑同一命令按本地 `.part`/`.meta` 续传；本地目标已存在默认拒绝，
-  加 `--overwrite` 才覆盖或重置本地残留。`--checkpoint-*`、`--idle-timeout`、
-  `--write-mode` 作用于本地接收端；`--parallel`、`--chunk-size`、
-  `--inflight-chunks`、`--memory-limit`、`--connect-timeout`、`--bw-limit`
-  作用于源端发送端（`--bw-limit` 由 `receive` 转发给源端 sender，需要源端
-  安装支持该参数的 qsync）。本地目标路径和覆盖标志始终以本地 `qsync receive`
-  参数为准，不使用源端 `FileInfo` 中的占位值。
-- 详见 [ssh-data-channel.md](ssh-data-channel.md) §9。
+  加 `--overwrite` 才覆盖或重置本地残留。`--checkpoint-*`、`--write-mode`、
+  `--data-path`、`--data-bind`、`--data-host`、`--port-range`、
+  `--ssh-carriers`、`--ssh`、`--remote-bin` 由本地接收端使用；`--parallel`、`--chunk-size`、
+  `--inflight-chunks`、`--memory-limit`、`--connect-timeout`、`--bw-limit`、
+  `--protocol`、`--quic-*`、`--tcp-socket-buffer` 透传给源端 sender（其中
+  `--tcp-socket-buffer` 和 `--quic-*` 同时作用于接收端；`--bw-limit` 需要
+  源端安装支持该参数的 qsync）。本地目标路径和覆盖标志始终以本地
+  `qsync receive` 参数为准，不使用源端 `FileInfo` 中的占位值。
+- 不支持 SOCKS5、常驻 receive、自动重连、`--blake3`；反向 SSH 多承载
+  固定上限 3 条（`--ssh-carriers auto|1|2|3`，默认 `auto = min(3, parallel)`，
+  `1` 保持单隧道），不做运行时增益扩容/弹性加流；超过约 2.5 Gbps 的
+  场景使用 `direct`/`auto` 直连数据面。额外承载启动采用 300 ms 稳定
+  检查；承载在启动窗口之后或传输中退出时不会动态替换，数据连接报错后
+  重跑同一命令按现有 `.part`/`.meta` 续传。
+- 详见 [ssh-data-channel.md](ssh-data-channel.md) §9 与
+  [receive-data-path-optimization.md](receive-data-path-optimization.md)。
 
 ### 3.6 SOCKS5 数据通道（外部代理）
 
@@ -443,8 +487,16 @@ qsync send /data/source.bin user@node01:/data/dest.bin \
 
 - 目标同目录会保留 `<dest>.qsync.part` 和 `<dest>.qsync.meta`。
 - 已提交的 chunk 会跳过；只重传未提交部分。
+- v2 `.meta` 是单文件：v2 快照 + append-only `QSNJ` 增量日志；常规 checkpoint
+  只追加本次提交的 chunk 哈希记录，日志累计超过阈值后才原子压缩为新的快照，
+  不产生额外 sidecar 文件。
+- 若崩溃留下未完成的日志尾部，续传会自动截断到最后一个有效记录；中间记录
+  损坏、校验失败或版本/序号冲突会报错（退出码 9）。确认旧状态可以放弃时，
+  加 `--overwrite` 重新开始。
+- 进行中的旧 v1 `.meta` 会在续传准备阶段原子迁移为 v2 并保留已完成进度；
+  已完成的 v1 直接按完成路径清理。旧版本 qsync 读到 v2 会报不兼容，
+  降级续传需 `--overwrite`。
 - `.meta` 不匹配源身份、文件大小、chunk 大小或校验失败时，默认报错。
-- 确认旧状态可以放弃时，加 `--overwrite` 重新开始。
 - 传输成功后 `.part` 和 `.meta` 会自动清理；不要手工删除正在续传的状态。
 
 源文件身份使用 size、mtime、inode 和 device 校验。传输过程中源文件被修改会
@@ -568,10 +620,14 @@ server 在启动时用 `server --start ... --write-mode direct` 固定，之后�
 1.8–2.1 倍且接收端 sys CPU 大幅下降；tmpfs 自动回退后与 buffered 持平。
 完整结果见 [50GE 报告](../experiments/reports/m9-hb-50ge.md) §7.19。
 
-checkpoint 默认 16 MiB/100 ms。更频繁的提交会缩短 `ACK_COMMIT` 等待；
-QUIC 多 stream 下如果间隔放大到秒级，接收端会等到 8 个 worker 同时空闲才
-提交，吞吐明显下降。TCP 和磁盘目标已实测无回退，见
-[M9 Q5 报告](../experiments/reports/m9-q5.md)。
+checkpoint 默认 16 MiB/100 ms。meta v2 的常规提交只追加本次 pending chunk
+的增量日志（`64 + 40 × N` 字节），不再重写完整 `.meta`，因此大文件和高带宽
+场景不再需要为了 meta 写放大而调大 checkpoint；`--checkpoint-bytes` 和
+`--checkpoint-interval` 仍决定 `.part` `fdatasync` 频率、`ACK_COMMIT` 等待
+和失败重传窗口。`idle_workers` 触发带 5 ms 连续空闲宽限期，chunk 间隙不会
+提前提交。更频繁的提交会缩短 `ACK_COMMIT` 等待；QUIC 多 stream 下如果间隔
+放大到秒级，接收端会等到 8 个 worker 同时空闲才提交，吞吐明显下降。TCP 和
+磁盘目标已实测无回退，见 [M9 Q5 报告](../experiments/reports/m9-q5.md)。
 
 `--data-path ssh` 和 `--data-path socks5` 是非直连可达性路径，不应作为
 高吞吐默认值：SSH 隧道受单个 SSH 连接和 SSH 加密吞吐限制；SOCKS5 受代理
@@ -766,17 +822,31 @@ qsync receive <user@host:/path/file> <local-dest> [options]
 | `--checkpoint-bytes SIZE` | 本地接收端 checkpoint 字节阈值 | 16 MiB |
 | `--checkpoint-interval DURATION` | 本地接收端 checkpoint 时间间隔 | 100 ms |
 | `--inflight-chunks N` | 源端每 worker 未 commit chunk 上限 | 2，1～8 |
-| `--connect-timeout DURATION` | 源端连接反向转发端口的超时 | 10 s |
-| `--idle-timeout DURATION` | 本地接收端无有效帧超时 | 60 s |
+| `--connect-timeout DURATION` | 源端连接反向转发端口/接收端直连地址的超时 | 10 s |
+| `--idle-timeout DURATION` | 本地接收端无有效帧超时；非默认值同时作为远端 sender QUIC 空闲超时 | 60 s |
 | `--bw-limit SIZE` | 源端发送端聚合数据速率上限（字节/秒），如 `100m`、`500k`；传给源端 sender | 未设置 |
 | `--write-mode buffered\|direct` | 本地接收端写路径 | buffered |
+| `--data-path ssh\|direct\|auto` | 数据路径：ssh（反向 SSH TCP，默认）、direct（源端直连接收端）、auto（直连优先，零直连成功回退 ssh） | ssh |
+| `--protocol auto\|tcp\|quic` | 数据面传输；QUIC 只走直连，与 ssh 路径互斥 | auto |
+| `--quic-connections N` | 直连 QUIC 连接数（本地接收端与源端共用） | 1，1～16；不超过 `--parallel` |
+| `--quic-udp-buffer SIZE` | QUIC UDP 缓冲总预算 | 64 MiB |
+| `--tcp-socket-buffer SIZE` | 接收端 listener 与源端数据 socket 的 TCP 缓冲请求 | 未设置，保持 OS 自动调优 |
+| `--port-range A-B` | 接收端 TCP/QUIC 数据端口范围 | 无（临时端口） |
+| `--data-bind ADDR` | direct/auto 接收端监听 IP；默认双栈通配；仅 direct/auto | 无 |
+| `--data-host HOST` | 通知源端直连的接收端地址；未设置时源端取 `SSH_CONNECTION`；仅 direct/auto | 无 |
+| `--ssh-carriers auto\|1\|2\|3` | 反向 SSH 数据承载数：auto 取 `min(3, parallel)`；显式 N 须 `N <= parallel`；仅 ssh/auto 生效，direct 不建反向承载 | auto |
 | `--ssh PATH` | SSH 可执行文件 | `ssh` |
 | `--remote-bin PATH` | 源端 qsync 路径 | `qsync` |
 | `--verbose` | 详细日志到 stderr（同时传给源端 sender） | false |
 
-`qsync receive` 只支持 SSH 反向 TCP 转发；`--protocol`、`--data-path`、
-`--socks5*`、`--quic-*`、`--server-socket`、`--port-range`、
-`--tcp-socket-buffer`、`--blake3` 均为不支持参数（退出码 2）。隐藏子命令
+`qsync receive` 默认 `--data-path ssh`，数据经 loopback + SSH 反向 TCP
+隧道并要求源端 sshd 允许 remote forwarding；默认 `--ssh-carriers auto`
+按 `min(3, parallel)` 启动固定数量的独立反向 SSH 承载，`--ssh-carriers 1`
+保持单隧道兼容行为。`--data-path direct|auto` 启用直连 TCP/QUIC，复用
+`qsync send` 的连接、BBR、`flow_balance`、socket buffer、QUIC 多连接和
+`--write-mode direct` 能力。`--data-bind`、`--data-host` 仅用于
+direct/auto；`--protocol quic` 与 `--data-path ssh` 互斥；`--socks5*`、
+`--server-socket`、`--blake3` 仍不支持（参数错误退出码 2）。隐藏子命令
 `qsync sender --stdio` 仅由 `qsync receive` 通过 SSH 启动，不面向用户。
 `--bw-limit` 的速率单位、边界和帧粒度与 `qsync send` 相同（见上文），
 在源端 sender 生效；低速设置需同时调大本端 `--idle-timeout`，并确保源端
@@ -855,12 +925,18 @@ endpoint 和证书都会重建并在会话结束后释放。
 - TCP 数据面不加密；`auto` 可能选择或回退到 TCP。需要强制加密时使用
   `--protocol quic`。
 - 不支持自动重连；断线后重跑同一命令续传。
-- 不支持 NAT 穿透、反向连接或服务发现；仅 SSH 可达时使用 `--data-path ssh`
-  TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，吞吐低于直连）。
-- 接收端发起 SSH 拉取使用 `qsync receive`（见 3.5.1），只支持 SSH 反向 TCP
-  转发，不支持 QUIC、SOCKS5、自动重连或常驻 receive，不提供 `--blake3`；
-  要求源端 sshd 允许 remote forwarding 且源端安装包含隐藏 `sender --stdio`
-  的同版本 qsync，吞吐与 SSH 隧道同量级。
+- 不支持 NAT 穿透或服务发现；仅 SSH 可达时 `qsync send` 使用
+  `--data-path ssh` TCP 转发（需要 `AllowTcpForwarding`，不支持 QUIC/UDP，
+  吞吐低于直连）；`qsync receive` 默认使用反向 SSH TCP 隧道，直连可达时可用
+  `--data-path direct|auto`。
+- 接收端发起 SSH 拉取使用 `qsync receive`（见 3.5.1）：默认 `--data-path
+  ssh` 使用 loopback + 反向 SSH TCP 隧道，要求源端 sshd 允许 remote
+  forwarding 且源端安装包含隐藏 `sender --stdio` 的同版本 qsync；默认
+  `--ssh-carriers auto` 使用 `min(3, parallel)` 条独立反向 SSH 承载
+  （`--ssh-carriers 1` 保持单隧道），最多 3 条，不做运行时增益扩容。
+  可选 `--data-path direct|auto` 直连 TCP/QUIC（直连 TCP 为明文，需接收端
+  放行端口且源端可达）。不支持 SOCKS5、自动重连或常驻 receive，不提供
+  `--blake3`。
 - 需要统一代理出口时使用 `--data-path socks5`（SOCKS5 TCP `CONNECT`，支持
   可选用户名/密码；不支持 `UDP ASSOCIATE`、QUIC/UDP；代理不加密，吞吐受
   代理实现和路径限制）。该路径已通过 fake SOCKS5 e2e 和 1 GiB 真实代理

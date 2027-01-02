@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 const MIN_INFLIGHT_CHUNKS: usize = 1;
 const MAX_INFLIGHT_CHUNKS: usize = 8;
@@ -129,7 +129,7 @@ pub struct SendArgs {
 }
 
 /// Parameters for `qsync receive`: pull one remote source file to a local
-/// destination over an SSH reverse TCP tunnel.
+/// destination over an SSH reverse tunnel or a direct reverse TCP/QUIC path.
 #[derive(Debug, clap::Args)]
 pub struct ReceiveArgs {
     /// Remote source: user@host:/path/file or user@[ipv6]:/path/file.
@@ -177,9 +177,86 @@ pub struct ReceiveArgs {
     /// with buffered fallback).
     #[arg(long, value_enum, default_value = "buffered")]
     pub write_mode: WriteMode,
+    /// Data channel path: ssh (reverse SSH tunnel, default), direct
+    /// (reverse TCP/QUIC connection from the source), or auto (direct first,
+    /// fall back to the reverse SSH tunnel when no direct connection works).
+    #[arg(long, value_enum, default_value = "ssh")]
+    pub data_path: ReceiveDataPath,
+    /// Data transport: auto, tcp or quic. QUIC is only available on direct
+    /// paths.
+    #[arg(long, default_value = "auto")]
+    pub protocol: String,
+    /// Independent QUIC connections, 1..=16; only used when QUIC is offered.
+    #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
+    pub quic_connections: usize,
+    /// Total QUIC UDP socket buffer budget, split across connections.
+    #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
+    pub quic_udp_buffer: u64,
+    /// Per-socket TCP send/receive buffer request for receive data sockets;
+    /// unset keeps OS auto-tuning.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub tcp_socket_buffer: Option<u64>,
+    /// Receiver data port range A-B for direct/auto paths (also used for
+    /// QUIC ports); keep unset for an ephemeral port.
+    #[arg(long)]
+    pub port_range: Option<String>,
+    /// Receiver bind address for direct/auto data listeners; unset binds
+    /// the wildcard dual-stack address. Not used with --data-path ssh.
+    #[arg(long)]
+    pub data_bind: Option<String>,
+    /// Receiver address advertised to the remote sender for direct/auto;
+    /// unset lets the remote sender use SSH_CONNECTION.
+    #[arg(long)]
+    pub data_host: Option<String>,
+    /// Reverse SSH data carriers: auto (min(3, parallel)), 1, 2 or 3.
+    /// Only used by --data-path ssh and the auto SSH fallback.
+    #[arg(long, default_value = "auto", value_parser = parse_ssh_carriers)]
+    pub ssh_carriers: SshCarriers,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
+}
+
+/// Number of independent reverse SSH data carriers for `qsync receive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshCarriers {
+    Auto,
+    One,
+    Two,
+    Three,
+}
+
+impl SshCarriers {
+    /// Returns the fixed carrier count, or None for automatic selection.
+    pub fn fixed_count(self) -> Option<usize> {
+        match self {
+            Self::Auto => None,
+            Self::One => Some(1),
+            Self::Two => Some(2),
+            Self::Three => Some(3),
+        }
+    }
+}
+
+/// Data path choices for `qsync receive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReceiveDataPath {
+    /// Reverse SSH tunnel carried by the control SSH connection.
+    Ssh,
+    /// Direct reverse connection from the source to the receiver.
+    Direct,
+    /// Try direct first, then fall back to the reverse SSH tunnel.
+    Auto,
+}
+
+impl ReceiveDataPath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Direct => "direct",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 /// Internal parameters for `qsync sender --stdio`, started by
@@ -192,9 +269,29 @@ pub struct SenderStdioArgs {
     /// Local source file on the source host.
     #[arg(long)]
     pub source: PathBuf,
-    /// Loopback address of the SSH reverse-forwarded data port.
+    /// Loopback endpoint of an SSH reverse-forwarded data port, used for
+    /// --data-path ssh and as the fallback for --data-path auto. Repeat for
+    /// multiple reverse SSH carriers.
+    #[arg(long, value_name = "HOST:PORT", action = ArgAction::Append)]
+    pub connect: Vec<String>,
+    /// Data channel path for this receive session.
+    #[arg(long, value_enum, default_value = "ssh")]
+    pub data_path: ReceiveDataPath,
+    /// Data transport: auto, tcp or quic.
+    #[arg(long, default_value = "auto")]
+    pub protocol: String,
+    /// Receiver address for direct connections; unset uses SSH_CONNECTION.
     #[arg(long)]
-    pub connect: String,
+    pub data_host: Option<String>,
+    /// Independent QUIC connections, 1..=16.
+    #[arg(long, default_value = "1", value_parser = parse_quic_connections)]
+    pub quic_connections: usize,
+    /// Total QUIC UDP socket buffer budget, split across connections.
+    #[arg(long, default_value = "64MiB", value_parser = parse_positive_size)]
+    pub quic_udp_buffer: u64,
+    /// Per-socket TCP send/receive buffer request for data sockets.
+    #[arg(long, value_parser = parse_positive_size)]
+    pub tcp_socket_buffer: Option<u64>,
     /// Number of data connections, 1..=32.
     #[arg(long, default_value_t = qsync_core::config::DEFAULT_PARALLEL)]
     pub parallel: usize,
@@ -211,9 +308,12 @@ pub struct SenderStdioArgs {
     /// 500k.
     #[arg(long, value_parser = parse_positive_size)]
     pub bw_limit: Option<u64>,
-    /// Timeout for data TCP connects to the reverse-forwarded port.
+    /// Timeout for data connects to the reverse-forwarded/direct receiver.
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
     pub connect_timeout: Duration,
+    /// QUIC connection idle timeout.
+    #[arg(long, default_value = "60s", value_parser = parse_duration)]
+    pub idle_timeout: Duration,
     /// Verbose logs to stderr.
     #[arg(long)]
     pub verbose: bool,
@@ -475,6 +575,18 @@ pub fn warn_bw_limit_idle(bw_limit: Option<u64>, idle_timeout: Duration) {
             interval_nanos as f64 / 1_000_000_000.0,
             idle_timeout
         );
+    }
+}
+
+fn parse_ssh_carriers(input: &str) -> std::result::Result<SshCarriers, String> {
+    match input.trim() {
+        "auto" => Ok(SshCarriers::Auto),
+        "1" => Ok(SshCarriers::One),
+        "2" => Ok(SshCarriers::Two),
+        "3" => Ok(SshCarriers::Three),
+        other => Err(format!(
+            "invalid SSH carrier count {other:?}; expected auto, 1, 2 or 3"
+        )),
     }
 }
 
@@ -1068,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn receive_defaults_and_rejects_unsupported_options() {
+    fn receive_defaults_and_parses_data_path_options() {
         let cli = Cli::try_parse_from([
             "qsync",
             "receive",
@@ -1087,21 +1199,54 @@ mod tests {
         assert_eq!(args.idle_timeout, Duration::from_secs(60));
         assert_eq!(args.connect_timeout, Duration::from_secs(10));
         assert_eq!(args.write_mode, WriteMode::Buffered);
+        assert_eq!(args.data_path, ReceiveDataPath::Ssh);
+        assert_eq!(args.protocol, "auto");
+        assert_eq!(args.quic_connections, 1);
+        assert_eq!(args.quic_udp_buffer, 64 * 1024 * 1024);
+        assert_eq!(args.tcp_socket_buffer, None);
+        assert_eq!(args.port_range, None);
+        assert_eq!(args.data_bind, None);
+        assert_eq!(args.data_host, None);
+        assert_eq!(args.ssh_carriers, SshCarriers::Auto);
         assert!(!args.overwrite);
         assert_eq!(args.ssh, "ssh");
         assert_eq!(args.remote_bin, "qsync");
 
-        assert!(
-            Cli::try_parse_from([
-                "qsync",
-                "receive",
-                "user@host:/tmp/src.bin",
-                "/tmp/dest.bin",
-                "--protocol",
-                "tcp",
-            ])
-            .is_err()
-        );
+        let cli = Cli::try_parse_from([
+            "qsync",
+            "receive",
+            "user@host:/tmp/src.bin",
+            "/tmp/dest.bin",
+            "--data-path",
+            "direct",
+            "--protocol",
+            "quic",
+            "--quic-connections",
+            "2",
+            "--quic-udp-buffer",
+            "32MiB",
+            "--tcp-socket-buffer",
+            "16MiB",
+            "--port-range",
+            "41000-41010",
+            "--data-bind",
+            "127.0.0.1",
+            "--data-host",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        let Command::Receive(args) = cli.command else {
+            panic!("expected receive command");
+        };
+        assert_eq!(args.data_path, ReceiveDataPath::Direct);
+        assert_eq!(args.protocol, "quic");
+        assert_eq!(args.quic_connections, 2);
+        assert_eq!(args.quic_udp_buffer, 32 * 1024 * 1024);
+        assert_eq!(args.tcp_socket_buffer, Some(16 * 1024 * 1024));
+        assert_eq!(args.port_range.as_deref(), Some("41000-41010"));
+        assert_eq!(args.data_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(args.data_host.as_deref(), Some("127.0.0.1"));
+
         assert!(
             Cli::try_parse_from([
                 "qsync",
@@ -1124,6 +1269,8 @@ mod tests {
             "/tmp/src.bin",
             "--connect",
             "127.0.0.1:41000",
+            "--connect",
+            "127.0.0.1:41001",
             "--parallel",
             "4",
             "--chunk-size",
@@ -1135,7 +1282,7 @@ mod tests {
         };
         assert!(args.stdio);
         assert_eq!(args.source, PathBuf::from("/tmp/src.bin"));
-        assert_eq!(args.connect, "127.0.0.1:41000");
+        assert_eq!(args.connect, vec!["127.0.0.1:41000", "127.0.0.1:41001"]);
         assert_eq!(args.parallel, 4);
         assert_eq!(args.chunk_size, Some(8 * 1024 * 1024));
     }

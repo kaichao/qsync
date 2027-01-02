@@ -1,6 +1,6 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::mem;
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -191,23 +191,62 @@ pub(crate) struct ReceiveOverrides {
     pub overwrite: bool,
 }
 
-/// Bind a loopback-only data listener for `qsync receive`. The remote sender
-/// reaches it through the SSH `-R` reverse forward, never directly.
-pub(crate) fn bind_receive_listener() -> Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", 0)).map_err(|err| {
-        QsyncError::DataConnection(format!("bind receive data listener on loopback: {err}"))
+/// Bind a receive data listener. `None` keeps the dual-stack wildcard
+/// behavior used by direct/auto receivers; an explicit address binds that
+/// IP (loopback for `--data-path ssh`). `--port-range` selects a port from
+/// the range instead of an ephemeral port.
+pub(crate) fn bind_receive_listener(
+    bind_addr: Option<IpAddr>,
+    port_range: Option<&str>,
+) -> Result<TcpListener> {
+    match bind_addr {
+        None => bind_listener(port_range),
+        Some(ip) => bind_listener_on(ip, port_range),
+    }
+}
+
+fn bind_listener_on(ip: IpAddr, port_range: Option<&str>) -> Result<TcpListener> {
+    let ports: Vec<u16> = match port_range {
+        Some(range) => {
+            let (start, end) = parse_port_range(range)?;
+            (start..=end).collect()
+        }
+        None => vec![0],
+    };
+    let mut last_error = None;
+    for &port in &ports {
+        match TcpListener::bind(SocketAddr::new(ip, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let detail = last_error
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "empty range".into());
+    Err(match port_range {
+        Some(range) => {
+            QsyncError::DataConnection(format!("no free port in range {range} on {ip}: {detail}"))
+        }
+        None => QsyncError::DataConnection(format!("bind receive data listener on {ip}: {detail}")),
     })
 }
 
-/// Run one receive session with a pre-bound loopback listener. Used by
-/// `qsync receive`; the control protocol and data path stay identical to the
-/// one-shot `qsync server --stdio` receiver.
+/// Pre-bound receive listener and optional QUIC bind address.
+pub(crate) struct ReceiveDataConfig {
+    pub listener: Option<TcpListener>,
+    pub quic_bind_addr: Option<IpAddr>,
+}
+
+/// Run one receive session with an optional pre-bound TCP listener and
+/// optional QUIC bind address. Used by `qsync receive`; the control protocol
+/// and data path stay identical to the one-shot `qsync server --stdio`
+/// receiver.
 pub(crate) fn run_receive_session<R, W>(
     args: &ServerArgs,
     input: R,
     output: &mut W,
     cancel: Arc<AtomicBool>,
-    listener: TcpListener,
+    data: ReceiveDataConfig,
     overrides: &ReceiveOverrides,
     received_any: Arc<AtomicBool>,
 ) -> Result<()>
@@ -215,32 +254,102 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
+    let ReceiveDataConfig {
+        listener,
+        quic_bind_addr,
+    } = data;
     let token = random_token()?;
-    let tcp_port = listener
-        .local_addr()
-        .map_err(|err| QsyncError::Ssh(format!("get receive listener address: {err}")))?
-        .port();
+    let want_quic = matches!(
+        args.transport,
+        ServerTransport::Quic | ServerTransport::Both
+    );
+    let quic = if want_quic {
+        let udp_buffer = qsync_core::resource::quic_udp_buffer_per_connection(
+            args.quic_udp_buffer,
+            args.quic_connections,
+        );
+        match QuicServer::bind_on(
+            quic_bind_addr,
+            args.port_range.as_deref(),
+            args.idle_timeout,
+            args.quic_connections,
+            udp_buffer,
+        ) {
+            Ok(server) => Some(server),
+            Err(err) if matches!(args.transport, ServerTransport::Both) => {
+                tracing::warn!(error = %err, "QUIC setup failed; serving TCP only");
+                None
+            }
+            Err(err) => {
+                send_error(output, &err);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    if listener.is_none() && quic.is_none() {
+        let err = QsyncError::Internal("no data transport available".into());
+        send_error(output, &err);
+        return Err(err);
+    }
+
+    let mut guard = TransportGuard {
+        quic: quic.as_ref(),
+        probe: None,
+    };
+    let tcp_port = match &listener {
+        Some(listener) => Some(
+            listener
+                .local_addr()
+                .map_err(|err| QsyncError::Ssh(format!("get receive listener address: {err}")))?
+                .port(),
+        ),
+        None => None,
+    };
+    let quic_info = quic.as_ref().map(|server| QuicInfo {
+        ports: server.ports(),
+        cert_hash: server.cert_hash_hex(),
+        connections: server.connections() as u8,
+    });
     let control = ControlReader::spawn_with_received(input, Arc::clone(&cancel), received_any)?;
     write_message(
         output,
         &ControlMessage::Ready {
             protocol: PROTOCOL_VERSION,
             token: hex::encode(token),
-            tcp_port: Some(tcp_port),
-            quic: None,
+            tcp_port,
+            quic: quic_info,
         },
     )
     .map_err(control_io)?;
-    tracing::debug!(port = tcp_port, "sent receive ready");
+    if let Some(port) = tcp_port {
+        tracing::debug!(port, "sent receive ready");
+    } else if let Some(server) = quic.as_ref() {
+        tracing::debug!(quic_ports = ?server.ports(), "sent receive ready");
+    }
+
+    if matches!(args.transport, ServerTransport::Both) {
+        if let Some(server) = quic.as_ref() {
+            match ProbeAccept::spawn(server, Arc::clone(&cancel)) {
+                Ok(probe) => guard.probe = Some(probe),
+                Err(err) => {
+                    send_error(output, &err);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     serve_after_ready_with_overrides(
         &control,
         output,
         token,
         ServeSession {
             args,
-            listener: Some(listener),
-            quic: None,
-            accept_rx: None,
+            listener,
+            quic: quic.as_ref(),
+            accept_rx: guard.probe.as_ref().map(ProbeAccept::receiver),
             overrides: Some(overrides),
         },
     )
@@ -925,8 +1034,8 @@ mod tests {
     }
 
     #[test]
-    fn receive_listener_binds_loopback_only() {
-        let listener = bind_receive_listener().unwrap();
+    fn receive_listener_binds_requested_address() {
+        let listener = bind_receive_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None).unwrap();
         let addr = listener.local_addr().unwrap();
         assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_ne!(addr.port(), 0);

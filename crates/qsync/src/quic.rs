@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,13 +125,25 @@ impl QuicServer {
         connections: usize,
         udp_buffer: u64,
     ) -> Result<Self> {
+        Self::bind_on(None, port_range, idle_timeout, connections, udp_buffer)
+    }
+
+    /// Bind `connections` UDP sockets on an optional explicit local address.
+    /// `None` keeps the existing wildcard dual-stack behavior.
+    pub fn bind_on(
+        bind_addr: Option<IpAddr>,
+        port_range: Option<&str>,
+        idle_timeout: Duration,
+        connections: usize,
+        udp_buffer: u64,
+    ) -> Result<Self> {
         if !(1..=MAX_QUIC_CONNECTIONS).contains(&connections) {
             return Err(QsyncError::Config(format!(
                 "--quic-connections must be 1..={MAX_QUIC_CONNECTIONS}"
             )));
         }
         let (cert_der, key_der, cert_hash) = generate_certificate()?;
-        let sockets = bind_udp_multi(port_range, connections, udp_buffer)?;
+        let sockets = bind_udp_multi_on(bind_addr, port_range, connections, udp_buffer)?;
         let pool = Arc::new(FramePool::new(FRAME_STORAGE_LEN, FRAME_POOL_CAP));
         let mut shards = Vec::with_capacity(connections);
         for (socket, port) in sockets {
@@ -854,7 +866,8 @@ fn client_endpoint(
 
 /// Bind `count` distinct UDP sockets. With a port range every socket comes
 /// from that range; without one each socket gets an ephemeral port.
-fn bind_udp_multi(
+fn bind_udp_multi_on(
+    bind_addr: Option<IpAddr>,
     port_range: Option<&str>,
     count: usize,
     buffer: u64,
@@ -875,6 +888,39 @@ fn bind_udp_multi(
         }
         None => vec![0; count],
     };
+
+    if let Some(ip) = bind_addr {
+        let mut sockets = Vec::with_capacity(count);
+        let mut last_error = None;
+        for &port in &ports {
+            if sockets.len() == count {
+                break;
+            }
+            match UdpSocket::bind(SocketAddr::new(ip, port)) {
+                Ok(socket) => {
+                    set_udp_buffers(&socket, buffer);
+                    let actual = socket
+                        .local_addr()
+                        .map_err(|err| data_error(format!("get UDP address: {err}")))?
+                        .port();
+                    sockets.push((socket, actual));
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if sockets.len() != count {
+            let detail = last_error
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "empty range".into());
+            return Err(match port_range {
+                Some(range) => data_error(format!(
+                    "could not bind {count} UDP ports in range {range} on {ip}: {detail}"
+                )),
+                None => data_error(format!("bind QUIC UDP sockets on {ip}: {detail}")),
+            });
+        }
+        return Ok(sockets);
+    }
 
     let mut sockets = Vec::with_capacity(count);
     let mut last_error = None;

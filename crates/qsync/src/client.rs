@@ -18,10 +18,13 @@ use qsync_core::protocol::control::{
     ControlMessage, PROTOCOL_VERSION, QuicInfo, TOKEN_BYTES, TRANSFER_ID_BYTES, Transport,
 };
 use qsync_core::resource::{MemoryBudget, quic_udp_buffer_per_connection};
+use qsync_core::transfer::DataStream;
 use qsync_core::transfer::sender::{Progress, SenderOptions, SenderStats, send, send_streams};
 use qsync_core::{QsyncError, Result};
 
-use crate::cli::{DataPath, SendArgs, SenderStdioArgs, ServerTransport, WriteMode, parse_size};
+use crate::cli::{
+    DataPath, ReceiveDataPath, SendArgs, SenderStdioArgs, ServerTransport, WriteMode, parse_size,
+};
 use crate::quic;
 use crate::session::{ControlChannel, ControlTransport, StdioControlChannel};
 use crate::socks::{Socks5Auth, Socks5Proxy};
@@ -42,10 +45,17 @@ const TUNNEL_START_ATTEMPTS: usize = 2;
 const TUNNEL_CONNECT_RETRY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protocol {
+pub(crate) enum Protocol {
     Tcp,
     Quic,
     Auto,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AutoSelectOptions {
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    quic_udp_buffer: u64,
 }
 
 struct ReadyInfo {
@@ -366,24 +376,142 @@ pub fn run(args: SendArgs) -> Result<()> {
 }
 
 /// Hidden remote sender side for `qsync receive`: control messages use
-/// stdin/stdout, data connections use the SSH reverse-forwarded loopback port.
+/// stdin/stdout, data connections use either the SSH reverse-forwarded
+/// loopback port, a direct connection back to the receiver, or auto fallback.
 pub fn run_sender_stdio(args: SenderStdioArgs) -> Result<()> {
     if !args.stdio {
         return Err(QsyncError::Config("qsync sender requires --stdio".into()));
     }
     validate_sender_stdio_args(&args)?;
-    let connect_addr = parse_connect_addr(&args.connect)?;
-    let mut channel = StdioControlChannel::spawn()?;
-    let ready = wait_ready(&mut channel)?;
-    if ready.tcp_port.is_none() {
-        return Err(QsyncError::Protocol(
-            "server did not offer tcp transport".into(),
+    let protocol = parse_protocol(&args.protocol)?;
+    let tunnel_addrs = args
+        .connect
+        .iter()
+        .map(|value| parse_connect_addr(value))
+        .collect::<Result<Vec<_>>>()?;
+    if args.data_path == ReceiveDataPath::Ssh && tunnel_addrs.is_empty() {
+        return Err(QsyncError::Config(
+            "--connect is required with --data-path ssh".into(),
         ));
     }
-    if ready.quic.is_some() {
-        return Err(QsyncError::Protocol(
-            "receive server unexpectedly offered quic transport".into(),
+    let direct_host = if args.data_path != ReceiveDataPath::Ssh {
+        resolve_direct_host(args.data_host.as_deref())?
+    } else {
+        None
+    };
+    if args.data_path == ReceiveDataPath::Direct && direct_host.is_none() {
+        return Err(QsyncError::Config(
+            "direct receive requires --data-host or SSH_CONNECTION to determine the receiver address"
+                .into(),
         ));
+    }
+    if args.data_path == ReceiveDataPath::Auto && direct_host.is_none() && tunnel_addrs.is_empty() {
+        return Err(QsyncError::Config(
+            "auto receive has neither a direct receiver address nor an SSH reverse tunnel endpoint"
+                .into(),
+        ));
+    }
+    let auto_bbr =
+        protocol == Protocol::Auto && args.data_path != ReceiveDataPath::Ssh && bbr_available();
+
+    let mut channel = StdioControlChannel::spawn()?;
+    let ready = wait_ready(&mut channel)?;
+    let tcp_port = ready.tcp_port;
+    let mut probed = None;
+    let transport = match args.data_path {
+        ReceiveDataPath::Ssh => {
+            if tcp_port.is_none() {
+                return Err(QsyncError::Protocol(
+                    "server did not offer tcp transport".into(),
+                ));
+            }
+            if ready.quic.is_some() {
+                return Err(QsyncError::Protocol(
+                    "receive server unexpectedly offered quic transport".into(),
+                ));
+            }
+            Transport::Tcp
+        }
+        ReceiveDataPath::Direct | ReceiveDataPath::Auto => match protocol {
+            Protocol::Tcp => {
+                if tcp_port.is_none() {
+                    return Err(QsyncError::Protocol(
+                        "server did not offer tcp transport".into(),
+                    ));
+                }
+                Transport::Tcp
+            }
+            Protocol::Quic => {
+                if ready.quic.is_none() {
+                    return Err(QsyncError::Protocol(
+                        "server did not offer quic transport".into(),
+                    ));
+                }
+                Transport::Quic
+            }
+            Protocol::Auto if auto_bbr => {
+                if tcp_port.is_none() {
+                    return Err(QsyncError::Protocol(
+                        "server did not offer tcp transport".into(),
+                    ));
+                }
+                Transport::Tcp
+            }
+            Protocol::Auto => match direct_host.as_deref() {
+                Some(host) => auto_select_with_options(
+                    host,
+                    AutoSelectOptions {
+                        connect_timeout: args.connect_timeout,
+                        idle_timeout: args.idle_timeout,
+                        quic_udp_buffer: args.quic_udp_buffer,
+                    },
+                    tcp_port,
+                    ready.quic.as_ref(),
+                    &mut probed,
+                )?,
+                None => {
+                    tracing::warn!("direct receive address unavailable; using SSH reverse tunnel");
+                    if tcp_port.is_none() {
+                        return Err(QsyncError::Protocol(
+                            "server did not offer tcp transport".into(),
+                        ));
+                    }
+                    Transport::Tcp
+                }
+            },
+        },
+    };
+    if protocol == Protocol::Quic && ready.quic.is_none() {
+        return Err(QsyncError::Protocol(
+            "server did not offer quic transport".into(),
+        ));
+    }
+    let memory_result = match transport {
+        Transport::Tcp => validate_memory_settings(
+            &args.memory_limit,
+            args.parallel,
+            ServerTransport::Tcp,
+            1,
+            args.quic_udp_buffer,
+        ),
+        Transport::Quic => {
+            let connections = ready
+                .quic
+                .as_ref()
+                .map(|info| info.connections as usize)
+                .unwrap_or(args.quic_connections);
+            validate_memory_settings(
+                &args.memory_limit,
+                args.parallel,
+                ServerTransport::Quic,
+                connections,
+                args.quic_udp_buffer,
+            )
+        }
+    };
+    if let Err(err) = memory_result {
+        send_control_error(&mut channel, &err);
+        return Err(err);
     }
 
     let metadata = match fs::metadata(&args.source) {
@@ -413,7 +541,7 @@ pub fn run_sender_stdio(args: SenderStdioArgs) -> Result<()> {
     let Some(plan) = sender_handshake(
         &mut channel,
         SenderHandshakeInput {
-            transport: Transport::Tcp,
+            transport,
             dest_path: "qsync-receive",
             overwrite: false,
             file_size,
@@ -445,13 +573,60 @@ pub fn run_sender_stdio(args: SenderStdioArgs) -> Result<()> {
         blake3: false,
         bw_limit: args.bw_limit,
     };
-    let send_result = connect_loopback_streams(connect_addr, args.parallel, args.connect_timeout)
-        .and_then(|streams| send(options, streams));
+    let mut session = probed;
+    let send_result = match transport {
+        Transport::Tcp => {
+            let port = match tcp_port {
+                Some(port) => port,
+                None => {
+                    let _ = stop_tx.send(());
+                    let _ = progress_thread.join();
+                    return Err(QsyncError::Protocol(
+                        "server did not offer a tcp port".into(),
+                    ));
+                }
+            };
+            match connect_sender_stdio_tcp(
+                &args,
+                auto_bbr,
+                port,
+                direct_host.as_deref(),
+                &tunnel_addrs,
+            ) {
+                Ok(streams) => {
+                    for stream in &streams {
+                        crate::tcp::apply_socket_buffer(stream, args.tcp_socket_buffer, "sender");
+                    }
+                    send(options, streams)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Transport::Quic => match direct_host.as_deref() {
+            Some(host) => match connect_quic_streams(
+                host,
+                ready.quic.as_ref(),
+                &mut session,
+                args.parallel,
+                args.connect_timeout,
+                args.idle_timeout,
+                args.quic_udp_buffer,
+            ) {
+                Ok(streams) => send_streams(options, streams),
+                Err(err) => Err(err),
+            },
+            None => Err(QsyncError::Config(
+                "quic receive requires --data-host or SSH_CONNECTION to determine the receiver address"
+                    .into(),
+            )),
+        },
+    };
     let _ = stop_tx.send(());
     let _ = progress_thread.join();
     let stats = send_result?;
     channel.send(&ControlMessage::Finish)?;
     finish_result(&mut channel)?;
+    drop(session);
     eprintln!(
         "qsync: sent {} bytes in {:.3}s ({:.1} MiB/s), {} chunks, {} resumed",
         stats.bytes_sent,
@@ -490,9 +665,113 @@ fn validate_sender_stdio_args(args: &SenderStdioArgs) -> Result<()> {
             )));
         }
     }
+    let protocol = parse_protocol(&args.protocol)?;
+    if args.data_path == ReceiveDataPath::Ssh && protocol == Protocol::Quic {
+        return Err(QsyncError::Config(
+            "--protocol quic cannot be used with --data-path ssh; SSH forwarding supports TCP only"
+                .into(),
+        ));
+    }
+    if args.data_path != ReceiveDataPath::Ssh && protocol != Protocol::Tcp {
+        validate_quic_settings(args.parallel, args.quic_connections, None)?;
+    }
+    if let Some(host) = args.data_host.as_deref() {
+        if host.trim().is_empty() {
+            return Err(QsyncError::Config("--data-host must not be empty".into()));
+        }
+    }
     let memory_limit = parse_memory_limit(&args.memory_limit)?;
     let _ = MemoryBudget::detect_with_extra(memory_limit, args.parallel, 0)?;
     Ok(())
+}
+
+fn parse_ssh_connection_host(value: &str) -> Option<String> {
+    let first = value.split_whitespace().next()?;
+    let host = first.trim_matches(|ch| ch == '[' || ch == ']');
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn resolve_direct_host(explicit: Option<&str>) -> Result<Option<String>> {
+    if let Some(host) = explicit {
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(QsyncError::Config("--data-host must not be empty".into()));
+        }
+        return Ok(Some(host.to_string()));
+    }
+    Ok(std::env::var("SSH_CONNECTION")
+        .ok()
+        .and_then(|value| parse_ssh_connection_host(&value)))
+}
+
+fn connect_sender_stdio_tcp(
+    args: &SenderStdioArgs,
+    auto_bbr: bool,
+    port: u16,
+    direct_host: Option<&str>,
+    tunnel_addrs: &[SocketAddr],
+) -> Result<Vec<TcpStream>> {
+    match args.data_path {
+        ReceiveDataPath::Ssh => {
+            if tunnel_addrs.is_empty() {
+                return Err(QsyncError::Config(
+                    "--connect is required with --data-path ssh".into(),
+                ));
+            }
+            connect_loopback_streams(tunnel_addrs, args.parallel, args.connect_timeout)
+        }
+        ReceiveDataPath::Direct => {
+            let host = direct_host.ok_or_else(|| {
+                QsyncError::Config(
+                    "direct receive requires --data-host or SSH_CONNECTION to determine the receiver address"
+                        .into(),
+                )
+            })?;
+            connect_streams(host, port, args.parallel, args.connect_timeout, auto_bbr).map_err(
+                |failure| match failure {
+                    DirectConnectFailure::NoneEstablished(error) => error,
+                    DirectConnectFailure::Partial { error, .. } => error,
+                },
+            )
+        }
+        ReceiveDataPath::Auto => match direct_host {
+            Some(host) => {
+                match connect_streams(host, port, args.parallel, args.connect_timeout, auto_bbr) {
+                    Ok(streams) => Ok(streams),
+                    Err(DirectConnectFailure::NoneEstablished(direct_error)) => {
+                        if tunnel_addrs.is_empty() {
+                            return Err(direct_error);
+                        }
+                        tracing::warn!(
+                            error = %direct_error,
+                            "direct TCP data connection failed; falling back to SSH reverse tunnel"
+                        );
+                        connect_loopback_streams(tunnel_addrs, args.parallel, args.connect_timeout)
+                            .map_err(|tunnel_error| {
+                                tunnel_fallback_error(direct_error, tunnel_error)
+                            })
+                    }
+                    Err(DirectConnectFailure::Partial { established, error }) => {
+                        Err(partial_direct_error(established, args.parallel, error))
+                    }
+                }
+            }
+            None => {
+                if tunnel_addrs.is_empty() {
+                    return Err(QsyncError::Config(
+                        "auto receive has neither a direct receiver address nor an SSH reverse tunnel endpoint"
+                            .into(),
+                    ));
+                }
+                tracing::warn!("direct receive address unavailable; using SSH reverse tunnel");
+                connect_loopback_streams(tunnel_addrs, args.parallel, args.connect_timeout)
+            }
+        },
+    }
 }
 
 fn parse_connect_addr(value: &str) -> Result<SocketAddr> {
@@ -508,12 +787,18 @@ fn parse_connect_addr(value: &str) -> Result<SocketAddr> {
 }
 
 fn connect_loopback_streams(
-    address: SocketAddr,
+    endpoints: &[SocketAddr],
     count: usize,
     timeout: Duration,
 ) -> Result<Vec<TcpStream>> {
+    if endpoints.is_empty() {
+        return Err(QsyncError::Config(
+            "no SSH reverse tunnel endpoint available".into(),
+        ));
+    }
     let mut streams = Vec::with_capacity(count);
-    for _ in 0..count {
+    for index in 0..count {
+        let address = endpoints[index % endpoints.len()];
         let deadline = Instant::now() + timeout;
         let stream = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -675,37 +960,57 @@ fn send_quic(
     session: &mut Option<quic::QuicSession>,
     options: SenderOptions,
 ) -> Result<SenderStats> {
+    let streams = connect_quic_streams(
+        &remote.connect_host,
+        quic_info,
+        session,
+        args.parallel,
+        args.connect_timeout,
+        args.idle_timeout,
+        args.quic_udp_buffer,
+    )?;
+    send_streams(options, streams)
+}
+
+fn connect_quic_streams(
+    host: &str,
+    quic_info: Option<&QuicInfo>,
+    session: &mut Option<quic::QuicSession>,
+    parallel: usize,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    quic_udp_buffer: u64,
+) -> Result<Vec<DataStream>> {
     let info = quic_info.ok_or_else(|| QsyncError::Protocol("server did not offer quic".into()))?;
     let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
-    let udp_buffer =
-        quic_udp_buffer_per_connection(args.quic_udp_buffer, info.connections as usize);
+    let udp_buffer = quic_udp_buffer_per_connection(quic_udp_buffer, info.connections as usize);
     let streams = if let Some(existing) = session.as_mut() {
         if info.ports.len() > 1 {
             quic::connect_more(
                 existing,
-                &remote.connect_host,
+                host,
                 &info.ports[1..],
                 cert_hash,
-                args.connect_timeout,
-                args.idle_timeout,
+                connect_timeout,
+                idle_timeout,
                 udp_buffer,
             )?;
         }
-        existing.open_streams(args.parallel, args.connect_timeout)?
+        existing.open_streams(parallel, connect_timeout)?
     } else {
         let (streams, accepted) = quic::connect(
-            &remote.connect_host,
+            host,
             &info.ports,
             cert_hash,
-            args.parallel,
-            args.connect_timeout,
-            args.idle_timeout,
+            parallel,
+            connect_timeout,
+            idle_timeout,
             udp_buffer,
         )?;
         *session = Some(accepted);
         streams
     };
-    send_streams(options, streams)
+    Ok(streams)
 }
 
 fn finish_result(channel: &mut impl ControlTransport) -> Result<()> {
@@ -814,26 +1119,36 @@ fn validate_quic_options(args: &SendArgs, server_transport: ServerTransport) -> 
     if server_transport == ServerTransport::Tcp {
         return Ok(());
     }
-    if args.quic_connections > args.parallel {
+    validate_quic_settings(
+        args.parallel,
+        args.quic_connections,
+        args.port_range.as_deref(),
+    )
+}
+
+pub(crate) fn validate_quic_settings(
+    parallel: usize,
+    quic_connections: usize,
+    port_range: Option<&str>,
+) -> Result<()> {
+    if quic_connections > parallel {
         return Err(QsyncError::Config(format!(
-            "--quic-connections {} must not exceed --parallel {}",
-            args.quic_connections, args.parallel
+            "--quic-connections {quic_connections} must not exceed --parallel {parallel}"
         )));
     }
-    if let Some(range) = &args.port_range {
+    if let Some(range) = port_range {
         let (start, end) = parse_port_range(range)?;
         let available = end as usize - start as usize + 1;
-        if available < args.quic_connections {
+        if available < quic_connections {
             return Err(QsyncError::Config(format!(
-                "port range {range} has {available} ports but --quic-connections {} requires {}",
-                args.quic_connections, args.quic_connections
+                "port range {range} has {available} ports but --quic-connections {quic_connections} requires {quic_connections}"
             )));
         }
     }
     Ok(())
 }
 
-fn parse_port_range(range: &str) -> Result<(u16, u16)> {
+pub(crate) fn parse_port_range(range: &str) -> Result<(u16, u16)> {
     let (start, end) = range
         .split_once('-')
         .ok_or_else(|| QsyncError::Config("port range must be A-B".into()))?;
@@ -849,7 +1164,7 @@ fn parse_port_range(range: &str) -> Result<(u16, u16)> {
     Ok((start, end))
 }
 
-fn parse_protocol(value: &str) -> Result<Protocol> {
+pub(crate) fn parse_protocol(value: &str) -> Result<Protocol> {
     match value {
         "tcp" => Ok(Protocol::Tcp),
         "quic" => Ok(Protocol::Quic),
@@ -881,18 +1196,32 @@ fn validate_memory(
     server_transport: ServerTransport,
     quic_connections: usize,
 ) -> Result<()> {
-    let memory_limit = parse_memory_limit(&args.memory_limit)?;
+    validate_memory_settings(
+        &args.memory_limit,
+        args.parallel,
+        server_transport,
+        quic_connections,
+        args.quic_udp_buffer,
+    )
+}
+
+fn validate_memory_settings(
+    memory_limit: &str,
+    parallel: usize,
+    server_transport: ServerTransport,
+    quic_connections: usize,
+    quic_udp_buffer: u64,
+) -> Result<()> {
+    let memory_limit = parse_memory_limit(memory_limit)?;
     // `both` reserves QUIC buffers even when the probe later selects TCP;
     // the check is intentionally conservative.
     let extra = match server_transport {
         ServerTransport::Tcp => 0,
-        ServerTransport::Quic | ServerTransport::Both => qsync_core::resource::quic_overhead(
-            args.parallel,
-            quic_connections,
-            args.quic_udp_buffer,
-        ),
+        ServerTransport::Quic | ServerTransport::Both => {
+            qsync_core::resource::quic_overhead(parallel, quic_connections, quic_udp_buffer)
+        }
     };
-    let budget = MemoryBudget::detect_with_extra(memory_limit, args.parallel, extra)?;
+    let budget = MemoryBudget::detect_with_extra(memory_limit, parallel, extra)?;
     tracing::debug!(
         available = budget.available,
         budget = budget.budget,
@@ -989,6 +1318,26 @@ fn auto_select(
     quic_info: Option<&QuicInfo>,
     probed: &mut Option<quic::QuicSession>,
 ) -> Result<Transport> {
+    auto_select_with_options(
+        host,
+        AutoSelectOptions {
+            connect_timeout: args.connect_timeout,
+            idle_timeout: args.idle_timeout,
+            quic_udp_buffer: args.quic_udp_buffer,
+        },
+        tcp_port,
+        quic_info,
+        probed,
+    )
+}
+
+fn auto_select_with_options(
+    host: &str,
+    options: AutoSelectOptions,
+    tcp_port: Option<u16>,
+    quic_info: Option<&QuicInfo>,
+    probed: &mut Option<quic::QuicSession>,
+) -> Result<Transport> {
     match (tcp_port, quic_info) {
         (Some(_), Some(info)) => {
             let cert_hash = decode_fixed::<32>(&info.cert_hash, "ready.quic.cert_hash")?;
@@ -997,13 +1346,13 @@ fn auto_select(
                 .first()
                 .ok_or_else(|| QsyncError::Protocol("ready.quic.ports is empty".into()))?;
             let udp_buffer =
-                quic_udp_buffer_per_connection(args.quic_udp_buffer, info.connections as usize);
+                quic_udp_buffer_per_connection(options.quic_udp_buffer, info.connections as usize);
             match quic::probe(
                 host,
                 port,
                 cert_hash,
-                args.connect_timeout,
-                args.idle_timeout,
+                options.connect_timeout,
+                options.idle_timeout,
                 udp_buffer,
             ) {
                 Ok(session) => {
@@ -1501,7 +1850,7 @@ fn annotate_tunnel_error(error: QsyncError) -> QsyncError {
 
 /// Test whether this kernel accepts BBR as a per-socket congestion control.
 #[cfg(target_os = "linux")]
-fn bbr_available() -> bool {
+pub(crate) fn bbr_available() -> bool {
     // SAFETY: `fd` is a socket owned by this function until `close`; the
     // option value is a valid NUL-terminated string for its length.
     unsafe {
@@ -1523,7 +1872,7 @@ fn bbr_available() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bbr_available() -> bool {
+pub(crate) fn bbr_available() -> bool {
     false
 }
 
@@ -2043,6 +2392,23 @@ mod tests {
             completed_bytes(&bitmap, 4 * 1024 * 1024, 9 * 1024 * 1024),
             5 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn parses_ssh_connection_client_host() {
+        assert_eq!(
+            parse_ssh_connection_host("192.0.2.1 1234 192.0.2.2 22").as_deref(),
+            Some("192.0.2.1")
+        );
+        assert_eq!(
+            parse_ssh_connection_host("2001:db8::1 1234 2001:db8::2 22").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(
+            parse_ssh_connection_host("[2001:db8::1] 1234 [2001:db8::2] 22").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(parse_ssh_connection_host("   "), None);
     }
 
     #[test]

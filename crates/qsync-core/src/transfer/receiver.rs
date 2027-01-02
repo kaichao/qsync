@@ -2,7 +2,7 @@
 //! idempotent duplicate handling and final commit.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::stream::{CloseHook, DataStream, StreamReader, StreamWriter};
+use crate::checkpoint::meta::{
+    DecodedMetaFile, JournalEntry, META_VERSION_V1, encode_journal_record, journal_record_len,
+};
 use crate::checkpoint::{Bitmap, SourceIdentity, TransferMeta};
 use crate::checksum::ChunkHasher;
 use crate::chunk::{Chunk, ChunkPlan};
@@ -31,6 +34,9 @@ const FRAME_SIZE: usize = MAX_FRAME_PAYLOAD;
 const CHUNK_UNSEEN: u8 = 0;
 const CHUNK_IN_PROGRESS: u8 = 1;
 const CHUNK_DONE: u8 = 2;
+const COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const IDLE_COMMIT_GRACE: Duration = Duration::from_millis(5);
+const META_COMPACTION_MIN_BYTES: usize = 1024 * 1024;
 
 /// Receiver write path selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,7 +115,88 @@ struct CommitState {
     pending: Vec<PendingChunk>,
     pending_bytes: u64,
     last_commit: Instant,
+    idle_since: Option<Instant>,
     abort: Option<String>,
+}
+
+struct MetaJournal {
+    file: Option<File>,
+    snapshot_len: usize,
+    journal_len: usize,
+    next_seq: u64,
+    compact_threshold: usize,
+}
+
+impl MetaJournal {
+    fn compact_threshold(snapshot_len: usize) -> usize {
+        (snapshot_len / 2).max(META_COMPACTION_MIN_BYTES)
+    }
+
+    fn inactive(snapshot_len: usize) -> Self {
+        Self {
+            file: None,
+            snapshot_len,
+            journal_len: 0,
+            next_seq: 1,
+            compact_threshold: Self::compact_threshold(snapshot_len),
+        }
+    }
+
+    fn open(path: &Path, snapshot_len: usize, journal_len: usize, next_seq: u64) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|err| target(format!("open meta {}: {err}", path.display())))?;
+        Ok(Self {
+            file: Some(file),
+            snapshot_len,
+            journal_len,
+            next_seq,
+            compact_threshold: Self::compact_threshold(snapshot_len),
+        })
+    }
+
+    fn close(&mut self) {
+        self.file = None;
+    }
+
+    fn append(&mut self, entries: &[JournalEntry]) -> Result<()> {
+        let record = encode_journal_record(self.next_seq, entries)?;
+        let next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| internal("meta journal sequence overflow"))?;
+        let next_journal_len = self
+            .journal_len
+            .checked_add(record.len())
+            .ok_or_else(|| internal("meta journal length overflow"))?;
+        let offset = self
+            .snapshot_len
+            .checked_add(self.journal_len)
+            .ok_or_else(|| internal("meta journal offset overflow"))?;
+        let offset = u64::try_from(offset)
+            .map_err(|_| internal("meta journal offset does not fit in u64"))?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| internal("meta journal is not open"))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| target(format!("seek meta journal: {err}")))?;
+        file.write_all(&record)
+            .map_err(|err| target(format!("append meta journal: {err}")))?;
+        file.sync_all()
+            .map_err(|err| target(format!("fsync meta journal: {err}")))?;
+        self.journal_len = next_journal_len;
+        self.next_seq = next_seq;
+        Ok(())
+    }
+
+    fn reset_after_compaction(&mut self, path: &Path, snapshot_len: usize) -> Result<()> {
+        let new = Self::open(path, snapshot_len, 0, 1)?;
+        *self = new;
+        Ok(())
+    }
 }
 
 pub struct Receiver {
@@ -119,6 +206,7 @@ pub struct Receiver {
     part_path: PathBuf,
     meta_path: PathBuf,
     meta: TransferMeta,
+    journal: Mutex<MetaJournal>,
     state: Arc<ReceiverState>,
     parallel: usize,
     direct: Option<Arc<DirectWriter>>,
@@ -167,6 +255,7 @@ impl ReceiverState {
                 pending: Vec::new(),
                 pending_bytes: 0,
                 last_commit: Instant::now(),
+                idle_since: None,
                 abort: None,
             }),
             commit_cv: Condvar::new(),
@@ -265,6 +354,9 @@ impl ReceiverState {
 
     fn mark_chunk_active(&self) {
         self.active_chunks.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut commit) = self.commit.lock() {
+            commit.idle_since = None;
+        }
     }
 
     fn mark_chunk_inactive(&self) {
@@ -324,6 +416,7 @@ impl ReceiverState {
         &self,
         file: &File,
         meta_path: &Path,
+        journal: &mut MetaJournal,
         checkpoint_bytes: u64,
         checkpoint_interval: Duration,
         force: bool,
@@ -334,39 +427,76 @@ impl ReceiverState {
                 .lock()
                 .map_err(|_| internal("commit state poisoned"))?;
             if commit.pending.is_empty() {
+                commit.idle_since = None;
                 return Ok(Vec::new());
             }
             let all_done = self.done_chunks.load(Ordering::SeqCst) == self.plan.chunk_count();
             let idle_workers = self.active_chunks.load(Ordering::SeqCst) == 0;
+            let idle_due = if idle_workers {
+                let since = *commit.idle_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= IDLE_COMMIT_GRACE
+            } else {
+                commit.idle_since = None;
+                false
+            };
             let due = force
                 || all_done
-                || idle_workers
+                || idle_due
                 || commit.pending_bytes >= checkpoint_bytes
                 || commit.last_commit.elapsed() >= checkpoint_interval;
             if !due {
                 return Ok(Vec::new());
             }
             commit.pending_bytes = 0;
+            commit.idle_since = None;
             std::mem::take(&mut commit.pending)
         };
 
         file.sync_data()
             .map_err(|err| target(format!("fdatasync .part: {err}")))?;
 
-        let mut new_meta = self.meta_snapshot()?;
-        for chunk in &pending {
-            new_meta.set_chunk_committed(chunk.id, chunk.hash)?;
-        }
-        let encoded = new_meta.encode()?;
-        write_meta_atomic(meta_path, &encoded)?;
-
-        {
-            let mut commit = self
-                .commit
-                .lock()
-                .map_err(|_| internal("commit state poisoned"))?;
-            commit.meta = new_meta;
-            commit.last_commit = Instant::now();
+        let entries: Vec<JournalEntry> = pending
+            .iter()
+            .map(|chunk| JournalEntry {
+                chunk_id: chunk.id,
+                hash: chunk.hash,
+            })
+            .collect();
+        let record_len = journal_record_len(entries.len())?;
+        let exceeds_threshold = journal
+            .journal_len
+            .checked_add(record_len)
+            .is_none_or(|total| total > journal.compact_threshold);
+        if exceeds_threshold {
+            let mut new_meta = self.meta_snapshot()?;
+            for chunk in &pending {
+                new_meta.set_chunk_committed(chunk.id, chunk.hash)?;
+            }
+            let encoded = new_meta.encode()?;
+            let snapshot_len = encoded.len();
+            journal.close();
+            write_meta_atomic(meta_path, &encoded)?;
+            journal.reset_after_compaction(meta_path, snapshot_len)?;
+            {
+                let mut commit = self
+                    .commit
+                    .lock()
+                    .map_err(|_| internal("commit state poisoned"))?;
+                commit.meta = new_meta;
+                commit.last_commit = Instant::now();
+            }
+        } else {
+            journal.append(&entries)?;
+            {
+                let mut commit = self
+                    .commit
+                    .lock()
+                    .map_err(|_| internal("commit state poisoned"))?;
+                for chunk in &pending {
+                    commit.meta.set_chunk_committed(chunk.id, chunk.hash)?;
+                }
+                commit.last_commit = Instant::now();
+            }
         }
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         self.commit_cv.notify_all();
@@ -379,7 +509,12 @@ impl ReceiverState {
         already_committed: bool,
         write_mode: ReceiverWriteMode,
     ) -> Result<ReceiverStats> {
-        let meta = self.meta_snapshot()?;
+        let completed_chunks = self
+            .commit
+            .lock()
+            .map_err(|_| internal("commit state poisoned"))?
+            .meta
+            .completed_chunks();
         let elapsed = self
             .started
             .get()
@@ -390,7 +525,7 @@ impl ReceiverState {
             frames: self.frames.load(Ordering::Relaxed),
             duplicate_bytes: self.duplicate_bytes.load(Ordering::Relaxed),
             checkpoints: self.checkpoints.load(Ordering::Relaxed),
-            completed_chunks: meta.completed_chunks(),
+            completed_chunks,
             total_chunks: self.plan.chunk_count(),
             already_committed,
             elapsed,
@@ -503,18 +638,18 @@ impl Receiver {
             )));
         }
 
-        let mut existing = None;
+        let mut existing: Option<DecodedMetaFile> = None;
         if meta_path.exists() {
-            match load_meta(&meta_path) {
-                Ok(meta) => {
-                    if let Some(problem) = meta_problem(&meta, &options) {
+            match load_meta_file(&meta_path) {
+                Ok(decoded) => {
+                    if let Some(problem) = meta_problem(&decoded.meta, &options) {
                         if options.overwrite {
                             clean_residuals(paths)?;
                         } else {
                             return Err(problem);
                         }
                     } else {
-                        existing = Some(meta);
+                        existing = Some(decoded);
                     }
                 }
                 Err(err) => {
@@ -527,7 +662,9 @@ impl Receiver {
             }
         }
 
-        if let Some(meta) = existing {
+        if let Some(decoded) = existing {
+            let info = LoadedMetaInfo::from_decoded(&decoded);
+            let meta = decoded.meta;
             let plan = ChunkPlan::new(meta.file_size, meta.chunk_size)?;
             if part.exists() {
                 let part_len = std::fs::metadata(&part)
@@ -557,8 +694,9 @@ impl Receiver {
                             let file = File::open(&dest).map_err(|err| {
                                 target(format!("open destination {}: {err}", dest.display()))
                             })?;
+                            let journal = MetaJournal::inactive(meta.snapshot_len()?);
                             return Self::from_prepared(
-                                options, plan, meta, file, dest, part, meta_path, true,
+                                options, plan, meta, file, dest, part, meta_path, true, journal,
                             );
                         }
                         if !options.overwrite {
@@ -573,8 +711,13 @@ impl Receiver {
                         .write(true)
                         .open(&part)
                         .map_err(|err| target(format!("open part {}: {err}", part.display())))?;
+                    let journal = if meta.is_complete() {
+                        MetaJournal::inactive(meta.snapshot_len()?)
+                    } else {
+                        prepare_existing_journal(&meta_path, &meta, info)?
+                    };
                     return Self::from_prepared(
-                        options, plan, meta, file, dest, part, meta_path, false,
+                        options, plan, meta, file, dest, part, meta_path, false, journal,
                     );
                 }
             } else if meta.is_complete()
@@ -586,7 +729,10 @@ impl Receiver {
             {
                 let file = File::open(&dest)
                     .map_err(|err| target(format!("open destination {}: {err}", dest.display())))?;
-                return Self::from_prepared(options, plan, meta, file, dest, part, meta_path, true);
+                let journal = MetaJournal::inactive(meta.snapshot_len()?);
+                return Self::from_prepared(
+                    options, plan, meta, file, dest, part, meta_path, true, journal,
+                );
             } else if options.overwrite {
                 clean_residuals(paths)?;
             } else {
@@ -629,8 +775,11 @@ impl Receiver {
         fsync_parent(&part)?;
         let encoded = meta.encode()?;
         write_meta_atomic(&meta_path, &encoded)?;
+        let journal = MetaJournal::open(&meta_path, encoded.len(), 0, 1)?;
 
-        Self::from_prepared(options, plan, meta, file, dest, part, meta_path, false)
+        Self::from_prepared(
+            options, plan, meta, file, dest, part, meta_path, false, journal,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -643,6 +792,7 @@ impl Receiver {
         part_path: PathBuf,
         meta_path: PathBuf,
         already_committed: bool,
+        journal: MetaJournal,
     ) -> Result<Self> {
         let direct = if options.write_mode == ReceiverWriteMode::Direct
             && options.parallel > 1
@@ -663,6 +813,7 @@ impl Receiver {
             part_path,
             meta_path,
             meta,
+            journal: Mutex::new(journal),
             state,
             parallel: options.parallel,
             direct,
@@ -677,14 +828,30 @@ impl Receiver {
     }
 
     fn commit_and_ack(&self, ack_handles: &[Arc<ConnectionAck>], force: bool) -> Result<()> {
-        let pending = self.state.maybe_commit(
-            &self.file,
-            &self.meta_path,
-            self.checkpoint_bytes,
-            self.checkpoint_interval,
-            force,
-        )?;
+        let pending = {
+            let mut journal = self
+                .journal
+                .lock()
+                .map_err(|_| internal("meta journal poisoned"))?;
+            self.state.maybe_commit(
+                &self.file,
+                &self.meta_path,
+                &mut journal,
+                self.checkpoint_bytes,
+                self.checkpoint_interval,
+                force,
+            )?
+        };
         send_committed_acks(ack_handles, &pending)
+    }
+
+    fn close_journal(&self) -> Result<()> {
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| internal("meta journal poisoned"))?;
+        journal.close();
+        Ok(())
     }
 
     pub fn config(&self) -> ReceiverConfig {
@@ -874,10 +1041,22 @@ impl Receiver {
                 .lock()
                 .map_err(|_| internal("commit state poisoned"))?;
             if self.state.finished_workers.load(Ordering::SeqCst) < self.parallel as u64 {
+                let wait = if self.state.active_chunks.load(Ordering::SeqCst) == 0
+                    && !commit.pending.is_empty()
+                {
+                    match commit.idle_since {
+                        Some(since) => IDLE_COMMIT_GRACE
+                            .saturating_sub(since.elapsed())
+                            .min(COMMIT_POLL_INTERVAL),
+                        None => COMMIT_POLL_INTERVAL,
+                    }
+                } else {
+                    COMMIT_POLL_INTERVAL
+                };
                 let _ = self
                     .state
                     .commit_cv
-                    .wait_timeout(commit, Duration::from_millis(20))
+                    .wait_timeout(commit, wait)
                     .map_err(|_| internal("commit state poisoned"))?;
             }
         }
@@ -923,6 +1102,7 @@ impl Receiver {
     /// Verify the bitmap and atomically publish the destination.
     pub fn finish(&self) -> Result<ReceiverStats> {
         self.state.verify_complete()?;
+        self.close_journal()?;
         let sync_started = Instant::now();
 
         if self.already_committed {
@@ -1336,10 +1516,74 @@ fn meta_problem(meta: &TransferMeta, options: &ReceiverOptions) -> Option<QsyncE
     None
 }
 
-fn load_meta(path: &Path) -> Result<TransferMeta> {
+#[derive(Clone, Copy)]
+struct LoadedMetaInfo {
+    version: u32,
+    snapshot_len: usize,
+    journal_len: usize,
+    next_seq: u64,
+    valid_end: usize,
+    truncated_tail: bool,
+}
+
+impl LoadedMetaInfo {
+    fn from_decoded(decoded: &DecodedMetaFile) -> Self {
+        Self {
+            version: decoded.version,
+            snapshot_len: decoded.snapshot_len,
+            journal_len: decoded.journal_len,
+            next_seq: decoded.next_seq,
+            valid_end: decoded.valid_end,
+            truncated_tail: decoded.truncated_tail,
+        }
+    }
+}
+
+fn load_meta_file(path: &Path) -> Result<DecodedMetaFile> {
     let bytes = std::fs::read(path)
         .map_err(|err| target(format!("read meta {}: {err}", path.display())))?;
-    TransferMeta::decode(&bytes)
+    TransferMeta::decode_file(&bytes)
+}
+
+fn prepare_existing_journal(
+    meta_path: &Path,
+    meta: &TransferMeta,
+    info: LoadedMetaInfo,
+) -> Result<MetaJournal> {
+    if info.version == META_VERSION_V1 {
+        let encoded = meta.encode()?;
+        write_meta_atomic(meta_path, &encoded)?;
+        return MetaJournal::open(meta_path, encoded.len(), 0, 1);
+    }
+    if info.truncated_tail {
+        truncate_meta_tail(meta_path, info.valid_end)?;
+    }
+    MetaJournal::open(
+        meta_path,
+        info.snapshot_len,
+        info.journal_len,
+        info.next_seq,
+    )
+}
+
+fn truncate_meta_tail(path: &Path, valid_end: usize) -> Result<()> {
+    let len = u64::try_from(valid_end)
+        .map_err(|_| target("meta truncation length does not fit in u64"))?;
+    let file = OpenOptions::new().write(true).open(path).map_err(|err| {
+        target(format!(
+            "open meta {} for truncation: {err}",
+            path.display()
+        ))
+    })?;
+    file.set_len(len).map_err(|err| {
+        target(format!(
+            "truncate meta {} to {len} bytes: {err}",
+            path.display()
+        ))
+    })?;
+    file.sync_all()
+        .map_err(|err| target(format!("fsync truncated meta {}: {err}", path.display())))?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1557,6 +1801,388 @@ fn target(message: impl Into<String>) -> QsyncError {
 
 fn internal(message: impl Into<String>) -> QsyncError {
     QsyncError::Internal(message.into())
+}
+
+#[cfg(test)]
+mod meta_journal_tests {
+    use super::*;
+    use crate::checkpoint::meta::META_VERSION_V2;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "qsync-meta-journal-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn options_for(
+        dest_path: &Path,
+        file_size: u64,
+        chunk_size: u32,
+        source: SourceIdentity,
+    ) -> ReceiverOptions {
+        ReceiverOptions {
+            dest_path: dest_path.to_path_buf(),
+            requested_chunk_size: chunk_size,
+            file_size,
+            source,
+            overwrite: false,
+            parallel: 2,
+            write_mode: ReceiverWriteMode::Buffered,
+            checkpoint_bytes: 1024 * 1024 * 1024,
+            checkpoint_interval: Duration::from_secs(3600),
+            accept_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(30),
+            token: [0x11; 32],
+        }
+    }
+
+    fn create_source(path: &Path, size: u64) -> SourceIdentity {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let metadata = fs::metadata(path).unwrap();
+        SourceIdentity::from_metadata(&metadata).unwrap()
+    }
+
+    fn setup() -> (Receiver, PathBuf) {
+        let dir = temp_dir();
+        let size = 8 * 1024 * 1024u64;
+        let chunk_size = 4 * 1024 * 1024u32;
+        let source = create_source(&dir.join("source.bin"), size);
+        let dest = dir.join("dest.bin");
+        let receiver = Receiver::prepare(options_for(&dest, size, chunk_size, source)).unwrap();
+        (receiver, dir)
+    }
+
+    fn add_pending(receiver: &Receiver, chunk_id: u64, hash: [u8; 32]) {
+        let chunk = receiver.plan.chunk(chunk_id).unwrap();
+        receiver.state.begin_chunk(chunk).unwrap();
+        receiver.state.finish_chunk(chunk, hash, 0).unwrap();
+    }
+
+    fn commit_pending(receiver: &Receiver, force: bool) -> Vec<PendingChunk> {
+        let mut journal = receiver.journal.lock().unwrap();
+        receiver
+            .state
+            .maybe_commit(
+                receiver.file.as_ref(),
+                &receiver.meta_path,
+                &mut journal,
+                receiver.checkpoint_bytes,
+                receiver.checkpoint_interval,
+                force,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn new_transfer_writes_v2_snapshot_and_incremental_records() {
+        let (receiver, dir) = setup();
+        let meta_path = receiver.meta_path.clone();
+        let snapshot_len = receiver.meta.snapshot_len().unwrap();
+        let initial = fs::read(&meta_path).unwrap();
+        assert_eq!(initial.len(), snapshot_len);
+        let decoded = TransferMeta::decode_file(&initial).unwrap();
+        assert_eq!(decoded.version, META_VERSION_V2);
+        assert_eq!(decoded.journal_len, 0);
+
+        add_pending(&receiver, 0, [0xA1; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let after_first = fs::read(&meta_path).unwrap();
+        assert_eq!(after_first.len(), snapshot_len + 104);
+        let decoded = TransferMeta::decode_file(&after_first).unwrap();
+        assert_eq!(decoded.journal_len, 104);
+        assert_eq!(decoded.next_seq, 2);
+        assert!(decoded.meta.is_chunk_committed(0).unwrap());
+        assert!(!decoded.meta.is_chunk_committed(1).unwrap());
+
+        add_pending(&receiver, 1, [0xA2; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let after_second = fs::read(&meta_path).unwrap();
+        assert_eq!(after_second.len(), snapshot_len + 208);
+        let decoded = TransferMeta::decode_file(&after_second).unwrap();
+        assert_eq!(decoded.journal_len, 208);
+        assert_eq!(decoded.next_seq, 3);
+        assert_eq!(decoded.meta.completed_chunks(), 2);
+        assert_eq!(decoded.meta.chunk_hashes[1], [0xA2; 32]);
+        assert!(!dir.join("dest.bin.qsync.meta.tmp").exists());
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn journal_compaction_rewrites_snapshot_and_resets_sequence() {
+        let (receiver, dir) = setup();
+        let meta_path = receiver.meta_path.clone();
+        let snapshot_len = receiver.meta.snapshot_len().unwrap();
+        {
+            let mut journal = receiver.journal.lock().unwrap();
+            journal.journal_len = journal.compact_threshold;
+        }
+
+        add_pending(&receiver, 0, [0xB1; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let compacted = fs::read(&meta_path).unwrap();
+        assert_eq!(compacted.len(), snapshot_len);
+        let decoded = TransferMeta::decode_file(&compacted).unwrap();
+        assert_eq!(decoded.version, META_VERSION_V2);
+        assert_eq!(decoded.journal_len, 0);
+        assert_eq!(decoded.next_seq, 1);
+        assert!(decoded.meta.is_chunk_committed(0).unwrap());
+        {
+            let journal = receiver.journal.lock().unwrap();
+            assert_eq!(journal.journal_len, 0);
+            assert_eq!(journal.next_seq, 1);
+            assert!(journal.file.is_some());
+        }
+
+        add_pending(&receiver, 1, [0xB2; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let appended = fs::read(&meta_path).unwrap();
+        assert_eq!(appended.len(), snapshot_len + 104);
+        let decoded = TransferMeta::decode_file(&appended).unwrap();
+        assert_eq!(decoded.journal_len, 104);
+        assert_eq!(decoded.next_seq, 2);
+        assert_eq!(decoded.meta.completed_chunks(), 2);
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_migrates_v1_meta_to_v2_and_preserves_progress() {
+        let dir = temp_dir();
+        let size = 8 * 1024 * 1024u64;
+        let chunk_size = 4 * 1024 * 1024u32;
+        let source = create_source(&dir.join("source.bin"), size);
+        let dest = dir.join("dest.bin");
+        let part_path = dir.join("dest.bin.qsync.part");
+        let meta_path = dir.join("dest.bin.qsync.meta");
+
+        let plan = ChunkPlan::new(size, chunk_size).unwrap();
+        let mut meta = TransferMeta::new([0x66; 16], plan, source).unwrap();
+        meta.set_chunk_committed(0, [0x33; 32]).unwrap();
+        fs::write(&meta_path, meta.encode_v1().unwrap()).unwrap();
+        let part = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .unwrap();
+        part.set_len(size).unwrap();
+        drop(part);
+
+        let receiver = Receiver::prepare(options_for(&dest, size, chunk_size, source)).unwrap();
+        let migrated = fs::read(&meta_path).unwrap();
+        let decoded = TransferMeta::decode_file(&migrated).unwrap();
+        assert_eq!(decoded.version, META_VERSION_V2);
+        assert_eq!(decoded.journal_len, 0);
+        assert_eq!(decoded.next_seq, 1);
+        assert_eq!(decoded.meta.transfer_id, [0x66; 16]);
+        assert!(decoded.meta.is_chunk_committed(0).unwrap());
+        assert_eq!(decoded.meta.chunk_hashes[0], [0x33; 32]);
+
+        add_pending(&receiver, 1, [0x44; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let appended = fs::read(&meta_path).unwrap();
+        let decoded = TransferMeta::decode_file(&appended).unwrap();
+        assert_eq!(decoded.journal_len, 104);
+        assert_eq!(decoded.next_seq, 2);
+        assert_eq!(decoded.meta.completed_chunks(), 2);
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_truncates_damaged_journal_tail_before_appending() {
+        let (receiver, dir) = setup();
+        let meta_path = receiver.meta_path.clone();
+        let snapshot_len = receiver.meta.snapshot_len().unwrap();
+        add_pending(&receiver, 0, [0xC1; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let valid = fs::read(&meta_path).unwrap();
+        assert_eq!(valid.len(), snapshot_len + 104);
+        let mut damaged = valid.clone();
+        damaged.extend_from_slice(&[0u8; 128]);
+        drop(receiver);
+        fs::write(&meta_path, &damaged).unwrap();
+
+        let size = 8 * 1024 * 1024u64;
+        let chunk_size = 4 * 1024 * 1024u32;
+        let source_path = dir.join("source.bin");
+        let metadata = fs::metadata(&source_path).unwrap();
+        let source = SourceIdentity::from_metadata(&metadata).unwrap();
+        let dest = dir.join("dest.bin");
+        let receiver = Receiver::prepare(options_for(&dest, size, chunk_size, source)).unwrap();
+        let healed = fs::read(&meta_path).unwrap();
+        assert_eq!(healed.len(), valid.len());
+        let decoded = TransferMeta::decode_file(&healed).unwrap();
+        assert!(!decoded.truncated_tail);
+        assert!(decoded.meta.is_chunk_committed(0).unwrap());
+
+        add_pending(&receiver, 1, [0xC2; 32]);
+        assert_eq!(commit_pending(&receiver, true).len(), 1);
+        let appended = fs::read(&meta_path).unwrap();
+        assert_eq!(appended.len(), valid.len() + 104);
+        let decoded = TransferMeta::decode_file(&appended).unwrap();
+        assert_eq!(decoded.next_seq, 3);
+        assert_eq!(decoded.meta.completed_chunks(), 2);
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_workers_grace_defers_commit_and_resets_on_active_chunk() {
+        let (receiver, dir) = setup();
+        add_pending(&receiver, 0, [0xD1; 32]);
+        {
+            let mut commit = receiver.state.commit.lock().unwrap();
+            assert_eq!(commit.pending.len(), 1);
+            commit.idle_since = Some(Instant::now() + Duration::from_secs(60));
+        }
+        assert!(commit_pending(&receiver, false).is_empty());
+        {
+            let commit = receiver.state.commit.lock().unwrap();
+            assert_eq!(commit.pending.len(), 1);
+            assert!(commit.idle_since.is_some());
+        }
+        {
+            let mut commit = receiver.state.commit.lock().unwrap();
+            commit.idle_since =
+                Some(Instant::now() - IDLE_COMMIT_GRACE - Duration::from_millis(10));
+        }
+        assert_eq!(commit_pending(&receiver, false).len(), 1);
+
+        {
+            let mut commit = receiver.state.commit.lock().unwrap();
+            commit.idle_since = Some(Instant::now());
+        }
+        receiver.state.mark_chunk_active();
+        assert!(receiver.state.commit.lock().unwrap().idle_since.is_none());
+        receiver.state.mark_chunk_inactive();
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_keeps_complete_v1_meta_for_finish() {
+        let dir = temp_dir();
+        let size = 4 * 1024 * 1024u64;
+        let chunk_size = 4 * 1024 * 1024u32;
+        let source = create_source(&dir.join("source.bin"), size);
+        let dest = dir.join("dest.bin");
+        let part_path = dir.join("dest.bin.qsync.part");
+        let meta_path = dir.join("dest.bin.qsync.meta");
+        let plan = ChunkPlan::new(size, chunk_size).unwrap();
+        let mut meta = TransferMeta::new([0x88; 16], plan, source).unwrap();
+        meta.set_chunk_committed(0, [0x55; 32]).unwrap();
+        fs::write(&meta_path, meta.encode_v1().unwrap()).unwrap();
+        let part = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .unwrap();
+        part.set_len(size).unwrap();
+        drop(part);
+
+        let receiver = Receiver::prepare(options_for(&dest, size, chunk_size, source)).unwrap();
+        let untouched = fs::read(&meta_path).unwrap();
+        assert_eq!(&untouched[8..12], &META_VERSION_V1.to_be_bytes());
+        assert_eq!(receiver.config().completed_chunks(), 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stats = receiver.run(listener).unwrap();
+        assert_eq!(stats.completed_chunks, 1);
+        receiver.finish().unwrap();
+        assert!(dest.exists());
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_rejects_middle_corrupt_meta_unless_overwrite() {
+        let dir = temp_dir();
+        let size = 12 * 1024 * 1024u64;
+        let chunk_size = 4 * 1024 * 1024u32;
+        let source = create_source(&dir.join("source.bin"), size);
+        let dest = dir.join("dest.bin");
+        let part_path = dir.join("dest.bin.qsync.part");
+        let meta_path = dir.join("dest.bin.qsync.meta");
+        let plan = ChunkPlan::new(size, chunk_size).unwrap();
+        let mut meta = TransferMeta::new([0x77; 16], plan, source).unwrap();
+        meta.set_chunk_committed(0, [0x10; 32]).unwrap();
+        let rec1 = encode_journal_record(
+            1,
+            &[JournalEntry {
+                chunk_id: 1,
+                hash: [0x11; 32],
+            }],
+        )
+        .unwrap();
+        let rec2 = encode_journal_record(
+            2,
+            &[JournalEntry {
+                chunk_id: 2,
+                hash: [0x12; 32],
+            }],
+        )
+        .unwrap();
+        let snapshot_len = meta.snapshot_len().unwrap();
+        let mut bytes = meta.encode().unwrap();
+        bytes.extend_from_slice(&rec1);
+        bytes.extend_from_slice(&rec2);
+        bytes[snapshot_len + rec1.len() - 1] ^= 0x01;
+        fs::write(&meta_path, &bytes).unwrap();
+        let part = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .unwrap();
+        part.set_len(size).unwrap();
+        drop(part);
+
+        match Receiver::prepare(options_for(&dest, size, chunk_size, source)) {
+            Ok(_) => panic!("middle journal corruption must be rejected"),
+            Err(err) => assert!(
+                err.to_string().contains("later valid journal record"),
+                "{err}"
+            ),
+        }
+        let mut overwrite = options_for(&dest, size, chunk_size, source);
+        overwrite.overwrite = true;
+        let receiver = Receiver::prepare(overwrite).unwrap();
+        let fresh = fs::read(&meta_path).unwrap();
+        let decoded = TransferMeta::decode_file(&fresh).unwrap();
+        assert_eq!(decoded.version, META_VERSION_V2);
+        assert_eq!(decoded.journal_len, 0);
+        assert_eq!(decoded.meta.completed_chunks(), 0);
+
+        drop(receiver);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -66,10 +66,18 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   强制经外部 SOCKS5 TCP 代理（可选用户名/密码认证）；`ssh`/`socks5` 只支持
   TCP，`--protocol quic` 与二者组合为参数错误，QUIC 不经隧道或代理。
   控制协议、帧格式和恢复语义不变。
-- SSH pull 反向模式 `qsync receive`（2026-12-30 新增）：接收端主动 SSH 到
-  源端执行隐藏 `qsync sender --stdio`，控制仍走 SSH stdio，数据仍走独立
-  TCP 帧并经同一 SSH 的 `-R 127.0.0.1:R:127.0.0.1:L` 反向转发；只支持 TCP，
-  不把数据混入控制 stdio，不新增协议版本或常驻 receive。
+- SSH pull 反向模式 `qsync receive`（2026-12-30 新增，2027-01-02 阶段 1）：
+  接收端主动 SSH 到源端执行隐藏 `qsync sender --stdio`，控制仍走 SSH stdio，
+  数据走独立帧；默认 `--data-path ssh` 经同一 SSH 的
+  `-R 127.0.0.1:R:127.0.0.1:L` 反向转发 TCP；显式 `--data-path direct|auto`
+  支持源端直连接收端 TCP/QUIC（auto 零直连成功回退 SSH，QUIC 不走隧道），
+  复用 send 的 `flow_balance`/BBR/socket buffer/QUIC 多连接能力，默认仍保持
+  loopback+SSH 加密语义；不把数据混入控制 stdio，不新增协议版本或常驻
+  receive；固定最多 3 条反向 SSH 多承载已于 2027-01-02 实现
+  （`--ssh-carriers auto|1|2|3`，默认 `auto = min(3, parallel)`，主 SSH
+  承载控制和承载 1、额外 `ssh -N -R` 承载 2/3，隐藏 sender 接收重复
+  `--connect` 并按 `i % N` 轮询 `parallel` 条流，额外承载失败降级，不做
+  运行时增益扩容/弹性加流）。
 - 可选发送端带宽限制 `--bw-limit SIZE`（2027-01-01 实现）：
   在 `qsync-core` 发送数据面用跨连接/stream 共享的节拍器按 CHUNK_DATA
   payload 字节限速，统一覆盖 TCP/QUIC/直连/SSH 隧道/SOCKS5/`auto`/常驻
@@ -77,6 +85,16 @@ qsync 不实现 node-agent，也不要求它理解 qsync 控制消息。qsync �
   不提供接收端强制限速，SSH 控制通道不限速；不改变协议、帧格式、`.meta`
   和续传语义；未设置时不引入热路径开销。fmt/clippy/workspace 测试通过。
   详见 `docs/bandwidth-limit.md`。
+- checkpoint/meta v2（2027-01-02 实现）：`.meta` 单文件 = v2 快照
+  （`version=2`、bitmap、hashes、快照 BLAKE3）+ append-only `QSNJ` 增量日志
+  （`seq` 严格递增、每记录 `64 + 40N` 字节、带记录校验）；常规提交只追加
+  日志并 `sync_all`，超过 `max(1 MiB, snapshot_len/2)` 时原子压缩为 v2 快照；
+  尾部未完成/校验失败记录且后续无有效记录时截断恢复，中间损坏或 checksum
+  有效但违反版本/序号/内容约束时报错；`prepare` 兼容读取并迁移进行中的 v1
+  meta，旧版本拒绝 v2（降级续传需 `--overwrite`）；`idle_workers` 提交增加
+  5 ms 连续空闲宽限期。不改变控制协议、帧格式、CLI 参数/默认值、`.part`/
+  `.meta` 路径和 `fdatasync(.part) → meta 持久化 → ACK` 顺序；常规提交不得
+  克隆/编码完整 `TransferMeta`。详见 `docs/checkpoint-meta-optimization.md`。
 - 生产代码只有 `crates/qsync-core`（数据平面库）和 `crates/qsync`（CLI/SSH/server）。
 - `qsync-core` 不得依赖 `clap`、SSH、进程管理或 CLI 逻辑。
 - `prototypes/` 和 `experiments/` 不进入发布构建。
@@ -223,12 +241,43 @@ SSH pull 反向接收 `qsync receive` 实现完成（2026-12-30）：接收端�
 续传语义不变，数据仍走独立 TCP 并经同一 SSH 的
 `-R 127.0.0.1:R:127.0.0.1:L` 反向转发；本地 receiver 强制覆盖
 `FileInfo.dest_path`/`overwrite`，数据 listener 只绑定 loopback，源端 sshd
-需允许 remote forwarding。只支持 TCP，不支持 QUIC/SOCKS5/自动重连/常驻
-receive/`--blake3`。fake SSH e2e 6 项（正常、续传、本地覆盖、转发拒绝、
-端口竞争重试、远端源缺失）和真实 OpenSSH 容器验证完成（128 MiB SHA、
+需允许 remote forwarding。最小版本只支持 SSH 反向 TCP，不支持 SOCKS5、自动
+重连、常驻 receive/`--blake3`（阶段 1 直连/QUIC 扩展见下条）。fake SSH e2e
+6 项（正常、续传、本地覆盖、转发拒绝、端口竞争重试、远端源缺失）和真实
+OpenSSH 容器验证完成（128 MiB SHA、
 512 MiB kill -9 续传复用 4 chunks、`AllowTcpForwarding=no` 返回 rc=4 且
 无残留进程）；跨机真实网络和 1 GiB 以上吞吐基准待验证。设计、边界和验证
 记录见 `docs/ssh-data-channel.md` §9。
+
+2027-01-02 完成 `qsync receive` 阶段 1（数据通路优化）：阶段 1 完成时
+默认仍为 `--data-path ssh`（loopback + 单反向 TCP 隧道，阶段 2 见下条）；
+新增 `--data-path
+ssh|direct|auto`、`--protocol auto|tcp|quic`、`--quic-connections`、
+`--quic-udp-buffer`、`--tcp-socket-buffer`、`--port-range`、`--data-bind`、
+`--data-host`。直连模式不传 `-R`，复用 send 的直连 TCP/QUIC、`flow_balance`、
+BBR、socket buffer 和证书 pin；`auto` 零条直连成功回退反向 SSH，部分直连
+失败不混用，QUIC 只走直连；`ssh` 模式保持现有 `ExitOnForwardFailure` 与端口
+重试，`auto` 省略该选项以允许转发被禁时直连继续工作。fake SSH e2e 覆盖
+直连 TCP（转发禁用）、QUIC 多连接、auto 回退/直连成功、SSH_CONNECTION
+地址、续传、端口范围和直连失败不重试；fmt/clippy/workspace 测试通过。
+50GE 实机性能回归待执行。设计见
+`docs/receive-data-path-optimization.md`，验证记录见
+`docs/ssh-data-channel.md` §9.10。
+
+2027-01-02 完成 `qsync receive` 阶段 2（固定反向 SSH 多承载）：
+`--ssh-carriers auto|1|2|3`（默认 `auto = min(3, parallel)`，显式 N 须
+`N <= parallel`；仅 ssh/auto 生效，direct/QUIC-only 不建反向承载）。
+主 SSH 承载控制 stdio 与承载 1，额外 `ssh -N -R` 承载 2/3 复用 `--ssh`
+配置/ProxyJump、`Compression=no`、`ExitOnForwardFailure=yes` 和 Linux
+`PR_SET_PDEATHSIG`；额外承载启动有 300 ms 稳定检查，端口冲突最多重试 3
+次，仍失败降级到已建立承载。隐藏 `sender --stdio` 的 `--connect` 可重复，
+`parallel` 条流按 `i % N` 轮询；`--ssh-carriers 1` 保持单隧道行为，不改
+`qsync-core`、控制协议 v3、帧、checkpoint/meta 或续传语义。fake SSH e2e
+覆盖旧单隧道、auto 裁剪与上限 3、5 流 2/2/1 轮询、N>parallel 参数错误、
+额外承载失败降级、端口重试、auto 回退/直连成功、错误清理和 kill -9
+多承载续传；fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实
+1 Gbps/多千兆吞吐和 50GE 实机性能回归待执行。验证记录见
+`docs/ssh-data-channel.md` §9.11。
 
 SOCKS5 TCP 数据通道完成（2026-12-15）：新增 `--data-path socks5`、
 `--socks5 HOST:PORT` 及可选 `--socks5-user`/`--socks5-password`（RFC 1928
@@ -702,8 +751,14 @@ python3 -I experiments/scripts/run_m3_resume.py \
   顺序增量计算，不要对同一份 payload 做第二次全量哈希。
 - 默认每连接最多 2 个未 commit chunk（TCP；QUIC 默认 1，CLI 可配 1～8）；
   不要无界预读或整 chunk 缓冲。
-- 接收端只有在 `fdatasync(.part)` 和 meta 原子持久化都完成后，才能发送
-  `ACK_COMMIT`。顺序必须是：数据同步 → bitmap/hash 更新 → meta 写入 → ACK。
+- 接收端只有在 `fdatasync(.part)` 和 meta 持久化都完成后，才能发送
+  `ACK_COMMIT`。顺序必须是：数据同步 → meta 持久化（追加日志或压缩快照）
+  → 内存 bitmap/hash 更新 → ACK。
+- `.meta` v2 常规提交只追加增量日志，不得重写全量快照；日志校验/回放、
+  压缩阈值、尾部截断与中间损坏规则、v1 迁移和旧版本拒绝语义以
+  `docs/v0.1-implementation-spec.md` §8.2/§8.5 和
+  `docs/checkpoint-meta-optimization.md` 为准；不得把 meta 放到目标目录外的
+  `/dev/shm` 等非持久位置，也不得新增 `.meta.log` 等 sidecar 文件。
 - 最终提交：强制提交全部 pending → fsync `.part` → rename → fsync 目录 →
   删除 `.meta` → 再次 fsync 目录。
 - 无 `--overwrite` 的最终 rename 在 `renameat2` 返回 `ENOSYS` 时回退
@@ -718,11 +773,17 @@ python3 -I experiments/scripts/run_m3_resume.py \
   默认数据面直连 qsync server；`--data-path ssh`/`auto` 回退只使用 OpenSSH
   TCP 端口转发，`--data-path socks5` 只使用外部 SOCKS5 TCP `CONNECT`，
   均不改变控制协议、帧格式或恢复语义。
-- SSH pull 接收（`qsync receive`）复用控制协议 v3 和独立 TCP 数据面：接收端
-  发起 SSH 并绑定 `127.0.0.1:0` listener，源端 sshd 以 `-R` 反向转发；不得
-  把数据混入 SSH stdio，不得信任远端 `FileInfo.dest_path`/`overwrite`（使用
-  本地目标与本地 `--overwrite`），源端 sshd 需允许 remote forwarding；不改变
-  帧、checkpoint 和续传语义。
+- SSH pull 接收（`qsync receive`）复用控制协议 v3 和独立数据面：默认
+  `--data-path ssh` 由接收端发起 SSH 并绑定 loopback listener，源端 sshd 以
+  `-R` 反向转发 TCP；`direct`/`auto` 可配置接收端监听地址并使用现有
+  `Ready.quic` 证书 pin 和直连 TCP/QUIC 栈（auto 零直连成功才回退 SSH TCP，
+  QUIC 只走直连）。不得把数据混入 SSH stdio，不得信任远端
+  `FileInfo.dest_path`/`overwrite`（使用本地目标与本地 `--overwrite`），
+  默认 ssh 路径源端 sshd 需允许 remote forwarding；不改变帧、checkpoint 和
+  续传语义。固定反向 SSH 多承载由 `--ssh-carriers` 在启动时决定（上限 3、
+  默认 `auto = min(3, parallel)`），额外承载各自独立 `ssh -N -R`，隐藏
+  sender 重复 `--connect` 按 `i % N` 轮询 `parallel` 条流；不得为此修改
+  `qsync-core` 数据流/动态 accept 或扩展控制协议，也不做运行时增删承载。
 - 带宽限制（`--bw-limit`）只在发送端数据面公共路径实现：所有 worker/
   stream/QUIC 连接共享同一限速器，按 CHUNK_DATA payload 字节与 1 MiB 帧
   粒度计费；不得为 TCP/QUIC/各数据路径分别实现或修改帧格式/协议；不得把
@@ -730,7 +791,9 @@ python3 -I experiments/scripts/run_m3_resume.py \
   转发给远端 sender；限速等待必须可由 worker 错误/取消唤醒；`SenderOptions`
   必须拒绝零速率，统计耗时包含首帧限速等待；未设置时必须保持零额外等待/锁。
 - 续传必须校验 meta 的 magic/version/长度/checksum/源身份；不匹配时拒绝或由
-  `--overwrite` 显式清理。
+  `--overwrite` 显式清理。v2 日志回放遵循 `seq` 连续、记录内 chunk 不重复、
+  越界/冲突报错、已提交同 hash 幂等；尾部恢复只允许截断无有效后续记录的
+  未完成尾部。
 - 修改协议常量、meta 布局或恢复语义时，同步更新 `docs/v0.1-implementation-spec.md`、
   测试和相关实验报告。
 

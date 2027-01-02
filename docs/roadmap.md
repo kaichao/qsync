@@ -456,7 +456,7 @@ required > budget => 退出码 2
 | 守护进程/Web UI/配置文件 | 不做 | 与一次性/最小常驻模型冲突；常驻仅提供控制 socket 能力 |
 | deb/rpm/Homebrew | 条件做 | 先静态 tarball；有明确分发需求再做 |
 | `--json`/`--quiet` | 条件做 | 自动化场景需要时再加 |
-| 速率限制/多源/拉取模式 | 速率限制/多源不做；拉取模式（SSH pull `qsync receive`）已实现（2026-12-30） | 拉取模式仅作为接收端发起 SSH 受限网络的保底，设计与验证见 [ssh-data-channel.md](ssh-data-channel.md) §9；不改变 push 和高性能直连路径；仅 TCP，不支持 QUIC/SOCKS5/自动重连 |
+| 速率限制/多源/拉取模式 | 速率限制/多源不做；拉取模式（SSH pull `qsync receive`）已实现（2026-12-30），阶段 1 数据通路扩展（2027-01-02）和阶段 2 固定反向 SSH 多承载（2027-01-02）完成 | 默认 `--data-path ssh` 为反向 SSH TCP 保底（默认 `auto = min(3, parallel)` 条独立承载，上限 3，`--ssh-carriers 1` 保持单隧道）；新增 `--data-path direct|auto` 直连 TCP/QUIC 并复用 send 连接栈，设计/验证见 [ssh-data-channel.md](ssh-data-channel.md) §9–§9.11 和 [receive-data-path-optimization.md](receive-data-path-optimization.md)；不做运行时增益扩容；仍不支持 SOCKS5/自动重连/常驻 receive |
 | Prometheus/指标 | 不做 | 没有守护进程，采集模型不匹配 |
 
 ## 7. 决策记录
@@ -1030,6 +1030,29 @@ required > budget => 退出码 2
   错误路径；跨机真实网络和 1 GiB 以上吞吐基准待验证。定位为受限网络保底，
   不替代直连 qsync server/QUIC；与 §2.4 无 SSH 独立 receive 分开。详见
   [ssh-data-channel.md](ssh-data-channel.md) §9。
+- **2027-01-02（`qsync receive` 数据通路自适应优化设计与阶段 1）**：复查
+  通用方案并记录于 [receive-data-path-optimization.md](receive-data-path-optimization.md)：
+  默认 `--data-path ssh` 之外增加 `direct`/`auto` 直连 TCP/QUIC、复用 send
+  的 `flow_balance`/BBR/QUIC 多连接/socket buffer 和 `--write-mode direct`。
+  阶段 1 已实现 `--data-path`、`--protocol`、`--quic-*`、
+  `--tcp-socket-buffer`、`--port-range`、`--data-bind`、`--data-host` 与
+  共享连接栈，默认 ssh 行为不变；fake SSH e2e 覆盖直连/QUIC/auto 回退/
+  转发禁用直连/续传/端口范围。详见 [ssh-data-channel.md](ssh-data-channel.md)
+  §9.10。
+- **2027-01-02（`qsync receive` 阶段 2：固定反向 SSH 多承载）**：按简化
+  方案实现 `--ssh-carriers auto|1|2|3`（默认 `auto = min(3, parallel)`，
+  显式 N 须 `N <= parallel`，仅 ssh/auto 生效，direct/QUIC-only 不建反向
+  承载）。主 SSH 承载控制 stdio 与承载 1，额外承载使用独立 `ssh -N -R`
+  （复用 `--ssh`/ProxyJump、`Compression=no`、`ExitOnForwardFailure=yes`、
+  Linux `PR_SET_PDEATHSIG`），启动 300 ms 稳定检查、端口冲突最多重试 3
+  次、失败降级到已建立承载并清理全部子进程；隐藏 sender 接收重复
+  `--connect` 并按 `i % N` 轮询 `parallel` 条流。不改 `qsync-core`、控制
+  协议 v3、帧、checkpoint/meta 或续传语义；不做运行时增益扩容。fake SSH
+  e2e 覆盖单隧道、auto 裁剪/上限 3、5 流 2/2/1 分布、N>parallel 参数
+  错误、额外承载降级/端口重试、auto 回退/直连、错误清理和 kill -9 续传；
+  fmt/clippy/workspace 283 项测试通过（e2e 68 项）。真实 1 Gbps/多千兆
+  吞吐与 50GE 实机性能回归待执行。详见
+  [ssh-data-channel.md](ssh-data-channel.md) §9.11。
 
 ## 8. M8 计划：QUIC 数据面评估（2026-12-12 立项）
 
